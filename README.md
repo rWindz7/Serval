@@ -145,9 +145,11 @@ ln -sf "$(pwd)/SKILL.md" ~/.agents/skills/serval/SKILL.md
 serval doctor                     # Diagnose paths, scripting prefs, daemon, and live probe
 serval status                     # Auto-starts the resident ResolvePython daemon
 serval api ExportFrame            # Pure-Rust local API lookup (~5 ms, no daemon)
-serval inspect --window 30        # Project + timeline + clips within ±30s of playhead
+serval inspect --window 30        # Project + timeline + trackDetails + clips within ±30s of playhead
+serval inspect --all-clips --rich # Full un-truncated timeline with compositeMode/mpiType/linkedCount
 serval audit                      # Read-only conform health report
 serval audit --history 20         # Tail local JSONL write audit log
+serval diff --a v01 --b v02 --frames 150,640,800  # Frame-by-frame PSNR visual diff between two timelines
 ```
 
 ---

@@ -145,9 +145,11 @@ ln -sf "$(pwd)/SKILL.md" ~/.agents/skills/serval/SKILL.md
 serval doctor                     # 一键诊断 Resolve 路径、脚本开关、守护进程与实连延迟
 serval status                     # 首次自动拉起常驻 ResolvePython 守护进程
 serval api ExportFrame            # 纯 Rust 本地检索 21.2 API（~5 ms，不启守护进程）
-serval inspect --window 30        # 一次读取当前工程、时间线及播放头前后 30 秒片段
+serval inspect --window 30        # 一次读取当前工程、完整 trackDetails 及播放头前后 30 秒片段
+serval inspect --all-clips --rich # 零截断读取整条大时间线 + 合成模式/媒体类型/链接数
 serval audit                      # 只读套底健康体检
 serval audit --history 20         # 查看本地 JSONL 写入审计日志
+serval diff --a v01 --b v02 --frames 150,640,800  # 双时间线多帧 PSNR 像素级验收对比
 ```
 
 ---

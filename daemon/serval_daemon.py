@@ -401,7 +401,7 @@ class ServalDaemon:
 
     @staticmethod
     def _is_read_only(cmd: Any, args: Dict[str, Any]) -> bool:
-        if cmd in ("status", "inspect", "audit", "frame", "thumbs"):
+        if cmd in ("status", "inspect", "audit", "frame", "thumbs", "diff"):
             return True
         if cmd == "do" and bool(args.get("dry_run", False)):
             return True
@@ -432,6 +432,8 @@ class ServalDaemon:
                     return ops.cmd_frame(resolve, args), False
                 if cmd == "thumbs":
                     return ops.cmd_thumbs(resolve, args), False
+                if cmd == "diff":
+                    return ops.cmd_diff(resolve, args), False
                 if cmd == "exec":
                     return ops.cmd_exec(resolve, args)
                 raise ops.OpError(f"Unknown command: {cmd!r}", code="UNKNOWN_COMMAND")

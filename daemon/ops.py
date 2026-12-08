@@ -17,7 +17,11 @@ import io
 import itertools
 import json
 import os
+import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -114,11 +118,13 @@ KNOWN_OPS: Tuple[str, ...] = (
     # Media Pool
     "import_media", "create_bin", "append_clips",
     # Edit
-    "add_track", "delete_track", "delete_clips", "delete_gaps", "trim", "move",
-    "set_speed", "set_fades", "add_transition", "add_effect", "set_properties",
-    "set_enabled", "set_clip_color", "rename", "add_marker", "delete_marker",
-    "ripple_silence", "normalize_audio", "insert_title", "insert_fusion_title",
-    "insert_generator", "detect_scene_cuts", "create_subtitles",
+    "add_track", "delete_track", "set_track_name", "set_track_enabled",
+    "set_track_locked", "delete_clips", "delete_gaps", "trim", "move",
+    "move_items", "set_speed", "set_fades", "add_transition", "add_effect",
+    "set_properties", "set_enabled", "set_clip_color", "rename", "add_marker",
+    "delete_marker", "ripple_silence", "normalize_audio", "insert_title",
+    "insert_fusion_title", "insert_generator", "detect_scene_cuts",
+    "create_subtitles",
     # Color
     "set_lut", "set_cdl", "apply_drx", "apply_auto_color", "set_node_enabled",
     "set_node_label", "reset_grades", "validate_dctl",
@@ -483,15 +489,23 @@ def _tc_to_frames(tc: str, fps: float) -> int:
     return total_frames
 
 
-def _clip_summary(item: Any, track_type: str, track_index: int, idx: int) -> Dict[str, Any]:
+def _clip_summary(
+    item: Any,
+    track_type: str,
+    track_index: int,
+    idx: int,
+    *,
+    rich: bool = False,
+) -> Dict[str, Any]:
     start = _safe(item.GetStart)
     end = _safe(item.GetEnd)
     dur = _safe(item.GetDuration)
-    return {
+    itype = _safe(item.GetType)
+    summary: Dict[str, Any] = {
         "index": idx,
         "id": _safe(item.GetUniqueId),
         "name": _safe(item.GetName),
-        "type": _safe(item.GetType),
+        "type": itype,
         "track": f"{track_type[0].upper()}{track_index}",
         "trackType": track_type,
         "trackIndex": track_index,
@@ -501,6 +515,14 @@ def _clip_summary(item: Any, track_type: str, track_index: int, idx: int) -> Dic
         "enabled": _safe(item.GetClipEnabled),
         "color": _safe(item.GetClipColor) or "",
     }
+    if rich and itype != "transition":
+        mpi = _safe(item.GetMediaPoolItem)
+        summary["mpiType"] = _safe(lambda: mpi.GetClipProperty("Type")) if mpi is not None else ""
+        summary["compositeMode"] = _safe(lambda: item.GetProperty("CompositeMode"))
+        summary["opacity"] = _safe(lambda: item.GetProperty("Opacity"))
+        summary["fusionCount"] = int(_safe(item.GetFusionCompCount, 0) or 0) if hasattr(item, "GetFusionCompCount") else 0
+        summary["linkedCount"] = len(workflows._iter_values(_safe(item.GetLinkedItems))) if hasattr(item, "GetLinkedItems") else 0
+    return summary
 
 
 def _find_media_pool_items(mp: Any, names: Optional[List[str]] = None, ids: Optional[List[str]] = None) -> List[Any]:
@@ -684,10 +706,13 @@ def cmd_status(resolve: Any) -> Dict[str, Any]:
 def cmd_inspect(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     """One-shot compact workspace summary (replaces 6-10 sequential MCP calls)."""
     window = args.get("window")  # seconds around playhead; None = all (capped by max_clips)
-    max_clips = int(args.get("max_clips", 80))
+    all_clips = bool(args.get("all_clips", False))
+    max_clips = 0 if all_clips else int(args.get("max_clips", 80))
+    rich = bool(args.get("rich", False))
     include_media = bool(args.get("media", False))
     include_markers = bool(args.get("markers", False))
     include_render = bool(args.get("render", False))
+    timeline_name = args.get("timeline")
 
     # Probe core RPCs directly (without `_safe`) so stale/dead Resolve handles trigger reconnect.
     pm = resolve.GetProjectManager()
@@ -723,7 +748,7 @@ def cmd_inspect(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         "rendering": bool(_safe(proj.IsRenderingInProgress, False)),
     }
 
-    tl = _safe(proj.GetCurrentTimeline)
+    tl = _get_timeline(resolve, str(timeline_name)) if timeline_name else _safe(proj.GetCurrentTimeline)
     if tl is not None:
         fps = _timeline_fps(tl, proj)
         tc = _safe(tl.GetCurrentTimecode)
@@ -732,6 +757,7 @@ def cmd_inspect(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         playhead_f = _safe(lambda: _tc_to_frames(tc, fps)) if tc else None
 
         tracks_info: Dict[str, int] = {}
+        track_details: Dict[str, List[Dict[str, Any]]] = {}
         clips: List[Dict[str, Any]] = []
         total_clips = 0
         truncated = False
@@ -740,19 +766,39 @@ def cmd_inspect(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         for tt in ("video", "audio", "subtitle"):
             tcount = int(_safe(lambda t=tt: tl.GetTrackCount(t), 0) or 0)
             tracks_info[tt] = tcount
+            td_list: List[Dict[str, Any]] = []
             for ti in range(1, tcount + 1):
                 items = workflows._iter_values(_safe(lambda t=tt, idx=ti: tl.GetItemListInTrack(t, idx)))
                 total_clips += len(items)
+                t_trans = 0
+                t_clips = 0
                 for c_idx, item in enumerate(items):
+                    if _safe(item.GetType) == "transition":
+                        t_trans += 1
+                    else:
+                        t_clips += 1
                     s_f = _safe(item.GetStart)
                     e_f = _safe(item.GetEnd)
                     if win_frames is not None and playhead_f is not None and s_f is not None and e_f is not None:
                         if e_f < playhead_f - win_frames or s_f > playhead_f + win_frames:
                             continue
-                    if len(clips) >= max_clips:
+                    if max_clips > 0 and len(clips) >= max_clips:
                         truncated = True
                         continue
-                    clips.append(_clip_summary(item, tt, ti, c_idx))
+                    clips.append(_clip_summary(item, tt, ti, c_idx, rich=rich))
+                td_entry: Dict[str, Any] = {
+                    "index": ti,
+                    "track": f"{tt[0].upper()}{ti}",
+                    "name": _safe(lambda t=tt, idx=ti: tl.GetTrackName(t, idx)),
+                    "enabled": _safe(lambda t=tt, idx=ti: tl.GetIsTrackEnabled(t, idx)),
+                    "locked": _safe(lambda t=tt, idx=ti: tl.GetIsTrackLocked(t, idx)),
+                    "clips": t_clips,
+                    "transitions": t_trans,
+                }
+                if tt == "audio":
+                    td_entry["subType"] = _safe(lambda idx=ti: tl.GetTrackSubType("audio", idx))
+                td_list.append(td_entry)
+            track_details[tt] = td_list
 
         cur_item = _safe(tl.GetCurrentVideoItem)
         sel_items = workflows._iter_values(_safe(tl.GetSelectedClips))
@@ -765,6 +811,7 @@ def cmd_inspect(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
             "timecode": tc,
             "playheadFrame": playhead_f,
             "tracks": tracks_info,
+            "trackDetails": track_details,
             "totalClips": total_clips,
             "clips": clips,
             "clipsTruncated": truncated,
@@ -865,6 +912,165 @@ def cmd_frame(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         "frameOffset": frame_offset,
         "width": res.get("width"),
         "height": res.get("height"),
+    }
+
+
+def _parse_psnr_value(raw: str) -> Any:
+    s = raw.strip().lower()
+    if s == "inf":
+        return "inf"
+    try:
+        return round(float(s), 2)
+    except ValueError:
+        return raw
+
+
+def _compare_frame_files(path_a: str, path_b: str, ffmpeg_bin: Optional[str]) -> Dict[str, Any]:
+    with open(path_a, "rb") as fa:
+        bytes_a = fa.read()
+    with open(path_b, "rb") as fb:
+        bytes_b = fb.read()
+    if bytes_a == bytes_b:
+        return {
+            "bitExact": True,
+            "identical": True,
+            "method": "sha256",
+            "psnrAvg": "inf",
+            "psnrY": "inf",
+            "psnrU": "inf",
+            "psnrV": "inf",
+        }
+    if ffmpeg_bin:
+        try:
+            proc = subprocess.run(
+                [ffmpeg_bin, "-hide_banner", "-i", path_a, "-i", path_b, "-lavfi", "psnr", "-f", "null", "-"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            m = re.search(
+                r"PSNR\s+y:(\S+)\s+u:(\S+)\s+v:(\S+)\s+average:(\S+)",
+                proc.stderr,
+            )
+            if m:
+                py, pu, pv, pavg = (_parse_psnr_value(g) for g in m.groups())
+                identical = pavg == "inf" or (isinstance(pavg, (int, float)) and pavg >= 50.0)
+                return {
+                    "bitExact": pavg == "inf",
+                    "identical": identical,
+                    "method": "ffmpeg_psnr",
+                    "psnrAvg": pavg,
+                    "psnrY": py,
+                    "psnrU": pu,
+                    "psnrV": pv,
+                }
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return {
+        "bitExact": False,
+        "identical": False,
+        "method": "sha256",
+        "sha256A": hashlib.sha256(bytes_a).hexdigest()[:16],
+        "sha256B": hashlib.sha256(bytes_b).hexdigest()[:16],
+    }
+
+
+def cmd_diff(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
+    """Compare two timelines frame-by-frame via ExportFrame + PSNR, restoring active timeline."""
+    name_a = args.get("a")
+    if not isinstance(name_a, str) or not name_a.strip():
+        raise OpError("diff requires non-empty timeline name 'a'", code="INVALID_PARAMS")
+    frames_raw = args.get("frames")
+    if not isinstance(frames_raw, list) or not frames_raw:
+        raise OpError("diff requires non-empty 'frames' list of integer frame offsets", code="INVALID_PARAMS")
+    frames: List[int] = []
+    for f in frames_raw:
+        if isinstance(f, bool) or not isinstance(f, int) or f < 0:
+            raise OpError(f"Invalid frame offset in diff: {f!r}", code="INVALID_PARAMS")
+        frames.append(int(f))
+
+    proj = _get_project(resolve)
+    orig_tl = _safe(proj.GetCurrentTimeline)
+    tl_a = _get_timeline(resolve, name_a.strip())
+    name_b = args.get("b")
+    if isinstance(name_b, str) and name_b.strip():
+        tl_b = _get_timeline(resolve, name_b.strip())
+    else:
+        if orig_tl is None:
+            raise OpError("No current timeline open for '--b' default", code="NO_TIMELINE")
+        tl_b = orig_tl
+
+    real_a = _safe(tl_a.GetName) or name_a.strip()
+    real_b = _safe(tl_b.GetName) or (name_b.strip() if isinstance(name_b, str) else "")
+    max_dim = int(args.get("max_dim", 640))
+    quality = int(args.get("quality", 95))
+    keep_dir = args.get("out_dir")
+    ffmpeg_bin = shutil.which("ffmpeg")
+
+    def _export_set(tl_obj: Any, tag: str, out_dir: str) -> Dict[int, str]:
+        if _obj_key(_safe(proj.GetCurrentTimeline)) != _obj_key(tl_obj):
+            if not proj.SetCurrentTimeline(tl_obj):
+                raise OpError(
+                    f"Failed to switch to timeline {_safe(tl_obj.GetName)!r} for diff export",
+                    code="TIMELINE_SWITCH_FAILED",
+                    retryable=True,
+                )
+        paths: Dict[int, str] = {}
+        for fr in frames:
+            fp = os.path.join(out_dir, f"{tag}_{fr}.jpg")
+            res = tl_obj.ExportFrame(
+                fr,
+                {"outputType": "file", "filePath": fp, "maxDimension": max_dim, "quality": quality},
+            )
+            if not isinstance(res, dict) or not res.get("success") or not os.path.isfile(fp):
+                err = res.get("error") if isinstance(res, dict) else f"ExportFrame returned {res!r}"
+                raise OpError(f"ExportFrame failed on {_safe(tl_obj.GetName)!r} @ frame {fr}: {err}")
+            paths[fr] = fp
+        return paths
+
+    tmp_ctx = None
+    if keep_dir:
+        work_dir = os.path.abspath(os.path.expanduser(str(keep_dir)))
+        os.makedirs(work_dir, exist_ok=True)
+    else:
+        tmp_ctx = tempfile.TemporaryDirectory(prefix="serval-diff-")
+        work_dir = tmp_ctx.name
+
+    try:
+        try:
+            paths_a = _export_set(tl_a, "a", work_dir)
+            paths_b = _export_set(tl_b, "b", work_dir)
+        finally:
+            if orig_tl is not None and _obj_key(_safe(proj.GetCurrentTimeline)) != _obj_key(orig_tl):
+                _safe(lambda: proj.SetCurrentTimeline(orig_tl))
+
+        frame_results: List[Dict[str, Any]] = []
+        numeric_psnrs: List[float] = []
+        for fr in frames:
+            cmp_res = _compare_frame_files(paths_a[fr], paths_b[fr], ffmpeg_bin)
+            entry: Dict[str, Any] = {"frame": fr, **cmp_res}
+            if keep_dir:
+                entry["pathA"] = paths_a[fr]
+                entry["pathB"] = paths_b[fr]
+            if isinstance(cmp_res.get("psnrAvg"), (int, float)):
+                numeric_psnrs.append(float(cmp_res["psnrAvg"]))
+            frame_results.append(entry)
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
+
+    all_identical = all(bool(r.get("identical")) for r in frame_results)
+    all_bit_exact = all(bool(r.get("bitExact")) for r in frame_results)
+    min_psnr: Any = "inf" if (all_bit_exact and not numeric_psnrs) else (round(min(numeric_psnrs), 2) if numeric_psnrs else None)
+    cur_after = _safe(proj.GetCurrentTimeline)
+    return {
+        "timelineA": real_a,
+        "timelineB": real_b,
+        "restoredTimeline": _safe(cur_after.GetName) if cur_after is not None else None,
+        "allIdentical": all_identical,
+        "allBitExact": all_bit_exact,
+        "minPsnrDb": min_psnr,
+        "frames": frame_results,
     }
 
 
@@ -974,6 +1180,23 @@ def _validate_standard_op_params(op: str, spec: Dict[str, Any]) -> None:
     elif op == "delete_track":
         _require(spec, "trackType", non_empty_str=True)
         _require(spec, "trackIndex", int)
+    elif op in ("set_track_name", "set_track_enabled", "set_track_locked"):
+        val_key = {"set_track_name": "name", "set_track_enabled": "enabled", "set_track_locked": "locked"}[op]
+        val_type = str if val_key == "name" else bool
+        tracks_batch = spec.get("tracks")
+        if tracks_batch is not None:
+            if not isinstance(tracks_batch, list) or not tracks_batch:
+                raise OpError(f"{op} 'tracks' must be a non-empty list", code="INVALID_PARAMS")
+            for idx, entry in enumerate(tracks_batch):
+                if not isinstance(entry, dict):
+                    raise OpError(f"{op} tracks[{idx}] must be an object", code="INVALID_PARAMS")
+                _require(entry, "trackType", non_empty_str=True)
+                _require(entry, "trackIndex", int)
+                _require(entry, val_key, val_type, non_empty_str=(val_key == "name"))
+        else:
+            _require(spec, "trackType", non_empty_str=True)
+            _require(spec, "trackIndex", int)
+            _require(spec, val_key, val_type, non_empty_str=(val_key == "name"))
     elif op == "trim":
         if spec.get("end") is not None and spec.get("duration") is not None:
             raise OpError(
@@ -986,9 +1209,11 @@ def _validate_standard_op_params(op: str, spec: Dict[str, Any]) -> None:
                 "trim requires at least one of 'start', 'end', 'duration', 'leftOffset', or 'rightOffset'",
                 code="INVALID_PARAMS",
             )
-    elif op == "move":
+    elif op in ("move", "move_items"):
         if spec.get("trackIndex") is None and spec.get("startFrame") is None:
-            raise OpError("move requires 'trackIndex' and/or 'startFrame'", code="INVALID_PARAMS")
+            raise OpError(f"{op} requires 'trackIndex' and/or 'startFrame'", code="INVALID_PARAMS")
+        if op == "move_items" and spec.get("target") is None:
+            raise OpError("move_items requires 'target' selector", code="INVALID_PARAMS")
     elif op == "set_speed":
         _require(spec, "percentage", (int, float))
     elif op == "set_fades":
@@ -1004,7 +1229,15 @@ def _validate_standard_op_params(op: str, spec: Dict[str, Any]) -> None:
     elif op == "set_enabled":
         _require(spec, "enabled", bool)
     elif op == "set_clip_color":
-        _require(spec, "color", non_empty_str=True)
+        mapping = spec.get("mapping")
+        if mapping is not None:
+            if not isinstance(mapping, dict) or not mapping:
+                raise OpError("set_clip_color 'mapping' must be a non-empty {clipId: color} object", code="INVALID_PARAMS")
+            for k, v in mapping.items():
+                if not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip():
+                    raise OpError("set_clip_color 'mapping' entries must be non-empty strings", code="INVALID_PARAMS")
+        else:
+            _require(spec, "color", non_empty_str=True)
     elif op in ("add_marker", "delete_marker"):
         _require(spec, "frame", int)
     elif op == "set_cdl":
@@ -1273,6 +1506,29 @@ def _exec_single_op_inner(resolve: Any, op: str, spec: Dict[str, Any], *, eff_dr
         ti = int(_require(spec, "trackIndex", int))
         return {"ok": bool(tl.DeleteTrack(tt, ti))}
 
+    if op in ("set_track_name", "set_track_enabled", "set_track_locked"):
+        tl = _get_timeline(resolve, spec.get("timeline"))
+        entries = spec.get("tracks") if isinstance(spec.get("tracks"), list) else [spec]
+        updated = 0
+        failed_entries: List[Dict[str, Any]] = []
+        for entry in entries:
+            tt = str(entry["trackType"])
+            ti = int(entry["trackIndex"])
+            if op == "set_track_name":
+                ok = bool(tl.SetTrackName(tt, ti, str(entry["name"])))
+            elif op == "set_track_enabled":
+                ok = bool(tl.SetTrackEnable(tt, ti, bool(entry["enabled"])))
+            else:
+                ok = bool(tl.SetTrackLock(tt, ti, bool(entry["locked"])))
+            if ok:
+                updated += 1
+            else:
+                failed_entries.append({"trackType": tt, "trackIndex": ti})
+        out_tr: Dict[str, Any] = {"ok": len(failed_entries) == 0, "updated": updated, "total": len(entries)}
+        if failed_entries:
+            out_tr["failed"] = failed_entries
+        return out_tr
+
     if op == "delete_clips":
         tl = _get_timeline(resolve, spec.get("timeline"))
         items = _resolve_target_items(tl, spec.get("target"))
@@ -1357,6 +1613,29 @@ def _exec_single_op_inner(resolve: Any, op: str, spec: Dict[str, Any], *, eff_dr
             ok = bool(tl.MoveItems(items, pos, linked, subframe))
         return {"ok": ok, "count": len(items)}
 
+    if op == "move_items":
+        tl = _get_timeline(resolve, spec.get("timeline"))
+        raw_items = _resolve_target_items(tl, spec.get("target"))
+        items = [it for it in raw_items if _safe(it.GetType) != "transition"]
+        if not items:
+            raise OpError("move_items target resolved to no non-transition clips", code="TARGET_NOT_FOUND")
+        pos: Dict[str, Any] = {}
+        if "trackIndex" in spec and spec["trackIndex"] is not None:
+            pos["trackIndex"] = int(spec["trackIndex"])
+        if "startFrame" in spec and spec["startFrame"] is not None:
+            pos["startFrame"] = float(spec["startFrame"])
+        else:
+            starts = [float(_safe(it.GetStart)) for it in items if _safe(it.GetStart) is not None]
+            if starts:
+                pos["startFrame"] = min(starts)
+        if not pos:
+            raise OpError("move_items requires 'trackIndex' and/or 'startFrame'", code="INVALID_PARAMS")
+        # Default moveLinkedItems=False so cross-track video/audio reorganization doesn't drag linked tracks unexpectedly.
+        linked = bool(spec.get("moveLinkedItems", spec.get("linked", False)))
+        subframe = bool(spec.get("subframePrecision", spec.get("subframe", False)))
+        ok = bool(tl.MoveItems(items, pos, linked, subframe))
+        return {"ok": ok, "count": len(items), "position": pos, "moveLinkedItems": linked}
+
     if op == "set_speed":
         tl = _get_timeline(resolve, spec.get("timeline"))
         items = _resolve_target_items(tl, spec.get("target"))
@@ -1427,9 +1706,54 @@ def _exec_single_op_inner(resolve: Any, op: str, spec: Dict[str, Any], *, eff_dr
 
     if op == "set_clip_color":
         tl = _get_timeline(resolve, spec.get("timeline"))
+        mapping = spec.get("mapping")
+        if isinstance(mapping, dict):
+            id_to_item: Dict[str, Any] = {}
+            for tt in ("video", "audio", "subtitle"):
+                for ti in range(1, int(_safe(lambda t=tt: tl.GetTrackCount(t), 0) or 0) + 1):
+                    for it in workflows._iter_values(_safe(lambda t=tt, idx=ti: tl.GetItemListInTrack(t, idx))):
+                        uid = _safe(it.GetUniqueId)
+                        if uid:
+                            id_to_item[str(uid)] = it
+            updated = 0
+            skipped_generators = 0
+            missing: List[str] = []
+            failed_ids: List[str] = []
+            for cid, color in mapping.items():
+                it = id_to_item.get(str(cid))
+                if it is None:
+                    missing.append(str(cid))
+                    continue
+                if _safe(it.GetType) == "generator":
+                    skipped_generators += 1
+                    continue
+                if bool(it.SetClipColor(str(color))):
+                    updated += 1
+                else:
+                    failed_ids.append(str(cid))
+            out_col: Dict[str, Any] = {
+                "ok": not missing and not failed_ids,
+                "updated": updated,
+                "total": len(mapping),
+                "skippedGenerators": skipped_generators,
+            }
+            if missing:
+                out_col["missing"] = missing
+            if failed_ids:
+                out_col["failed"] = failed_ids
+            if skipped_generators:
+                out_col["note"] = "DaVinci Resolve generators (e.g. Solid Color, Text) do not support SetClipColor and were skipped."
+            return out_col
+
         items = _resolve_target_items(tl, spec.get("target"))
         color = _require(spec, "color", non_empty_str=True)
-        return _apply_to_items(items, lambda it: it.SetClipColor(color))
+        non_gen = [it for it in items if _safe(it.GetType) != "generator"]
+        skipped_gen = len(items) - len(non_gen)
+        res = _apply_to_items(non_gen, lambda it: it.SetClipColor(color)) if non_gen else {"ok": True, "count": 0, "succeeded": 0}
+        if skipped_gen:
+            res["skippedGenerators"] = skipped_gen
+            res["note"] = "DaVinci Resolve generators (e.g. Solid Color, Text) do not support SetClipColor and were skipped."
+        return res
 
     if op == "rename":
         tl = _get_timeline(resolve, spec.get("timeline"))

@@ -344,6 +344,15 @@ MOCK_DVR_CODE = textwrap.dedent(
                     "audio": {1: [a1_0, a1_comp]},
                     "subtitle": {},
                 }
+            self._track_names = {
+                "video": {1: "Video 1", 2: "Video 2", 3: "Video 3"},
+                "audio": {1: "Audio 1"},
+                "subtitle": {},
+            }
+            self._track_enabled = {"video": {1: True, 2: True, 3: True}, "audio": {1: True}, "subtitle": {}}
+            self._track_locked = {"video": {1: False, 2: False, 3: False}, "audio": {1: False}, "subtitle": {}}
+            self._track_subtypes = {1: "mono"}
+            self.moved_groups = []
             self.duplicates = []
             self.gaps_deleted = 0
             self.link_calls = []
@@ -361,6 +370,25 @@ MOCK_DVR_CODE = textwrap.dedent(
         def GetSettings(self):
             return {"timelineFrameRate": "24", "timelineResolutionWidth": "1920", "timelineResolutionHeight": "1080"}
         def GetTrackCount(self, tt): return len(self._tracks.get(tt, {}))
+        def GetTrackName(self, tt, idx): return self._track_names.get(tt, {}).get(idx, f"{tt.title()} {idx}")
+        def SetTrackName(self, tt, idx, name):
+            if idx not in self._tracks.get(tt, {}):
+                return False
+            self._track_names.setdefault(tt, {})[idx] = name
+            return True
+        def GetIsTrackEnabled(self, tt, idx): return self._track_enabled.get(tt, {}).get(idx, True)
+        def SetTrackEnable(self, tt, idx, en):
+            if idx not in self._tracks.get(tt, {}):
+                return False
+            self._track_enabled.setdefault(tt, {})[idx] = bool(en)
+            return True
+        def GetIsTrackLocked(self, tt, idx): return self._track_locked.get(tt, {}).get(idx, False)
+        def SetTrackLock(self, tt, idx, lk):
+            if idx not in self._tracks.get(tt, {}):
+                return False
+            self._track_locked.setdefault(tt, {})[idx] = bool(lk)
+            return True
+        def GetTrackSubType(self, tt, idx): return self._track_subtypes.get(idx, "stereo") if tt == "audio" else ""
         def GetItemListInTrack(self, tt, idx): return list(self._tracks.get(tt, {}).get(idx, []))
         def GetCurrentVideoItem(self): return self._tracks["video"][1][0] if self._tracks["video"].get(1) else None
         def GetSelectedClips(self): return [self._tracks["video"][1][2]] if len(self._tracks["video"].get(1, [])) > 2 else []
@@ -374,7 +402,9 @@ MOCK_DVR_CODE = textwrap.dedent(
         def DeleteClips(self, items, ripple=False):
             self.deleted_clips.extend([it.GetUniqueId() for it in items])
             return True
-        def MoveItems(self, items, pos, lk=True, sf=False): return True
+        def MoveItems(self, items, pos, lk=True, sf=False):
+            self.moved_groups.append(([it.GetUniqueId() for it in items], dict(pos), bool(lk), bool(sf)))
+            return True
         def SetClipsLinked(self, items, linked):
             self.link_calls.append(([it.GetUniqueId() for it in items], bool(linked)))
             if not linked:
@@ -386,7 +416,13 @@ MOCK_DVR_CODE = textwrap.dedent(
             return True
         def AddTrack(self, tt, sub=None):
             d = self._tracks.setdefault(tt, {})
-            d[len(d) + 1] = []
+            new_idx = len(d) + 1
+            d[new_idx] = []
+            self._track_names.setdefault(tt, {})[new_idx] = f"{tt.title()} {new_idx}"
+            self._track_enabled.setdefault(tt, {})[new_idx] = True
+            self._track_locked.setdefault(tt, {})[new_idx] = False
+            if tt == "audio":
+                self._track_subtypes[new_idx] = sub or "stereo"
             return True
         def DuplicateTimeline(self, name):
             if self._proj is not None and any(t.GetName() == name for t in self._proj._timelines):
@@ -1206,8 +1242,8 @@ result = {
         eag = json.loads(p_eager.stdout)
         assert eag["ok"] and eag["data"]["failed"] == 0, eag
         col_r = eag["data"]["results"][0]["result"]
-        # V1 has 7 items [v1-0, tr-0 (transition->False), v1-1, v1-2, v1-gen, +2 appended] -> must NOT stop at tr-0!
-        assert col_r["ok"] is False and col_r["count"] == 7 and col_r["applied"] == 6 and col_r["failed"] == 1, col_r
+        # V1 has 7 items [v1-0, tr-0 (transition->False), v1-1, v1-2, v1-gen (generator->skipped), +2 appended] -> must NOT stop at tr-0!
+        assert col_r["ok"] is False and col_r["count"] == 6 and col_r["applied"] == 5 and col_r["failed"] == 1 and col_r["skippedGenerators"] == 1, col_r
         lut_r = eag["data"]["results"][1]["result"]
         # tr-0 and v1-gen both have GetNodeGraph() == None -> must NOT crash with AttributeError!
         assert lut_r["ok"] is False and lut_r["count"] == 7 and lut_r["applied"] == 5 and lut_r["failed"] == 2, lut_r
@@ -1306,7 +1342,56 @@ result = {'cdl': v10._cdl, 'fades': v10.GetFades(), 'page': resolve.GetCurrentPa
         assert pid_sock_after == pid_sock_before, "Socket EOF/timeout/oversize must NOT crash the daemon!"
         print("[PASS] socket hardening (EOF + timeout + >8 MiB PAYLOAD_TOO_LARGE, daemon survived)")
 
-        # 14. `frame`, `thumbs`, 20x warm latency, `exec` timeout inside `do` (aborts batch + recycles daemon), clean stop
+        # 14. `inspect --all-clips --rich` + track ops (`set_track_name`/`enabled`/`locked`, `move_items`, batch `set_clip_color` mapping) + `serval diff`
+        p_ir, _ = run_cli(["inspect", "--all-clips", "--rich"], env)
+        ir = json.loads(p_ir.stdout)
+        assert p_ir.returncode == 0 and ir["ok"], p_ir.stdout
+        tl_ir = ir["data"]["timeline"]
+        assert tl_ir["clipsTruncated"] is False and len(tl_ir["clips"]) == tl_ir["totalClips"]
+        assert "trackDetails" in tl_ir and tl_ir["trackDetails"]["audio"][0]["subType"] == "mono"
+        first_non_tr = next(c for c in tl_ir["clips"] if c["type"] != "transition")
+        assert "mpiType" in first_non_tr and "linkedCount" in first_non_tr
+
+        p_tr_ops, _ = run_cli(["do", "--stdin"], env, stdin_text=json.dumps([
+            {"op": "set_track_name", "tracks": [
+                {"trackType": "video", "trackIndex": 1, "name": "V01_Main"},
+                {"trackType": "audio", "trackIndex": 1, "name": "A01_DX"},
+            ]},
+            {"op": "set_track_enabled", "trackType": "video", "trackIndex": 3, "enabled": False},
+            {"op": "set_track_locked", "trackType": "video", "trackIndex": 2, "locked": True},
+            {"op": "move_items", "target": {"ids": ["v1-0", "v1-1"]}, "trackIndex": 2},
+            {"op": "set_clip_color", "mapping": {"v1-0": "Blue", "v1-gen": "Beige"}},
+        ]))
+        tr_ops = json.loads(p_tr_ops.stdout)
+        assert p_tr_ops.returncode == 0 and tr_ops["ok"] and tr_ops["data"]["failed"] == 0, p_tr_ops.stdout
+        assert tr_ops["data"]["results"][0]["result"]["updated"] == 2
+        assert tr_ops["data"]["results"][3]["result"]["moveLinkedItems"] is False
+        assert tr_ops["data"]["results"][4]["result"]["updated"] == 1
+        assert tr_ops["data"]["results"][4]["result"]["skippedGenerators"] == 1
+
+        # Verify trackDetails reflect updated names/enabled/locked
+        p_ir2, _ = run_cli(["inspect"], env)
+        td2 = json.loads(p_ir2.stdout)["data"]["timeline"]["trackDetails"]
+        assert td2["video"][0]["name"] == "V01_Main"
+        assert td2["video"][2]["enabled"] is False
+        assert td2["video"][1]["locked"] is True
+        assert td2["audio"][0]["name"] == "A01_DX"
+
+        # `serval diff` compares two timelines and restores the original active timeline
+        p_diff_setup, _ = run_cli(["do", "--stdin"], env, stdin_text=json.dumps([
+            {"op": "duplicate_timeline", "name": "Diff_Target_v2"},
+            {"op": "set_timeline", "name": "Main Cut"},
+        ]))
+        assert p_diff_setup.returncode == 0
+        p_diff, _ = run_cli(["diff", "--a", "Main Cut", "--b", "Diff_Target_v2", "--frames", "0,24", "--max-dim", "640"], env)
+        diff_res = json.loads(p_diff.stdout)
+        assert p_diff.returncode == 0 and diff_res["ok"], p_diff.stdout
+        assert diff_res["data"]["allBitExact"] is True and diff_res["data"]["allIdentical"] is True
+        assert diff_res["data"]["restoredTimeline"] == "Main Cut"
+        assert len(diff_res["data"]["frames"]) == 2
+        print("[PASS] inspect --all-clips --rich + trackDetails + track/move_items/batch-color ops + serval diff")
+
+        # 15. `frame`, `thumbs`, 20x warm latency, `exec` timeout inside `do` (aborts batch + recycles daemon), clean stop
         frame_out = os.path.join(tmp, "preview.jpg")
         p_fr, _ = run_cli(["frame", "--out", frame_out, "--offset", "24", "--max-dim", "1280", "--roi", "0.1,0.2,0.5,0.5"], env)
         assert p_fr.returncode == 0 and os.path.isfile(frame_out)

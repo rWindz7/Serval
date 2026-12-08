@@ -1754,8 +1754,8 @@ USAGE:
 COMMANDS:
   status                                  Check Resolve connection, version, page, project, timeline
   doctor [--no-probe]                     Diagnose Resolve paths, scripting prefs, daemon, and live connectivity
-  inspect [--window SEC] [--max-clips N] [--media] [--markers] [--render] [--all]
-                                          One-shot compact workspace snapshot
+  inspect [--window SEC] [--max-clips N] [--all-clips] [--rich] [--media] [--markers] [--render] [--all] [--timeline NAME]
+                                          One-shot compact workspace snapshot (includes per-track metadata)
   audit [--timeline NAME | --history [N]] Read-only conform health check, or tail local JSONL write audit log
   do [--ops JSON | --file PATH | --stdin] [--dry-run] [--snapshot] [--continue-on-error]
                                           Execute (or dry-run preview) a batch of Resolve 21.2 ops in one turn
@@ -1763,6 +1763,8 @@ COMMANDS:
                                           Export frame via Resolve 21.2 native ExportFrame (any page)
   thumbs --out PATH --frames 0,24,48 [--max-dim N] [--quality 1-100] [--timeline NAME]
                                           Export labelled thumbnail sheet via native ExportThumbnails
+  diff --a TL1 [--b TL2] --frames 0,24,48 [--max-dim N] [--quality 1-100] [--out-dir DIR]
+                                          Compare two timelines frame-by-frame (ExportFrame + PSNR, restores active timeline)
   exec [--code PY | --file PATH | --stdin] [--timeout SEC]
                                           Run arbitrary Python in resident ResolvePython (zero cold start)
   api [QUERY] [--class NAME] [--stub resolve|fusion|all] [--limit N]
@@ -1837,10 +1839,17 @@ fn cmd_inspect(args: &[String], pretty: bool) -> Result<(String, bool), String> 
             "--media" => fields.push("\"media\":true".into()),
             "--markers" => fields.push("\"markers\":true".into()),
             "--render" => fields.push("\"render\":true".into()),
+            "--all-clips" => fields.push("\"all_clips\":true".into()),
+            "--rich" => fields.push("\"rich\":true".into()),
+            "--timeline" => {
+                let v = next_val(args, &mut i, "--timeline")?;
+                fields.push(format!("\"timeline\":{}", json_escape(v)));
+            }
             "--all" => {
                 fields.push("\"media\":true".into());
                 fields.push("\"markers\":true".into());
                 fields.push("\"render\":true".into());
+                fields.push("\"all_clips\":true".into());
             }
             other => return Err(format!("Unknown inspect flag: {other}")),
         }
@@ -2033,6 +2042,69 @@ fn cmd_thumbs(args: &[String], pretty: bool) -> Result<(String, bool), String> {
     rpc_call("thumbs", &format!("{{{}}}", fields.join(",")), pretty, true, 120)
 }
 
+fn cmd_diff(args: &[String], pretty: bool) -> Result<(String, bool), String> {
+    let mut fields: Vec<String> = Vec::new();
+    let mut has_a = false;
+    let mut has_frames = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--a" => {
+                let v = next_val(args, &mut i, "--a")?;
+                has_a = true;
+                fields.push(format!("\"a\":{}", json_escape(v)));
+            }
+            "--b" => {
+                let v = next_val(args, &mut i, "--b")?;
+                fields.push(format!("\"b\":{}", json_escape(v)));
+            }
+            "--frames" => {
+                let raw = next_val(args, &mut i, "--frames")?;
+                let nums: Result<Vec<String>, String> = raw
+                    .split(',')
+                    .map(|s| {
+                        s.trim()
+                            .parse::<i64>()
+                            .map(|n| n.to_string())
+                            .map_err(|_| format!("Invalid frame offset: {s}"))
+                    })
+                    .collect();
+                let nums = nums?;
+                if nums.is_empty() {
+                    return Err("--frames requires at least one frame offset".into());
+                }
+                has_frames = true;
+                fields.push(format!("\"frames\":[{}]", nums.join(",")));
+            }
+            "--max-dim" => {
+                let v = next_val(args, &mut i, "--max-dim")?
+                    .parse::<u32>()
+                    .map_err(|_| "Invalid --max-dim")?;
+                fields.push(format!("\"max_dim\":{v}"));
+            }
+            "--quality" => {
+                let v = next_val(args, &mut i, "--quality")?
+                    .parse::<u32>()
+                    .map_err(|_| "Invalid --quality")?;
+                fields.push(format!("\"quality\":{v}"));
+            }
+            "--out-dir" => {
+                let v = next_val(args, &mut i, "--out-dir")?;
+                fields.push(format!("\"out_dir\":{}", json_escape(v)));
+            }
+            other => return Err(format!("Unknown diff flag: {other}")),
+        }
+        i += 1;
+    }
+    if !has_a {
+        return Err("diff requires --a <timelineA>".into());
+    }
+    if !has_frames {
+        return Err("diff requires --frames <f1,f2,...>".into());
+    }
+    rpc_call("diff", &format!("{{{}}}", fields.join(",")), pretty, true, 180)
+}
+
 fn cmd_exec(args: &[String], pretty: bool) -> Result<(String, bool), String> {
     let mut code: Option<String> = None;
     let mut timeout: u64 = 30;
@@ -2175,6 +2247,7 @@ fn main() -> ExitCode {
         "do" => cmd_do(args, pretty),
         "frame" => cmd_frame(args, pretty),
         "thumbs" => cmd_thumbs(args, pretty),
+        "diff" => cmd_diff(args, pretty),
         "exec" => cmd_exec(args, pretty),
         "api" => cmd_api(args),
         "daemon" => cmd_daemon(args, pretty),
