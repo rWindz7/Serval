@@ -1,0 +1,21 @@
+[package]
+name = "serval"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+readme = "README.md"
+description = "6 ms zero-dependency Rust CLI, resident daemon, and Agent Skill for DaVinci Resolve Studio 21.2+"
+keywords = ["davinci-resolve", "cli", "video-editing", "ai-agent", "automation"]
+categories = ["command-line-utilities", "multimedia::video"]
+
+[[bin]]
+name = "serval"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

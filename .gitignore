@@ -1,0 +1,22 @@
+# Rust
+/target/
+
+# Python
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Local runtime / env
+.env
+*.log
+*.sock
+*.pid

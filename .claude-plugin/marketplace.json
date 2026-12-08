@@ -1,0 +1,26 @@
+{
+  "name": "serval",
+  "description": "6 ms zero-dependency Rust CLI, resident daemon, and Agent Skill for DaVinci Resolve Studio 21.2+",
+  "owner": {
+    "name": "Serval Contributors"
+  },
+  "plugins": [
+    {
+      "name": "serval",
+      "displayName": "Serval (DaVinci Resolve CLI)",
+      "source": "./",
+      "description": "Fast 6 ms Rust CLI, resident ResolvePython daemon, and battle-tested conform/edit/grade Agent Skill for DaVinci Resolve Studio 21.2+.",
+      "category": "development",
+      "keywords": [
+        "davinci-resolve",
+        "resolve",
+        "cli",
+        "video-editing",
+        "conform",
+        "color-grading",
+        "delivery",
+        "agent-skills"
+      ]
+    }
+  ]
+}
