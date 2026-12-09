@@ -148,7 +148,7 @@ serval api ExportFrame            # 纯 Rust 本地检索 21.2 API（~5 ms，不
 serval inspect --window 30        # 一次读取当前工程、完整 trackDetails 及播放头前后 30 秒片段
 serval inspect --all-clips --rich # 零截断读取整条大时间线 + 合成模式/媒体类型/链接数
 serval audit                      # 只读套底健康体检
-serval audit --history 20         # 查看本地 JSONL 写入审计日志
+serval audit --history 20         # 查看最新的 JSONL 写入审计条目（含轮转归档）
 serval diff --a v01 --b v02 --frames 150,640,800  # 双时间线多帧 PSNR 像素级验收对比
 ```
 
