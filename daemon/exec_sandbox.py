@@ -11,8 +11,8 @@ import time
 import traceback
 from typing import Any, Callable, Dict, Optional, Tuple
 
-from resolve_core import ServalError, StaleHandleError, _safe
-from audit_log import _append_audit_log
+from resolve_core import ServalError, StaleHandleError, safe
+from audit_log import append_audit_log
 
 
 def run_in_daemon_thread(fn: Callable[[], Any]) -> "concurrent.futures.Future[Any]":
@@ -85,9 +85,9 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     pm = resolve.GetProjectManager()
     if pm is None:
         raise StaleHandleError("Resolve handle returned None for GetProjectManager() (stale or disconnected)")
-    proj = _safe(pm.GetCurrentProject)
-    tl = _safe(proj.GetCurrentTimeline) if proj else None
-    mp = _safe(proj.GetMediaPool) if proj else None
+    proj = safe(pm.GetCurrentProject)
+    tl = safe(proj.GetCurrentTimeline) if proj else None
+    mp = safe(proj.GetMediaPool) if proj else None
 
     namespace: Dict[str, Any] = {
         "resolve": resolve,
@@ -95,7 +95,7 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         "project": proj,
         "timeline": tl,
         "mp": mp,
-        "fusion": _safe(resolve.Fusion),
+        "fusion": safe(resolve.Fusion),
     }
 
     stdout_proxy, stderr_proxy = _ensure_thread_local_streams()
@@ -125,11 +125,11 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
 
     def audit(ok: bool, timed_out: bool) -> Optional[str]:
-        return _append_audit_log({
+        return append_audit_log({
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "cmd": "exec",
-            "project": _safe(proj.GetName) if proj else None,
-            "timeline": _safe(tl.GetName) if tl else None,
+            "project": safe(proj.GetName) if proj else None,
+            "timeline": safe(tl.GetName) if tl else None,
             "codeHash": code_hash,
             "codeBytes": len(code_bytes),
             "ok": ok,

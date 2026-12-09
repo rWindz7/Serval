@@ -12,17 +12,17 @@ import wf_render
 from resolve_core import (
     ServalError,
     StaleHandleError,
-    _find_folder_by_path,
-    _get_project,
-    _get_timeline,
-    _iter_values,
-    _require,
-    _require_list,
-    _resolve_target_items,
-    _safe,
-    _subfolders,
-    _as_current_timeline,
-    _timeline_items,
+    find_folder_by_path,
+    get_project,
+    get_timeline,
+    iter_values,
+    require,
+    require_list,
+    resolve_target_items,
+    safe,
+    subfolders,
+    as_current_timeline,
+    timeline_items,
 )
 from read_cmds import cmd_frame, cmd_thumbs
 from exec_sandbox import cmd_exec
@@ -34,11 +34,11 @@ def _page_guard(resolve: Any, required_page: Optional[str]) -> Iterator[bool]:
         yield False
         return
     want = str(required_page).strip().lower()
-    prev = _safe(resolve.GetCurrentPage)
+    prev = safe(resolve.GetCurrentPage)
     prev_lc = str(prev).strip().lower() if prev else ""
     switched = False
     if want and prev_lc != want:
-        switched = bool(_safe(lambda: resolve.OpenPage(want), False))
+        switched = bool(safe(lambda: resolve.OpenPage(want), False))
         if not switched:
             raise ServalError(
                 f"Failed to switch Resolve page to {want!r} (current page: {prev_lc or 'unknown'})",
@@ -50,7 +50,7 @@ def _page_guard(resolve: Any, required_page: Optional[str]) -> Iterator[bool]:
         yield switched
     finally:
         if switched and prev_lc:
-            _safe(lambda: resolve.OpenPage(prev_lc))
+            safe(lambda: resolve.OpenPage(prev_lc))
 
 
 def _find_media_pool_items(mp: Any, names: Optional[List[str]] = None, ids: Optional[List[str]] = None) -> List[Any]:
@@ -61,12 +61,12 @@ def _find_media_pool_items(mp: Any, names: Optional[List[str]] = None, ids: Opti
     def walk(folder: Any) -> None:
         if folder is None:
             return
-        for clip in _iter_values(_safe(folder.GetClipList)):
-            cname = _safe(clip.GetName)
-            cid = _safe(clip.GetUniqueId)
+        for clip in iter_values(safe(folder.GetClipList)):
+            cname = safe(clip.GetName)
+            cid = safe(clip.GetUniqueId)
             if (wanted_names and cname in wanted_names) or (wanted_ids and cid in wanted_ids):
                 found.append(clip)
-        for sub in _subfolders(folder):
+        for sub in subfolders(folder):
             walk(sub)
 
     walk(mp.GetRootFolder())
@@ -87,10 +87,10 @@ def _apply_to_items(
     applied = 0
     failed_items: List[Dict[str, Any]] = []
     for it in items:
-        uid = _safe(it.GetUniqueId)
-        name = _safe(it.GetName)
+        uid = safe(it.GetUniqueId)
+        name = safe(it.GetName)
         if require_node_graph:
-            graph = _safe(it.GetNodeGraph)
+            graph = safe(it.GetNodeGraph)
             if graph is None:
                 failed_items.append({"id": uid, "name": name, "reason": "no_node_graph"})
                 continue
@@ -174,9 +174,9 @@ def _repair_cdl(spec: Dict[str, Any], repairs: List[str]) -> None:
 def _check_required(op: str, spec: Dict[str, Any], required: Tuple[Tuple[str, Any], ...]) -> None:
     for key, kind in required:
         if kind is _TEXT:
-            _require(spec, key, non_empty_str=True)
+            require(spec, key, non_empty_str=True)
             continue
-        val = _require(spec, key, kind)
+        val = require(spec, key, kind)
         if kind in (dict, list) and not val:
             raise ServalError(f"{op} requires non-empty {key!r} {kind.__name__}", code="INVALID_PARAMS")
 
@@ -232,7 +232,7 @@ def _check_fades(op: str, spec: Dict[str, Any]) -> None:
 def _check_clip_color(op: str, spec: Dict[str, Any]) -> None:
     mapping = spec.get("mapping")
     if mapping is None:
-        _require(spec, "color", non_empty_str=True)
+        require(spec, "color", non_empty_str=True)
         return
     if not isinstance(mapping, dict) or not mapping:
         raise ServalError("set_clip_color 'mapping' must be a non-empty {clipId: color} object", code="INVALID_PARAMS")
@@ -309,10 +309,10 @@ def _dispatch(resolve: Any, op: str, entry: Optional[Op], spec: Dict[str, Any], 
             return {"dryRun": True, "valid": err is None, "error": err}
         preview: Dict[str, Any] = {"dryRun": True, "op": op, "wouldExecute": True}
         if "target" in spec and spec["target"] is not None:
-            tl = _get_timeline(resolve, spec.get("timeline"))
-            items = _resolve_target_items(tl, spec["target"])
+            tl = get_timeline(resolve, spec.get("timeline"))
+            items = resolve_target_items(tl, spec["target"])
             preview["wouldAffectCount"] = len(items)
-            preview["targets"] = [{"id": _safe(it.GetUniqueId), "name": _safe(it.GetName)} for it in items[:25]]
+            preview["targets"] = [{"id": safe(it.GetUniqueId), "name": safe(it.GetName)} for it in items[:25]]
         return preview
 
     return entry.run(resolve, spec)
@@ -337,42 +337,42 @@ def _op_load_project(resolve: Any, spec: Dict[str, Any]) -> Any:
     p = pm.LoadProject(name)
     if p is None:
         raise ServalError(f"Failed to load project {name!r}", code="PROJECT_NOT_FOUND")
-    return {"project": _safe(p.GetName)}
+    return {"project": safe(p.GetName)}
 
 
 def _op_set_timeline(resolve: Any, spec: Dict[str, Any]) -> Any:
-    proj = _get_project(resolve)
-    tl = _get_timeline(resolve, spec["name"])
-    return {"ok": bool(proj.SetCurrentTimeline(tl)), "timeline": _safe(tl.GetName)}
+    proj = get_project(resolve)
+    tl = get_timeline(resolve, spec["name"])
+    return {"ok": bool(proj.SetCurrentTimeline(tl)), "timeline": safe(tl.GetName)}
 
 
 def _op_create_timeline(resolve: Any, spec: Dict[str, Any]) -> Any:
-    proj = _get_project(resolve)
+    proj = get_project(resolve)
     mp = proj.GetMediaPool()
     name = spec["name"]
     tc = spec.get("timecode")
     tl = mp.CreateEmptyTimeline(name, tc) if tc else mp.CreateEmptyTimeline(name)
     if tl is None:
         raise ServalError(f"CreateEmptyTimeline({name!r}) failed (name may already exist)")
-    return {"timeline": _safe(tl.GetName)}
+    return {"timeline": safe(tl.GetName)}
 
 
 def _op_duplicate_timeline(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = _get_timeline(resolve, spec.get("timeline"))
+    tl = get_timeline(resolve, spec.get("timeline"))
     new_name = spec["name"]
     dup = tl.DuplicateTimeline(new_name)
     if dup is None:
         raise ServalError(f"DuplicateTimeline({new_name!r}) failed")
-    return {"timeline": _safe(dup.GetName)}
+    return {"timeline": safe(dup.GetName)}
 
 
 def _op_set_timecode(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = _get_timeline(resolve, spec.get("timeline"))
+    tl = get_timeline(resolve, spec.get("timeline"))
     return {"ok": bool(tl.SetCurrentTimecode(spec["tc"]))}
 
 
 def _op_import_timeline(resolve: Any, spec: Dict[str, Any]) -> Any:
-    proj = _get_project(resolve)
+    proj = get_project(resolve)
     mp = proj.GetMediaPool()
     file_path = os.path.abspath(os.path.expanduser(spec["path"]))
     opts = dict(spec.get("options") or {})
@@ -381,17 +381,17 @@ def _op_import_timeline(resolve: Any, spec: Dict[str, Any]) -> Any:
             opts[k] = spec[k]
     if "sourceClipsFolders" in spec and isinstance(spec["sourceClipsFolders"], list):
         opts["sourceClipsFolders"] = [
-            _find_folder_by_path(mp, str(fp), create=False)
+            find_folder_by_path(mp, str(fp), create=False)
             for fp in spec["sourceClipsFolders"]
         ]
     tl = mp.ImportTimelineFromFile(file_path, opts) if opts else mp.ImportTimelineFromFile(file_path)
     if tl is None:
         raise ServalError(f"ImportTimelineFromFile({file_path!r}) failed")
-    return {"timeline": _safe(tl.GetName)}
+    return {"timeline": safe(tl.GetName)}
 
 
 def _op_import_media(resolve: Any, spec: Dict[str, Any]) -> Any:
-    proj = _get_project(resolve)
+    proj = get_project(resolve)
     mp = proj.GetMediaPool()
     paths = spec.get("paths")
     if isinstance(paths, str):
@@ -406,12 +406,12 @@ def _op_import_media(resolve: Any, spec: Dict[str, Any]) -> Any:
         ]
     else:
         payload = [os.path.abspath(os.path.expanduser(str(p))) for p in paths]
-    items = _iter_values(mp.ImportMedia(payload))
-    return {"imported": len(items), "names": [_safe(x.GetName) for x in items]}
+    items = iter_values(mp.ImportMedia(payload))
+    return {"imported": len(items), "names": [safe(x.GetName) for x in items]}
 
 
 def _op_create_bin(resolve: Any, spec: Dict[str, Any]) -> Any:
-    proj = _get_project(resolve)
+    proj = get_project(resolve)
     mp = proj.GetMediaPool()
     name = spec["name"]
     parent = mp.GetCurrentFolder() if spec.get("under") == "current" else mp.GetRootFolder()
@@ -420,11 +420,11 @@ def _op_create_bin(resolve: Any, spec: Dict[str, Any]) -> Any:
         raise ServalError(f"AddSubFolder({name!r}) failed")
     if spec.get("select", True):
         mp.SetCurrentFolder(folder)
-    return {"folder": _safe(folder.GetName)}
+    return {"folder": safe(folder.GetName)}
 
 
 def _op_append_clips(resolve: Any, spec: Dict[str, Any]) -> Any:
-    proj = _get_project(resolve)
+    proj = get_project(resolve)
     mp = proj.GetMediaPool()
     clip_infos = []
     for entry in spec["clips"]:
@@ -445,21 +445,21 @@ def _op_append_clips(resolve: Any, spec: Dict[str, Any]) -> Any:
 
     target_tl_name = spec.get("timeline")
     if target_tl_name:
-        target_tl = _get_timeline(resolve, str(target_tl_name))
-        with _as_current_timeline(proj, target_tl):
-            added = _iter_values(mp.AppendToTimeline(clip_infos))
+        target_tl = get_timeline(resolve, str(target_tl_name))
+        with as_current_timeline(proj, target_tl):
+            added = iter_values(mp.AppendToTimeline(clip_infos))
     else:
-        target_tl = _safe(proj.GetCurrentTimeline)
-        added = _iter_values(mp.AppendToTimeline(clip_infos))
+        target_tl = safe(proj.GetCurrentTimeline)
+        added = iter_values(mp.AppendToTimeline(clip_infos))
     return {
-        "timeline": _safe(target_tl.GetName) if target_tl is not None else None,
+        "timeline": safe(target_tl.GetName) if target_tl is not None else None,
         "appended": len(added),
-        "ids": [_safe(x.GetUniqueId) for x in added],
+        "ids": [safe(x.GetUniqueId) for x in added],
     }
 
 
 def _op_add_track(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = _get_timeline(resolve, spec.get("timeline"))
+    tl = get_timeline(resolve, spec.get("timeline"))
     tt = str(spec.get("trackType", "video"))
     sub = spec.get("subType")
     ok = tl.AddTrack(tt, sub) if sub else tl.AddTrack(tt)
@@ -467,13 +467,13 @@ def _op_add_track(resolve: Any, spec: Dict[str, Any]) -> Any:
 
 
 def _op_delete_track(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = _get_timeline(resolve, spec.get("timeline"))
+    tl = get_timeline(resolve, spec.get("timeline"))
     return {"ok": bool(tl.DeleteTrack(spec["trackType"], spec["trackIndex"]))}
 
 
 def _track_op(apply: Callable[[Any, str, int, Dict[str, Any]], Any]) -> Callable[[Any, Dict[str, Any]], Any]:
     def run(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-        tl = _get_timeline(resolve, spec.get("timeline"))
+        tl = get_timeline(resolve, spec.get("timeline"))
         entries = spec.get("tracks") or [spec]
         updated = 0
         failed_entries: List[Dict[str, Any]] = []
@@ -499,7 +499,7 @@ def _items_op(
     node_graph: bool = False,
 ) -> Callable[[Any, Dict[str, Any]], Any]:
     def run(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-        items = _resolve_target_items(_get_timeline(resolve, spec.get("timeline")), spec.get("target"))
+        items = resolve_target_items(get_timeline(resolve, spec.get("timeline")), spec.get("target"))
         call_args = args(spec)
         return _apply_to_items(items, lambda obj: getattr(obj, method)(*call_args), require_node_graph=node_graph)
 
@@ -508,27 +508,27 @@ def _items_op(
 
 def _insert_op(method: str) -> Callable[[Any, Dict[str, Any]], Any]:
     def run(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-        it = getattr(_get_timeline(resolve, spec.get("timeline")), method)(spec["name"])
-        return {"ok": it is not None, "id": _safe(it.GetUniqueId) if it else None}
+        it = getattr(get_timeline(resolve, spec.get("timeline")), method)(spec["name"])
+        return {"ok": it is not None, "id": safe(it.GetUniqueId) if it else None}
 
     return run
 
 
 def _op_delete_clips(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = _get_timeline(resolve, spec.get("timeline"))
-    items = _resolve_target_items(tl, spec.get("target"))
+    tl = get_timeline(resolve, spec.get("timeline"))
+    items = resolve_target_items(tl, spec.get("target"))
     ripple = bool(spec.get("ripple", False))
     return {"ok": bool(tl.DeleteClips(items, ripple)), "count": len(items)}
 
 
 def _op_delete_gaps(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = _get_timeline(resolve, spec.get("timeline"))
+    tl = get_timeline(resolve, spec.get("timeline"))
     return {"ok": bool(tl.DeleteGaps())}
 
 
 def _op_trim(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = _get_timeline(resolve, spec.get("timeline"))
-    items = _resolve_target_items(tl, spec.get("target"))
+    tl = get_timeline(resolve, spec.get("timeline"))
+    items = resolve_target_items(tl, spec.get("target"))
     linked = bool(spec.get("linked", True))
     subframe = bool(spec.get("subframe", False))
     has_start = spec.get("start") is not None
@@ -536,9 +536,9 @@ def _op_trim(resolve: Any, spec: Dict[str, Any]) -> Any:
     has_dur = spec.get("duration") is not None
     results = []
     for it in items:
-        r: Dict[str, Any] = {"id": _safe(it.GetUniqueId)}
-        cur_s = _safe(it.GetStart)
-        cur_e = _safe(it.GetEnd)
+        r: Dict[str, Any] = {"id": safe(it.GetUniqueId)}
+        cur_s = safe(it.GetStart)
+        cur_e = safe(it.GetEnd)
         new_s = float(spec["start"]) if has_start else None
         new_e: Optional[float] = None
         if has_end:
@@ -572,15 +572,15 @@ def _op_trim(resolve: Any, spec: Dict[str, Any]) -> Any:
             r["left"] = bool(it.SetLeftOffset(float(spec["leftOffset"]), subframe, linked))
         if spec.get("rightOffset") is not None:
             r["right"] = bool(it.SetRightOffset(float(spec["rightOffset"]), subframe, linked))
-        r["startAfter"] = _safe(it.GetStart)
-        r["endAfter"] = _safe(it.GetEnd)
+        r["startAfter"] = safe(it.GetStart)
+        r["endAfter"] = safe(it.GetEnd)
         results.append(r)
     return {"results": results}
 
 
 def _op_move(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = _get_timeline(resolve, spec.get("timeline"))
-    items = _resolve_target_items(tl, spec.get("target"))
+    tl = get_timeline(resolve, spec.get("timeline"))
+    items = resolve_target_items(tl, spec.get("target"))
     pos: Dict[str, Any] = {}
     if "trackIndex" in spec and spec["trackIndex"] is not None:
         pos["trackIndex"] = int(spec["trackIndex"])
@@ -596,9 +596,9 @@ def _op_move(resolve: Any, spec: Dict[str, Any]) -> Any:
 
 
 def _op_move_items(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = _get_timeline(resolve, spec.get("timeline"))
-    raw_items = _resolve_target_items(tl, spec.get("target"))
-    items = [it for it in raw_items if _safe(it.GetType) != "transition"]
+    tl = get_timeline(resolve, spec.get("timeline"))
+    raw_items = resolve_target_items(tl, spec.get("target"))
+    items = [it for it in raw_items if safe(it.GetType) != "transition"]
     if not items:
         raise ServalError("move_items target resolved to no non-transition clips", code="TARGET_NOT_FOUND")
     pos: Dict[str, Any] = {}
@@ -607,7 +607,7 @@ def _op_move_items(resolve: Any, spec: Dict[str, Any]) -> Any:
     if "startFrame" in spec and spec["startFrame"] is not None:
         pos["startFrame"] = float(spec["startFrame"])
     else:
-        starts = [float(_safe(it.GetStart)) for it in items if _safe(it.GetStart) is not None]
+        starts = [float(safe(it.GetStart)) for it in items if safe(it.GetStart) is not None]
         if starts:
             pos["startFrame"] = min(starts)
     move_linked_items = bool(spec.get("moveLinkedItems", spec.get("linked", False)))
@@ -617,8 +617,8 @@ def _op_move_items(resolve: Any, spec: Dict[str, Any]) -> Any:
 
 
 def _op_add_transition(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = _get_timeline(resolve, spec.get("timeline"))
-    items = _resolve_target_items(tl, spec.get("target"))
+    tl = get_timeline(resolve, spec.get("timeline"))
+    items = resolve_target_items(tl, spec.get("target"))
     opts: Dict[str, Any] = {
         "type": str(spec.get("type", "Cross Dissolve")),
         "category": str(spec.get("category", "simple")),
@@ -631,13 +631,13 @@ def _op_add_transition(resolve: Any, spec: Dict[str, Any]) -> Any:
     for it in items:
         tr = it.AddTransition(opts)
         if tr is not None:
-            created.append(_safe(tr.GetUniqueId))
+            created.append(safe(tr.GetUniqueId))
     return {"added": len(created), "ids": created}
 
 
 def _op_add_effect(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = _get_timeline(resolve, spec.get("timeline"))
-    items = _resolve_target_items(tl, spec.get("target"))
+    tl = get_timeline(resolve, spec.get("timeline"))
+    items = resolve_target_items(tl, spec.get("target"))
     added = 0
     for it in items:
         if it.AddEffect(spec["category"], spec["id"]) is not None:
@@ -646,12 +646,12 @@ def _op_add_effect(resolve: Any, spec: Dict[str, Any]) -> Any:
 
 
 def _op_set_clip_color(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = _get_timeline(resolve, spec.get("timeline"))
+    tl = get_timeline(resolve, spec.get("timeline"))
     mapping = spec.get("mapping")
     if isinstance(mapping, dict):
         id_to_item: Dict[str, Any] = {}
-        for it in _timeline_items(tl):
-            uid = _safe(it.GetUniqueId)
+        for it in timeline_items(tl):
+            uid = safe(it.GetUniqueId)
             if uid:
                 id_to_item[str(uid)] = it
         updated = 0
@@ -663,7 +663,7 @@ def _op_set_clip_color(resolve: Any, spec: Dict[str, Any]) -> Any:
             if it is None:
                 missing.append(str(cid))
                 continue
-            if _safe(it.GetType) == "generator":
+            if safe(it.GetType) == "generator":
                 skipped_generators += 1
                 continue
             if bool(it.SetClipColor(str(color))):
@@ -684,9 +684,9 @@ def _op_set_clip_color(resolve: Any, spec: Dict[str, Any]) -> Any:
             out_col["note"] = "DaVinci Resolve generators (e.g. Solid Color, Text) do not support SetClipColor and were skipped."
         return out_col
 
-    items = _resolve_target_items(tl, spec.get("target"))
+    items = resolve_target_items(tl, spec.get("target"))
     color = spec["color"]
-    non_gen = [it for it in items if _safe(it.GetType) != "generator"]
+    non_gen = [it for it in items if safe(it.GetType) != "generator"]
     skipped_gen = len(items) - len(non_gen)
     res = _apply_to_items(non_gen, lambda it: it.SetClipColor(color)) if non_gen else {"ok": True, "count": 0, "succeeded": 0}
     if skipped_gen:
@@ -696,7 +696,7 @@ def _op_set_clip_color(resolve: Any, spec: Dict[str, Any]) -> Any:
 
 
 def _op_add_marker(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = _get_timeline(resolve, spec.get("timeline"))
+    tl = get_timeline(resolve, spec.get("timeline"))
     frame_id = spec["frame"]
     color = str(spec.get("color", "Blue"))
     name = str(spec.get("name", ""))
@@ -704,7 +704,7 @@ def _op_add_marker(resolve: Any, spec: Dict[str, Any]) -> Any:
     dur = int(spec.get("duration", 1))
     custom = spec.get("customData")
     if "target" in spec and spec["target"] is not None:
-        items = _resolve_target_items(tl, spec["target"])
+        items = resolve_target_items(tl, spec["target"])
         return _apply_to_items(
             items,
             lambda it: it.AddMarker(frame_id, color, name, note, dur, custom)
@@ -716,29 +716,29 @@ def _op_add_marker(resolve: Any, spec: Dict[str, Any]) -> Any:
 
 
 def _op_delete_marker(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = _get_timeline(resolve, spec.get("timeline"))
+    tl = get_timeline(resolve, spec.get("timeline"))
     frame_id = spec["frame"]
     if "target" in spec and spec["target"] is not None:
-        items = _resolve_target_items(tl, spec["target"])
+        items = resolve_target_items(tl, spec["target"])
         return _apply_to_items(items, lambda it: it.DeleteMarkerAtFrame(frame_id))
     return {"ok": bool(tl.DeleteMarkerAtFrame(frame_id))}
 
 
 def _op_normalize_audio(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = _get_timeline(resolve, spec.get("timeline"))
-    items = _resolve_target_items(tl, spec.get("target"))
+    tl = get_timeline(resolve, spec.get("timeline"))
+    items = resolve_target_items(tl, spec.get("target"))
     opts = spec.get("options")
     ok = bool(tl.NormalizeAudioLevel(items, opts) if opts else tl.NormalizeAudioLevel(items))
     return {"ok": ok, "count": len(items)}
 
 
 def _op_detect_scene_cuts(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = _get_timeline(resolve, spec.get("timeline"))
+    tl = get_timeline(resolve, spec.get("timeline"))
     return {"started": bool(tl.DetectSceneCuts())}
 
 
 def _op_create_subtitles(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = _get_timeline(resolve, spec.get("timeline"))
+    tl = get_timeline(resolve, spec.get("timeline"))
     opts = spec.get("options")
     return {"started": bool(tl.CreateSubtitlesFromAudio(opts) if opts else tl.CreateSubtitlesFromAudio())}
 
@@ -776,8 +776,8 @@ def _cdl_args(spec: Dict[str, Any]) -> Tuple[Any, ...]:
 
 
 def _op_apply_auto_color(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = _get_timeline(resolve, spec.get("timeline"))
-    items = _resolve_target_items(tl, spec.get("target"))
+    tl = get_timeline(resolve, spec.get("timeline"))
+    items = resolve_target_items(tl, spec.get("target"))
     auto_guard = bool(spec.get("pageGuard", True))
     with _page_guard(resolve, "color" if auto_guard else None) as switched:
         out_ac = _apply_to_items(items, lambda it: it.ApplyAutoColor())
@@ -792,23 +792,23 @@ def _op_validate_dctl(resolve: Any, spec: Dict[str, Any]) -> Any:
 
 
 def _op_load_render_preset(resolve: Any, spec: Dict[str, Any]) -> Any:
-    proj = _get_project(resolve)
+    proj = get_project(resolve)
     return {"ok": bool(proj.LoadRenderPreset(spec["name"]))}
 
 
 def _op_set_render_settings(resolve: Any, spec: Dict[str, Any]) -> Any:
-    proj = _get_project(resolve)
+    proj = get_project(resolve)
     return {"ok": bool(proj.SetRenderSettings(dict(spec["settings"])))}
 
 
 def _op_add_render_job(resolve: Any, spec: Dict[str, Any]) -> Any:
-    proj = _get_project(resolve)
+    proj = get_project(resolve)
     jid = proj.AddRenderJob()
     return {"jobId": jid}
 
 
 def _op_start_render(resolve: Any, spec: Dict[str, Any]) -> Any:
-    proj = _get_project(resolve)
+    proj = get_project(resolve)
     jids = spec.get("jobIds")
     if isinstance(jids, str):
         jids = [jids]
@@ -817,7 +817,7 @@ def _op_start_render(resolve: Any, spec: Dict[str, Any]) -> Any:
 
 
 def _op_stop_render(resolve: Any, spec: Dict[str, Any]) -> Any:
-    proj = _get_project(resolve)
+    proj = get_project(resolve)
     proj.StopRendering()
     return {"stopped": True}
 
@@ -849,7 +849,7 @@ OPS: Dict[str, Op] = {
     "import_timeline": Op(_op_import_timeline, required=_PATH),
     "import_media": Op(_op_import_media, check=_check_import_media),
     "create_bin": Op(_op_create_bin, required=_NAME),
-    "append_clips": Op(_op_append_clips, check=lambda op, spec: _require_list(spec, "clips", op)),
+    "append_clips": Op(_op_append_clips, check=lambda op, spec: require_list(spec, "clips", op)),
     "add_track": Op(_op_add_track),
     "delete_track": Op(_op_delete_track, required=_TRACK_ID, numeric={"trackIndex": int}),
     "set_track_name": Op(

@@ -5,8 +5,8 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 
-from resolve_core import ServalError, _get_project, _get_timeline, _obj_key, _require_object, _safe
-from audit_log import _append_audit_log
+from resolve_core import ServalError, get_project, get_timeline, obj_key, require_object, safe
+from audit_log import append_audit_log
 from ops import run_op
 
 
@@ -40,18 +40,18 @@ def _collect_snapshot_timelines(resolve: Any, ops_list: List[Any]) -> List[Any]:
     targets: List[Any] = []
     seen_keys = set()
     if uses_current or not explicit_names:
-        cur = _get_timeline(resolve)
-        k = _obj_key(cur)
+        cur = get_timeline(resolve)
+        k = obj_key(cur)
         seen_keys.add(k)
         targets.append(cur)
     for name in explicit_names:
         try:
-            tl = _get_timeline(resolve, name)
+            tl = get_timeline(resolve, name)
         except ServalError as exc:
             if exc.code == "TIMELINE_NOT_FOUND" and name in switch_names:
                 continue
             raise
-        k = _obj_key(tl)
+        k = obj_key(tl)
         if k not in seen_keys:
             seen_keys.add(k)
             targets.append(tl)
@@ -59,10 +59,10 @@ def _collect_snapshot_timelines(resolve: Any, ops_list: List[Any]) -> List[Any]:
 
 
 def _create_snapshots(resolve: Any, ops: List[Any], dry_run: bool, names: List[str]) -> None:
-    proj = _get_project(resolve)
-    orig_cur = _safe(proj.GetCurrentTimeline)
+    proj = get_project(resolve)
+    orig_cur = safe(proj.GetCurrentTimeline)
     for tl in _collect_snapshot_timelines(resolve, ops):
-        snap_name = _next_snapshot_name(_safe(tl.GetName) or "timeline")
+        snap_name = _next_snapshot_name(safe(tl.GetName) or "timeline")
         if not dry_run and tl.DuplicateTimeline(snap_name) is None:
             raise ServalError(f"Failed to create pre-batch snapshot {snap_name!r}", code="SNAPSHOT_FAILED")
         names.append(snap_name)
@@ -71,7 +71,7 @@ def _create_snapshots(resolve: Any, ops: List[Any], dry_run: bool, names: List[s
         # to the newly created duplicate; restore `orig_cur` so the snapshot stays untouched.
         if not proj.SetCurrentTimeline(orig_cur):
             raise ServalError(
-                f"Created snapshot {names!r} but failed to restore active timeline {_safe(orig_cur.GetName) or 'timeline'!r}",
+                f"Created snapshot {names!r} but failed to restore active timeline {safe(orig_cur.GetName) or 'timeline'!r}",
                 code="TIMELINE_SWITCH_FAILED",
             )
 
@@ -93,14 +93,14 @@ def cmd_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     def _audit_batch(attempted: List[Any], aborted: Optional[str]) -> Optional[str]:
         if dry_run:
             return None
-        pm = _safe(resolve.GetProjectManager)
-        proj = _safe(pm.GetCurrentProject) if pm else None
-        tl_now = _safe(proj.GetCurrentTimeline) if proj else None
+        pm = safe(resolve.GetProjectManager)
+        proj = safe(pm.GetCurrentProject) if pm else None
+        tl_now = safe(proj.GetCurrentTimeline) if proj else None
         entry: Dict[str, Any] = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "cmd": "do",
-            "project": _safe(proj.GetName) if proj else None,
-            "timeline": _safe(tl_now.GetName) if tl_now else None,
+            "project": safe(proj.GetName) if proj else None,
+            "timeline": safe(tl_now.GetName) if tl_now else None,
             "snapshot": snapshot_names[0] if snapshot_names else None,
             "ops": attempted,
             "total": len(ops),
@@ -110,7 +110,7 @@ def cmd_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         }
         if aborted:
             entry["aborted"] = aborted
-        return _append_audit_log(entry)
+        return append_audit_log(entry)
 
     if args.get("snapshot"):
         try:
@@ -124,7 +124,7 @@ def cmd_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     for idx, spec in enumerate(ops):
         t0 = time.perf_counter()
         try:
-            res = run_op(resolve, _require_object(spec, f"Operation #{idx}"), dry_run=dry_run)
+            res = run_op(resolve, require_object(spec, f"Operation #{idx}"), dry_run=dry_run)
             results.append({
                 "index": idx,
                 "op": spec.get("op"),

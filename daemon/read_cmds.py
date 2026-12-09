@@ -8,24 +8,24 @@ import subprocess
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
-from media_pool import _clip_prop
+from media_pool import clip_prop
 from resolve_core import (
     ALL_TRACK_TYPES,
     ServalError,
     StaleHandleError,
-    _get_project,
-    _get_timeline,
-    _iter_values,
-    _obj_key,
-    _resolve_target_items,
-    _safe,
-    _subfolders,
-    _tc_to_frames,
-    _tc_to_frames_or_none,
-    _timeline_fps,
-    _track_count,
-    _track_items,
-    _track_label,
+    get_project,
+    get_timeline,
+    iter_values,
+    obj_key,
+    resolve_target_items,
+    safe,
+    subfolders,
+    tc_to_frames,
+    tc_to_frames_or_none,
+    timeline_fps,
+    track_count,
+    track_items,
+    track_label,
 )
 
 
@@ -37,39 +37,39 @@ def _clip_summary(
     *,
     rich: bool = False,
 ) -> Dict[str, Any]:
-    start = _safe(item.GetStart)
-    end = _safe(item.GetEnd)
-    dur = _safe(item.GetDuration)
-    itype = _safe(item.GetType)
+    start = safe(item.GetStart)
+    end = safe(item.GetEnd)
+    dur = safe(item.GetDuration)
+    itype = safe(item.GetType)
     summary: Dict[str, Any] = {
         "index": idx,
-        "id": _safe(item.GetUniqueId),
-        "name": _safe(item.GetName),
+        "id": safe(item.GetUniqueId),
+        "name": safe(item.GetName),
         "type": itype,
-        "track": _track_label(track_type, track_index),
+        "track": track_label(track_type, track_index),
         "trackType": track_type,
         "trackIndex": track_index,
         "start": start,
         "end": end,
         "duration": dur,
-        "enabled": _safe(item.GetClipEnabled),
-        "color": _safe(item.GetClipColor) or "",
+        "enabled": safe(item.GetClipEnabled),
+        "color": safe(item.GetClipColor) or "",
     }
     if rich and itype != "transition":
-        mpi = _safe(item.GetMediaPoolItem)
-        summary["mpiType"] = _safe(lambda: mpi.GetClipProperty("Type")) if mpi is not None else ""
-        summary["compositeMode"] = _safe(lambda: item.GetProperty("CompositeMode"))
-        summary["opacity"] = _safe(lambda: item.GetProperty("Opacity"))
-        summary["fusionCount"] = int(_safe(item.GetFusionCompCount, 0) or 0) if hasattr(item, "GetFusionCompCount") else 0
-        summary["linkedCount"] = len(_iter_values(_safe(item.GetLinkedItems))) if hasattr(item, "GetLinkedItems") else 0
+        mpi = safe(item.GetMediaPoolItem)
+        summary["mpiType"] = safe(lambda: mpi.GetClipProperty("Type")) if mpi is not None else ""
+        summary["compositeMode"] = safe(lambda: item.GetProperty("CompositeMode"))
+        summary["opacity"] = safe(lambda: item.GetProperty("Opacity"))
+        summary["fusionCount"] = int(safe(item.GetFusionCompCount, 0) or 0) if hasattr(item, "GetFusionCompCount") else 0
+        summary["linkedCount"] = len(iter_values(safe(item.GetLinkedItems))) if hasattr(item, "GetLinkedItems") else 0
     return summary
 
 
 def _current_library(pm: Any) -> Any:
-    lib = _safe(lambda: pm.GetCurrentProjectLibrary())
+    lib = safe(lambda: pm.GetCurrentProjectLibrary())
     if lib is not None:
         return lib
-    return _safe(lambda: pm.GetCurrentDatabase())
+    return safe(lambda: pm.GetCurrentDatabase())
 
 
 def _live_handles(resolve: Any) -> Tuple[Any, str]:
@@ -84,42 +84,42 @@ def _live_handles(resolve: Any) -> Tuple[Any, str]:
 
 def cmd_status(resolve: Any) -> Dict[str, Any]:
     pm, version = _live_handles(resolve)
-    proj = _safe(pm.GetCurrentProject)
-    tl = _safe(proj.GetCurrentTimeline) if proj else None
+    proj = safe(pm.GetCurrentProject)
+    tl = safe(proj.GetCurrentTimeline) if proj else None
     return {
         "connected": True,
-        "product": _safe(resolve.GetProductName),
+        "product": safe(resolve.GetProductName),
         "version": version,
-        "page": _safe(resolve.GetCurrentPage),
+        "page": safe(resolve.GetCurrentPage),
         "library": _current_library(pm),
-        "project": _safe(proj.GetName) if proj else None,
-        "timeline": _safe(tl.GetName) if tl else None,
-        "timecode": _safe(tl.GetCurrentTimecode) if tl else None,
-        "rendering": bool(_safe(proj.IsRenderingInProgress, False)) if proj else False,
+        "project": safe(proj.GetName) if proj else None,
+        "timeline": safe(tl.GetName) if tl else None,
+        "timecode": safe(tl.GetCurrentTimecode) if tl else None,
+        "rendering": bool(safe(proj.IsRenderingInProgress, False)) if proj else False,
     }
 
 
 def _track_detail(tl: Any, tt: str, ti: int, clip_count: int, transition_count: int) -> Dict[str, Any]:
     detail: Dict[str, Any] = {
         "index": ti,
-        "track": _track_label(tt, ti),
-        "name": _safe(lambda: tl.GetTrackName(tt, ti)),
-        "enabled": _safe(lambda: tl.GetIsTrackEnabled(tt, ti)),
-        "locked": _safe(lambda: tl.GetIsTrackLocked(tt, ti)),
+        "track": track_label(tt, ti),
+        "name": safe(lambda: tl.GetTrackName(tt, ti)),
+        "enabled": safe(lambda: tl.GetIsTrackEnabled(tt, ti)),
+        "locked": safe(lambda: tl.GetIsTrackLocked(tt, ti)),
         "clips": clip_count,
         "transitions": transition_count,
     }
     if tt == "audio":
-        detail["subType"] = _safe(lambda: tl.GetTrackSubType("audio", ti))
+        detail["subType"] = safe(lambda: tl.GetTrackSubType("audio", ti))
     return detail
 
 
 def _inspect_timeline(tl: Any, proj: Any, *, window_seconds: Any, max_clips: int, rich: bool, markers: bool) -> Dict[str, Any]:
-    fps = _timeline_fps(tl, proj)
-    tc = _safe(tl.GetCurrentTimecode)
-    start_f = _safe(tl.GetStartFrame)
-    end_f = _safe(tl.GetEndFrame)
-    playhead_f = _tc_to_frames_or_none(tc, fps)
+    fps = timeline_fps(tl, proj)
+    tc = safe(tl.GetCurrentTimecode)
+    start_f = safe(tl.GetStartFrame)
+    end_f = safe(tl.GetEndFrame)
+    playhead_f = tc_to_frames_or_none(tc, fps)
 
     tracks_info: Dict[str, int] = {}
     track_details: Dict[str, List[Dict[str, Any]]] = {}
@@ -129,18 +129,18 @@ def _inspect_timeline(tl: Any, proj: Any, *, window_seconds: Any, max_clips: int
     win_frames = int(float(window_seconds) * fps) if window_seconds is not None else None
 
     for tt in ALL_TRACK_TYPES:
-        tcount = _track_count(tl, tt)
+        tcount = track_count(tl, tt)
         tracks_info[tt] = tcount
         track_details[tt] = []
         for ti in range(1, tcount + 1):
-            items = _track_items(tl, tt, ti)
+            items = track_items(tl, tt, ti)
             total_clips += len(items)
             t_trans = 0
             for c_idx, item in enumerate(items):
-                if _safe(item.GetType) == "transition":
+                if safe(item.GetType) == "transition":
                     t_trans += 1
-                s_f = _safe(item.GetStart)
-                e_f = _safe(item.GetEnd)
+                s_f = safe(item.GetStart)
+                e_f = safe(item.GetEnd)
                 if win_frames is not None and playhead_f is not None and s_f is not None and e_f is not None:
                     if e_f < playhead_f - win_frames or s_f > playhead_f + win_frames:
                         continue
@@ -150,10 +150,10 @@ def _inspect_timeline(tl: Any, proj: Any, *, window_seconds: Any, max_clips: int
                 clips.append(_clip_summary(item, tt, ti, c_idx, rich=rich))
             track_details[tt].append(_track_detail(tl, tt, ti, len(items) - t_trans, t_trans))
 
-    cur_item = _safe(tl.GetCurrentVideoItem)
-    sel_items = _iter_values(_safe(tl.GetSelectedClips))
+    cur_item = safe(tl.GetCurrentVideoItem)
+    sel_items = iter_values(safe(tl.GetSelectedClips))
     tl_data: Dict[str, Any] = {
-        "name": _safe(tl.GetName),
+        "name": safe(tl.GetName),
         "fps": fps,
         "startFrame": start_f,
         "endFrame": end_f,
@@ -164,11 +164,11 @@ def _inspect_timeline(tl: Any, proj: Any, *, window_seconds: Any, max_clips: int
         "totalClips": total_clips,
         "clips": clips,
         "clipsTruncated": truncated,
-        "playheadItem": _safe(cur_item.GetName) if cur_item else None,
-        "selectedIds": [_safe(s.GetUniqueId) for s in sel_items],
+        "playheadItem": safe(cur_item.GetName) if cur_item else None,
+        "selectedIds": [safe(s.GetUniqueId) for s in sel_items],
     }
     if markers:
-        tl_data["markers"] = _safe(tl.GetMarkers) or {}
+        tl_data["markers"] = safe(tl.GetMarkers) or {}
     return tl_data
 
 
@@ -178,25 +178,25 @@ def _media_pool_folders(mp: Any) -> List[Dict[str, Any]]:
     def walk(folder: Any, path: str) -> None:
         if folder is None or len(folders) >= 40:
             return
-        fclips = _iter_values(_safe(folder.GetClipList))
+        fclips = iter_values(safe(folder.GetClipList))
         folders.append({
             "path": path,
             "clipCount": len(fclips),
             "clips": [
                 {
-                    "name": _safe(c.GetName),
-                    "id": _safe(c.GetUniqueId),
-                    "type": _clip_prop(c, "Type"),
-                    "duration": _clip_prop(c, "Duration"),
-                    "fps": _clip_prop(c, "FPS"),
+                    "name": safe(c.GetName),
+                    "id": safe(c.GetUniqueId),
+                    "type": clip_prop(c, "Type"),
+                    "duration": clip_prop(c, "Duration"),
+                    "fps": clip_prop(c, "FPS"),
                 }
                 for c in fclips[:40]
             ],
         })
-        for sub in _subfolders(folder):
-            walk(sub, f"{path}/{_safe(sub.GetName, '?')}")
+        for sub in subfolders(folder):
+            walk(sub, f"{path}/{safe(sub.GetName, '?')}")
 
-    walk(_safe(mp.GetRootFolder), "Master")
+    walk(safe(mp.GetRootFolder), "Master")
     return folders
 
 
@@ -208,11 +208,11 @@ def cmd_inspect(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
 
     pm, version = _live_handles(resolve)
 
-    proj = _safe(pm.GetCurrentProject)
+    proj = safe(pm.GetCurrentProject)
     out: Dict[str, Any] = {
-        "product": _safe(resolve.GetProductName),
+        "product": safe(resolve.GetProductName),
         "version": version,
-        "page": _safe(resolve.GetCurrentPage),
+        "page": safe(resolve.GetCurrentPage),
         "library": _current_library(pm),
         "project": None,
         "timeline": None,
@@ -220,21 +220,21 @@ def cmd_inspect(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     if proj is None:
         return out
 
-    tl_count = int(_safe(proj.GetTimelineCount, 0) or 0)
+    tl_count = int(safe(proj.GetTimelineCount, 0) or 0)
     timelines = []
     for i in range(1, min(tl_count, 50) + 1):
-        t = _safe(lambda idx=i: proj.GetTimelineByIndex(idx))
+        t = safe(lambda idx=i: proj.GetTimelineByIndex(idx))
         if t is not None:
-            timelines.append(_safe(t.GetName))
+            timelines.append(safe(t.GetName))
 
     out["project"] = {
-        "name": _safe(proj.GetName),
+        "name": safe(proj.GetName),
         "timelineCount": tl_count,
         "timelines": timelines,
-        "rendering": bool(_safe(proj.IsRenderingInProgress, False)),
+        "rendering": bool(safe(proj.IsRenderingInProgress, False)),
     }
 
-    tl = _get_timeline(resolve, str(timeline_name)) if timeline_name else _safe(proj.GetCurrentTimeline)
+    tl = get_timeline(resolve, str(timeline_name)) if timeline_name else safe(proj.GetCurrentTimeline)
     if tl is not None:
         out["timeline"] = _inspect_timeline(
             tl,
@@ -246,12 +246,12 @@ def cmd_inspect(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         )
 
     if args.get("media"):
-        mp = _safe(proj.GetMediaPool)
+        mp = safe(proj.GetMediaPool)
         if mp is not None:
             out["mediaPool"] = _media_pool_folders(mp)
 
     if args.get("render"):
-        out["renderJobs"] = _safe(proj.GetRenderJobList) or []
+        out["renderJobs"] = safe(proj.GetRenderJobList) or []
 
     return out
 
@@ -265,19 +265,19 @@ def cmd_frame(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     if parent:
         os.makedirs(parent, exist_ok=True)
 
-    tl = _get_timeline(resolve, args.get("timeline"))
-    proj = _get_project(resolve)
-    fps = _timeline_fps(tl, proj)
+    tl = get_timeline(resolve, args.get("timeline"))
+    proj = get_project(resolve)
+    fps = timeline_fps(tl, proj)
 
     if args.get("offset") is not None:
         frame_offset = int(args["offset"])
     elif args.get("tc"):
-        start_f = int(_safe(tl.GetStartFrame, 0) or 0)
-        frame_offset = max(0, _tc_to_frames(str(args["tc"]), fps) - start_f)
+        start_f = int(safe(tl.GetStartFrame, 0) or 0)
+        frame_offset = max(0, tc_to_frames(str(args["tc"]), fps) - start_f)
     else:
-        start_f = int(_safe(tl.GetStartFrame, 0) or 0)
-        tc = _safe(tl.GetCurrentTimecode)
-        frame_offset = max(0, _tc_to_frames(tc, fps) - start_f) if tc else 0
+        start_f = int(safe(tl.GetStartFrame, 0) or 0)
+        tc = safe(tl.GetCurrentTimecode)
+        frame_offset = max(0, tc_to_frames(tc, fps) - start_f) if tc else 0
 
     opts: Dict[str, Any] = {
         "outputType": "file",
@@ -296,7 +296,7 @@ def cmd_frame(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
 
     target = args.get("target")
     if target is not None:
-        item = _resolve_target_items(tl, target)[0]
+        item = resolve_target_items(tl, target)[0]
         res = item.ExportFrame(frame_offset, opts)
     else:
         res = tl.ExportFrame(frame_offset, opts)
@@ -386,29 +386,29 @@ def cmd_diff(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
             raise ServalError(f"Invalid frame offset in diff: {f!r}", code="INVALID_PARAMS")
         frames.append(int(f))
 
-    proj = _get_project(resolve)
-    orig_tl = _safe(proj.GetCurrentTimeline)
-    tl_a = _get_timeline(resolve, name_a.strip())
+    proj = get_project(resolve)
+    orig_tl = safe(proj.GetCurrentTimeline)
+    tl_a = get_timeline(resolve, name_a.strip())
     name_b = args.get("b")
     if isinstance(name_b, str) and name_b.strip():
-        tl_b = _get_timeline(resolve, name_b.strip())
+        tl_b = get_timeline(resolve, name_b.strip())
     else:
         if orig_tl is None:
             raise ServalError("No current timeline open for '--b' default", code="NO_TIMELINE")
         tl_b = orig_tl
 
-    real_a = _safe(tl_a.GetName) or name_a.strip()
-    real_b = _safe(tl_b.GetName) or (name_b.strip() if isinstance(name_b, str) else "")
+    real_a = safe(tl_a.GetName) or name_a.strip()
+    real_b = safe(tl_b.GetName) or (name_b.strip() if isinstance(name_b, str) else "")
     max_dim = int(args.get("max_dim", 640))
     quality = int(args.get("quality", 95))
     keep_dir = args.get("out_dir")
     ffmpeg_bin = shutil.which("ffmpeg")
 
     def _export_set(tl_obj: Any, tag: str, out_dir: str) -> Dict[int, str]:
-        if _obj_key(_safe(proj.GetCurrentTimeline)) != _obj_key(tl_obj):
+        if obj_key(safe(proj.GetCurrentTimeline)) != obj_key(tl_obj):
             if not proj.SetCurrentTimeline(tl_obj):
                 raise ServalError(
-                    f"Failed to switch to timeline {_safe(tl_obj.GetName)!r} for diff export",
+                    f"Failed to switch to timeline {safe(tl_obj.GetName)!r} for diff export",
                     code="TIMELINE_SWITCH_FAILED",
                     retryable=True,
                 )
@@ -421,7 +421,7 @@ def cmd_diff(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
             )
             if not isinstance(res, dict) or not res.get("success") or not os.path.isfile(fp):
                 err = res.get("error") if isinstance(res, dict) else f"ExportFrame returned {res!r}"
-                raise ServalError(f"ExportFrame failed on {_safe(tl_obj.GetName)!r} @ frame {fr}: {err}")
+                raise ServalError(f"ExportFrame failed on {safe(tl_obj.GetName)!r} @ frame {fr}: {err}")
             paths[fr] = fp
         return paths
 
@@ -438,8 +438,8 @@ def cmd_diff(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
             paths_a = _export_set(tl_a, "a", work_dir)
             paths_b = _export_set(tl_b, "b", work_dir)
         finally:
-            if orig_tl is not None and _obj_key(_safe(proj.GetCurrentTimeline)) != _obj_key(orig_tl):
-                _safe(lambda: proj.SetCurrentTimeline(orig_tl))
+            if orig_tl is not None and obj_key(safe(proj.GetCurrentTimeline)) != obj_key(orig_tl):
+                safe(lambda: proj.SetCurrentTimeline(orig_tl))
 
         frame_results: List[Dict[str, Any]] = []
         numeric_psnrs: List[float] = []
@@ -459,11 +459,11 @@ def cmd_diff(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     all_identical = all(bool(r.get("identical")) for r in frame_results)
     all_bit_exact = all(bool(r.get("bitExact")) for r in frame_results)
     min_psnr: Any = "inf" if (all_bit_exact and not numeric_psnrs) else (round(min(numeric_psnrs), 2) if numeric_psnrs else None)
-    cur_after = _safe(proj.GetCurrentTimeline)
+    cur_after = safe(proj.GetCurrentTimeline)
     return {
         "timelineA": real_a,
         "timelineB": real_b,
-        "restoredTimeline": _safe(cur_after.GetName) if cur_after is not None else None,
+        "restoredTimeline": safe(cur_after.GetName) if cur_after is not None else None,
         "allIdentical": all_identical,
         "allBitExact": all_bit_exact,
         "minPsnrDb": min_psnr,
@@ -483,7 +483,7 @@ def cmd_thumbs(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     if parent:
         os.makedirs(parent, exist_ok=True)
 
-    tl = _get_timeline(resolve, args.get("timeline"))
+    tl = get_timeline(resolve, args.get("timeline"))
     opts: Dict[str, Any] = {
         "outputType": "file",
         "filePath": out_path,

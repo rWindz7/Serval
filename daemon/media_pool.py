@@ -4,7 +4,7 @@ import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from resolve_core import ServalError, _iter_values, _safe, _subfolders, _tc_to_frames_or_none
+from resolve_core import ServalError, iter_values, safe, subfolders, tc_to_frames_or_none
 
 
 _STILL_TYPES = {
@@ -60,13 +60,13 @@ _VIRTUAL_CLIP_TYPES = _COMPOUND_TYPES | {
 _IMAGE_SEQ_RE = re.compile(r"\[(\d+)-(\d+)\]")
 
 
-def _is_image_sequence_path(file_path: str) -> bool:
+def is_image_sequence_path(file_path: str) -> bool:
     if not file_path:
         return False
     return _IMAGE_SEQ_RE.search(os.path.basename(file_path)) is not None
 
 
-def _image_sequence_exists(file_path: str) -> bool:
+def image_sequence_exists(file_path: str) -> bool:
     base = os.path.basename(file_path)
     m = _IMAGE_SEQ_RE.search(base)
     if not m:
@@ -83,27 +83,27 @@ def _image_sequence_exists(file_path: str) -> bool:
     return False
 
 
-def _is_still_clip(clip_type: Any, file_path: str = "", frames: Any = None) -> bool:
+def is_still_clip(clip_type: Any, file_path: str = "", frames: Any = None) -> bool:
     t = str(clip_type or "").strip().lower()
     if t in _STILL_TYPES:
         return True
-    if file_path and not _is_image_sequence_path(file_path):
+    if file_path and not is_image_sequence_path(file_path):
         ext = os.path.splitext(file_path)[1].lower()
         if ext in _STILL_EXTS and (frames is None or str(frames).strip() in ("", "1")):
             return True
     return False
 
 
-def _is_compound_clip(clip_type: Any) -> bool:
+def is_compound_clip(clip_type: Any) -> bool:
     return str(clip_type or "").strip().lower() in _COMPOUND_TYPES
 
 
-def _is_virtual_clip(clip_type: Any) -> bool:
+def is_virtual_clip(clip_type: Any) -> bool:
     return str(clip_type or "").strip().lower() in _VIRTUAL_CLIP_TYPES
 
 
-def _clip_prop(mpi: Any, key: str) -> Any:
-    return _safe(lambda: mpi.GetClipProperty(key))
+def clip_prop(mpi: Any, key: str) -> Any:
+    return safe(lambda: mpi.GetClipProperty(key))
 
 
 def _walk_media_pool(mp: Any) -> List[Tuple[str, Any, Any]]:
@@ -112,12 +112,12 @@ def _walk_media_pool(mp: Any) -> List[Tuple[str, Any, Any]]:
     def walk(folder: Any, path: str) -> None:
         if folder is None:
             return
-        for clip in _iter_values(_safe(folder.GetClipList)):
+        for clip in iter_values(safe(folder.GetClipList)):
             out.append((path, folder, clip))
-        for sub in _subfolders(folder):
-            walk(sub, f"{path}/{_safe(sub.GetName, '?')}")
+        for sub in subfolders(folder):
+            walk(sub, f"{path}/{safe(sub.GetName, '?')}")
 
-    walk(_safe(mp.GetRootFolder), "Master")
+    walk(safe(mp.GetRootFolder), "Master")
     return out
 
 
@@ -127,9 +127,9 @@ class MediaPoolIndex:
         self.by_name: Dict[str, List[Any]] = {}
         self.by_path: Dict[str, Any] = {}
         for _fpath, _folder, clip in _walk_media_pool(mp):
-            uid = _safe(clip.GetUniqueId)
-            name = _safe(clip.GetName)
-            fpath = _clip_prop(clip, "File Path")
+            uid = safe(clip.GetUniqueId)
+            name = safe(clip.GetName)
+            fpath = clip_prop(clip, "File Path")
             if uid:
                 self.by_id[str(uid)] = clip
             if name:
@@ -182,12 +182,12 @@ class MediaPoolIndex:
         )
 
 
-def _mpi_frames(mpi: Any) -> Optional[int]:
-    raw = str(_clip_prop(mpi, "Frames")).strip()
+def mpi_frames(mpi: Any) -> Optional[int]:
+    raw = str(clip_prop(mpi, "Frames")).strip()
     return int(raw) if raw.isdigit() else None
 
 
-def _mpi_duration_frames(mpi: Any, fps: float) -> Optional[int]:
-    raw = _clip_prop(mpi, "Duration")
-    frames = _tc_to_frames_or_none(str(raw), fps) if raw else None
+def mpi_duration_frames(mpi: Any, fps: float) -> Optional[int]:
+    raw = clip_prop(mpi, "Duration")
+    frames = tc_to_frames_or_none(str(raw), fps) if raw else None
     return frames if frames and frames > 0 else None

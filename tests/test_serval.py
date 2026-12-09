@@ -142,12 +142,12 @@ def test_skill_sync_and_tc_math():
     # Drop-frame `;` TC math in both the strict and the lenient parser
     import resolve_core as core
 
-    assert core._tc_to_frames("01:00:00;00", 29.97) == 107892
-    assert core._tc_to_frames_or_none("01:00:00;00", 29.97) == 107892
-    assert core._tc_to_frames("00:01:00;02", 29.97) == 1800
-    assert core._tc_to_frames_or_none("00:10:00;00", 29.97) == 17982
-    assert core._tc_to_frames_or_none("01:00:00;00", 59.94) == 215784
-    assert core._tc_to_frames("01:00:00:00", 29.97) == 108000
+    assert core.tc_to_frames("01:00:00;00", 29.97) == 107892
+    assert core.tc_to_frames_or_none("01:00:00;00", 29.97) == 107892
+    assert core.tc_to_frames("00:01:00;02", 29.97) == 1800
+    assert core.tc_to_frames_or_none("00:10:00;00", 29.97) == 17982
+    assert core.tc_to_frames_or_none("01:00:00;00", 59.94) == 215784
+    assert core.tc_to_frames("01:00:00:00", 29.97) == 108000
 
 
 def test_daemon_stdlib_only():
@@ -335,16 +335,16 @@ def test_audit_rotation():
         os.replace = flaky_replace
         try:
             for i in range(3):
-                err = audit_log._append_audit_log({"cmd": "do", "i": i})
+                err = audit_log.append_audit_log({"cmd": "do", "i": i})
                 assert err and "in use" in err, err
                 assert archive_state() == archives, archive_state()
             with open(rot_path) as fh:
                 assert [json.loads(l)["i"] for l in fh.read().splitlines()[1:]] == [0, 1, 2]
             fail["src"] = f"{rot_path}.2"
-            err = audit_log._append_audit_log({"cmd": "do", "i": 3})
+            err = audit_log.append_audit_log({"cmd": "do", "i": 3})
             assert err and "in use" in err, err
             fail["src"] = None
-            assert audit_log._append_audit_log({"cmd": "do", "i": 4}) is None
+            assert audit_log.append_audit_log({"cmd": "do", "i": 4}) is None
             st = archive_state()
             assert st[1].startswith("LIVE") and [st[n] for n in range(2, 6)] == ["ARCHIVE1", "ARCHIVE2", "ARCHIVE3", "ARCHIVE4"], st
         finally:

@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from typing import Any, Dict, List, Optional
 
-from resolve_core import ServalError, _get_project, _get_timeline, _require, _require_object, _safe
+from resolve_core import ServalError, get_project, get_timeline, require, require_object, safe
 
 
 EXPORT_FORMAT_MAP = {
@@ -22,8 +22,8 @@ EXPORT_FORMAT_MAP = {
 
 
 def op_export_timeline(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
-    tl = _get_timeline(resolve, spec.get("timeline"))
-    out_path = os.path.abspath(os.path.expanduser(_require(spec, "path", non_empty_str=True, where="")))
+    tl = get_timeline(resolve, spec.get("timeline"))
+    out_path = os.path.abspath(os.path.expanduser(require(spec, "path", non_empty_str=True, where="")))
     fmt = str(spec.get("format", "otio")).lower()
     if fmt not in EXPORT_FORMAT_MAP:
         raise ServalError(
@@ -39,7 +39,7 @@ def op_export_timeline(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> 
     if dry_run:
         return {
             "dryRun": True,
-            "timeline": _safe(tl.GetName),
+            "timeline": safe(tl.GetName),
             "path": out_path,
             "format": fmt,
             "constant": type_attr,
@@ -51,7 +51,7 @@ def op_export_timeline(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> 
     ok = bool(tl.Export(out_path, export_type, export_sub))
     return {
         "dryRun": False,
-        "timeline": _safe(tl.GetName),
+        "timeline": safe(tl.GetName),
         "path": out_path,
         "format": fmt,
         "ok": ok,
@@ -93,7 +93,7 @@ def _base_render_settings(spec: Dict[str, Any], target_dir: str, warnings: List[
 
 
 def _render_job_settings(idx: int, job: Any, base_settings: Dict[str, Any], warnings: List[str]) -> Dict[str, Any]:
-    _require_object(job, f"Render job #{idx}")
+    require_object(job, f"Render job #{idx}")
     s = dict(base_settings)
     if job.get("name"):
         s["CustomName"] = str(job["name"])
@@ -131,11 +131,11 @@ def _render_job_settings(idx: int, job: Any, base_settings: Dict[str, Any], warn
 
 
 def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
-    proj = _get_project(resolve)
-    tl = _get_timeline(resolve, spec.get("timeline"))
+    proj = get_project(resolve)
+    tl = get_timeline(resolve, spec.get("timeline"))
     preset = spec.get("preset")
     render_mode = spec.get("renderMode")  # 0=Individual clips, 1=Single clip
-    target_dir = _require(spec, "targetDir", non_empty_str=True, where="")
+    target_dir = require(spec, "targetDir", non_empty_str=True, where="")
     target_dir = os.path.abspath(os.path.expanduser(target_dir))
 
     warnings: List[str] = []
@@ -152,7 +152,7 @@ def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool)
     start_render = bool(spec.get("startRender", False))
     export_spec = spec.get("exportTimeline")
     if export_spec is not None:
-        export_spec = dict(_require_object(export_spec, "'exportTimeline'"))
+        export_spec = dict(require_object(export_spec, "'exportTimeline'"))
         if "timeline" not in export_spec and spec.get("timeline") is not None:
             export_spec["timeline"] = spec.get("timeline")
 
@@ -166,7 +166,7 @@ def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool)
     if dry_run:
         return with_export({
             "dryRun": True,
-            "timeline": _safe(tl.GetName),
+            "timeline": safe(tl.GetName),
             "preset": preset,
             "renderMode": render_mode,
             "targetDir": target_dir,
@@ -179,7 +179,7 @@ def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool)
     if not normalized_jobs:
         return with_export({
             "dryRun": False,
-            "timeline": _safe(tl.GetName),
+            "timeline": safe(tl.GetName),
             "queuedJobIds": [],
             "started": False,
             "warnings": warnings,
@@ -188,7 +188,7 @@ def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool)
     os.makedirs(target_dir, exist_ok=True)
     if not proj.SetCurrentTimeline(tl):
         raise ServalError(
-            f"SetCurrentTimeline({_safe(tl.GetName)!r}) returned False",
+            f"SetCurrentTimeline({safe(tl.GetName)!r}) returned False",
             code="TIMELINE_SWITCH_FAILED",
             retryable=True,
         )
@@ -222,7 +222,7 @@ def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool)
 
     return with_export({
         "dryRun": False,
-        "timeline": _safe(tl.GetName),
+        "timeline": safe(tl.GetName),
         "queuedJobIds": queued_ids,
         "started": started,
         "warnings": warnings,

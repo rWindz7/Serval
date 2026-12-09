@@ -57,7 +57,7 @@ def _write_all(fd: int, data: bytes) -> None:
         written += n
 
 
-def _append_audit_log(entry: Dict[str, Any]) -> Optional[str]:
+def append_audit_log(entry: Dict[str, Any]) -> Optional[str]:
     path = _audit_log_path()
     if not path:
         return None
