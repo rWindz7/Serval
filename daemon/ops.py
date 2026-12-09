@@ -1249,13 +1249,14 @@ def _validate_numeric_params(op: str, spec: Dict[str, Any]) -> None:
         if val is None:
             continue
         try:
-            if not math.isfinite(kind(val)):
-                raise ValueError(val)
+            finite = math.isfinite(kind(val))
         except (TypeError, ValueError, OverflowError):
+            finite = False
+        if not finite:
             raise OpError(
                 f"Parameter {key!r} must be {'an integer' if kind is int else 'a number'}, got {val!r}",
                 code="INVALID_PARAMS",
-            ) from None
+            )
 
 
 def _exec_single_op(resolve: Any, spec: Dict[str, Any], *, dry_run: bool = False) -> Any:

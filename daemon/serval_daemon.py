@@ -215,8 +215,9 @@ class ResolveSession:
             nonlocal last_exc
             if not call.done():
                 return None
-            if call.exception() is not None:
-                last_exc = call.exception()
+            exc = call.exception()
+            if exc is not None:
+                last_exc = exc
                 return None
             return call.result()
 
