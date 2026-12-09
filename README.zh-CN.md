@@ -110,8 +110,8 @@ DaVinci Resolve Studio 21.2+  （长连接持有 `scriptapp("Resolve")` 句柄�
 ### 1. 编译并安装 CLI
 
 ```bash
-git clone https://github.com/<your-username>/serval.git
-cd serval
+git clone https://github.com/rWindz7/Serval.git
+cd Serval
 cargo build --release
 
 # macOS / Linux：软链到 PATH（保持仓库目录结构，便于自动定位 daemon/serval_daemon.py）
@@ -128,10 +128,10 @@ ln -sf "$(pwd)/target/release/serval" ~/.local/bin/serval
 
 ```bash
 # 通过 Claude Code / Codex 插件市场一键安装
-claude plugin marketplace add <your-username>/serval
+claude plugin marketplace add rWindz7/Serval
 claude plugin install serval@serval
 
-codex plugin marketplace add <your-username>/serval
+codex plugin marketplace add rWindz7/Serval
 codex plugin add serval@serval
 
 # 或直接从本地克隆软链

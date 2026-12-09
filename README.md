@@ -110,8 +110,8 @@ Every mutating workflow supports `--dry-run` (zero writes to Resolve) and `--sna
 ### 1. Build & Install the CLI
 
 ```bash
-git clone https://github.com/<your-username>/serval.git
-cd serval
+git clone https://github.com/rWindz7/Serval.git
+cd Serval
 cargo build --release
 
 # macOS / Linux: symlink onto PATH (keeps `daemon/serval_daemon.py` discoverable relative to the repo)
@@ -128,10 +128,10 @@ Serval ships ready-to-use plugin marketplace manifests (`.claude-plugin/marketpl
 
 ```bash
 # Via Claude Code / Codex plugin marketplace
-claude plugin marketplace add <your-username>/serval
+claude plugin marketplace add rWindz7/Serval
 claude plugin install serval@serval
 
-codex plugin marketplace add <your-username>/serval
+codex plugin marketplace add rWindz7/Serval
 codex plugin add serval@serval
 
 # Or symlink directly from a local checkout
