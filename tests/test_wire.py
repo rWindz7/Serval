@@ -44,6 +44,28 @@ def test_conflicting_dry_run_flags_rejected():
         assert s.exec(color) == before
 
 
+def test_unexpected_handler_error_is_internal_error():
+    with Serval() as s:
+        s.exec(
+            "import sys\n"
+            "daemon_cls = sys.modules['__main__'].ServalDaemon\n"
+            "original = daemon_cls.handle_request\n"
+            "def handle_request(self, req):\n"
+            "    if req.get('cmd') == 'boom':\n"
+            "        raise RuntimeError('kaboom')\n"
+            "    return original(self, req)\n"
+            "daemon_cls.handle_request = handle_request\n"
+            "result = True"
+        )
+        pid = s.pid
+        resp = raw_request(s, {"id": 42, "cmd": "boom"})
+        ed = resp["errorDetail"]
+        assert resp["id"] == 42 and resp["ok"] is False and ed["code"] == "INTERNAL_ERROR", resp
+        assert "RuntimeError" in ed["message"] and "kaboom" in ed["message"], resp
+        assert raw_request(s, {"id": 43, "cmd": "ping"})["ok"] is True
+        assert s.pid == pid
+
+
 def test_param_and_wire_validation():
     with Serval(SERVAL_CONN_TIMEOUT="0.25") as s:
         for spec in (
