@@ -987,28 +987,17 @@ fn run_doctor(no_probe: bool, pretty: bool) -> Result<(String, bool), String> {
         match rpc_call("status", "{}", false, spawn_daemon_if_missing, 10) {
             Ok((resp, ok)) => {
                 let ms = tp.elapsed().as_secs_f64() * 1000.0;
-                match json_codec::compact_object(&resp) {
-                    Ok(valid_resp) => {
-                        if !ok {
-                            issues.push(
-                                "Live probe returned ok=false (see liveProbe.response for details)."
-                                    .into(),
-                            );
-                        }
-                        format!(
-                            "{{\"ok\":{},\"latencyMs\":{:.2},\"response\":{}}}",
-                            ok, ms, valid_resp
-                        )
-                    }
-                    Err(e) => {
-                        issues.push(format!("Live probe returned invalid JSON: {e}"));
-                        format!(
-                            "{{\"ok\":false,\"latencyMs\":{:.2},\"error\":{}}}",
-                            ms,
-                            json_escape(&format!("Invalid probe JSON: {e}"))
-                        )
-                    }
+                if !ok {
+                    issues.push(
+                        "Live probe returned ok=false (see liveProbe.response for details).".into(),
+                    );
                 }
+                format!(
+                    "{{\"ok\":{},\"latencyMs\":{:.2},\"response\":{}}}",
+                    ok,
+                    ms,
+                    resp.trim_end()
+                )
             }
             Err(e) => {
                 issues.push(format!("Live probe failed: {e}"));
@@ -2175,9 +2164,6 @@ fn cmd_diff(args: &[String], pretty: bool) -> Result<(String, bool), CliError> {
                     })
                     .collect();
                 let nums = nums?;
-                if nums.is_empty() {
-                    return Err("--frames requires at least one frame offset".into());
-                }
                 has_frames = true;
                 fields.push(format!("\"frames\":[{}]", nums.join(",")));
             }
