@@ -312,12 +312,8 @@ def _error_envelope(req_id: Any, exc: BaseException, ms: float) -> Dict[str, Any
     return payload
 
 
-def _encode(resp: Dict[str, Any], pretty: bool) -> bytes:
-    if pretty:
-        text = json.dumps(resp, ensure_ascii=False, indent=2, allow_nan=False)
-    else:
-        text = json.dumps(resp, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    return (text + "\n").encode("utf-8")
+def _encode(resp: Dict[str, Any]) -> bytes:
+    return (json.dumps(resp, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
 
 
 def _read_line(conn: socket.socket, conn_timeout: float) -> bytes:
@@ -635,7 +631,7 @@ class ServalDaemon:
             except ServalError as exc:
                 ms = round(conn_timeout * 1000, 2) if exc.code == "REQUEST_TIMEOUT" else 0.0
                 conn.settimeout(conn_timeout)
-                _send(conn, _encode(_error_envelope(None, exc, ms), pretty=False))
+                _send(conn, _encode(_error_envelope(None, exc, ms)))
                 _drain(conn)
                 return
             except OSError:
@@ -643,15 +639,15 @@ class ServalDaemon:
             if not line:
                 return
             conn.settimeout(conn_timeout)
-            resp, pretty = self._respond(line)
+            resp = self._respond(line)
             try:
-                wire = _encode(resp, pretty)
+                wire = _encode(resp)
             except (TypeError, ValueError) as exc:
                 failed = ServalError(f"Response serialization failed: {exc}", code="SERIALIZATION_ERROR")
-                wire = _encode(_error_envelope(resp.get("id"), failed, resp.get("ms", 0.0)), pretty=False)
+                wire = _encode(_error_envelope(resp.get("id"), failed, resp.get("ms", 0.0)))
             _send(conn, wire)
 
-    def _respond(self, line: bytes) -> Tuple[Dict[str, Any], bool]:
+    def _respond(self, line: bytes) -> Dict[str, Any]:
         try:
             req = json.loads(line.decode("utf-8"), parse_constant=_reject_json_constant)
             if not isinstance(req, dict):
@@ -660,10 +656,10 @@ class ServalDaemon:
                 token = req.get("token")
                 if not isinstance(token, str) or not hmac.compare_digest(token, self._auth_token):
                     unauthorized = ServalError("Unauthorized: invalid or missing daemon auth token", code="UNAUTHORIZED")
-                    return _error_envelope(req.get("id"), unauthorized, 0.0), False
-            return self.handle_request(req), bool(req.get("pretty", False))
+                    return _error_envelope(req.get("id"), unauthorized, 0.0)
+            return self.handle_request(req)
         except Exception as exc:
-            return _error_envelope(None, ServalError(f"Invalid JSON request: {exc}", code="INVALID_JSON"), 0.0), False
+            return _error_envelope(None, ServalError(f"Invalid JSON request: {exc}", code="INVALID_JSON"), 0.0)
 
 
 def main() -> int:
