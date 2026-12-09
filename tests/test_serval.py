@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import select
 import shutil
 import socket
@@ -15,6 +16,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -817,7 +819,10 @@ def test_socket_hardening():
         big_payload = b'{"id":1,"cmd":"ping","args":{"pad":"' + (b"x" * (8 * 1024 * 1024 + 128)) + b'"}}\n'
         big = json.loads(raw_socket_send(s.env["SERVAL_SOCKET"], big_payload).decode("utf-8"))
         assert big["ok"] is False and big["errorDetail"]["code"] == "PAYLOAD_TOO_LARGE", big
-        assert s.pid == pid, "EOF and oversize requests must not crash the daemon"
+        res = s.call("exec", "--code", r"result = '\ud800'")
+        assert res["ok"] is False and res["errorDetail"]["code"] == "SERIALIZATION_ERROR", res
+        assert res["errorDetail"]["retryable"] is False and "surrogates not allowed" in res["error"], res
+        assert s.pid == pid, "EOF, oversize and unserializable replies must not crash the daemon"
 
 
 def test_inspect_track_ops_and_diff():
@@ -887,6 +892,84 @@ def test_frame_thumbs_and_exec_timeout_recycle():
         assert pid2 != pid1, f"Daemon must recycle after exec timeout inside do ({pid1} == {pid2})"
         assert s.exec("result = pm.save_calls") == 0, "save_project ran after the timed-out exec"
         assert run_cli(["daemon", "stop"], s.env)[0].returncode == 0
+
+
+def test_pretty_output():
+    def pretty(*args):
+        p, _ = run_cli(["--pretty", *args], s.env)
+        return p.returncode, re.sub(r'"ms": [0-9.]+', '"ms": 0', p.stdout)
+
+    with Serval() as s:
+        assert pretty("status") == (0, textwrap.dedent("""\
+            {
+              "id": 1,
+              "ok": true,
+              "ms": 0,
+              "data": {
+                "connected": true,
+                "product": "DaVinci Resolve Studio",
+                "version": "21.2.1.0001",
+                "page": "edit",
+                "library": {
+                  "ProjectLibraryType": "PostgreSQL",
+                  "ProjectLibraryName": "Studio_Shared_Lib",
+                  "IpAddress": "192.0.2.10"
+                },
+                "project": "Conform_Test_Project",
+                "timeline": "Main Cut",
+                "timecode": "01:00:02:00",
+                "rendering": false
+              }
+            }
+            """))
+        assert pretty("do", "--ops", '[{"op":"add_marker","frame":10}]') == (0, textwrap.dedent("""\
+            {
+              "id": 1,
+              "ok": true,
+              "ms": 0,
+              "data": {
+                "dryRun": false,
+                "total": 1,
+                "executed": 1,
+                "failed": 0,
+                "results": [
+                  {
+                    "index": 0,
+                    "op": "add_marker",
+                    "ok": true,
+                    "ms": 0,
+                    "result": {
+                      "ok": true
+                    }
+                  }
+                ]
+              }
+            }
+            """))
+        assert pretty("inspect", "--timeline", "Nope") == (1, textwrap.dedent("""\
+            {
+              "id": 1,
+              "ok": false,
+              "ms": 0,
+              "error": "Timeline not found: 'Nope'",
+              "errorDetail": {
+                "code": "TIMELINE_NOT_FOUND",
+                "message": "Timeline not found: 'Nope'",
+                "retryable": false
+              }
+            }
+            """))
+        assert pretty("bogus") == (1, textwrap.dedent("""\
+            {
+              "ok": false,
+              "error": "Unknown command: bogus (run `serval --help`)",
+              "errorDetail": {
+                "code": "CLI_ERROR",
+                "message": "Unknown command: bogus (run `serval --help`)",
+                "retryable": false
+              }
+            }
+            """))
 
 
 def main():
