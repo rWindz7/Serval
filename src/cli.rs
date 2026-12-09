@@ -45,7 +45,6 @@ enum Field {
     Roi,
     Frames,
     True(&'static [&'static str]),
-    OptCount(&'static str, usize),
 }
 
 struct Flag(&'static [&'static str], Field);
@@ -70,10 +69,6 @@ const INSPECT: &[Flag] = &[
         Field::True(&["media", "markers", "render", "all_clips"]),
     ),
 ];
-const AUDIT: &[Flag] = &[
-    TIMELINE,
-    Flag(&["--history"], Field::OptCount("history", 20)),
-];
 const FRAME: &[Flag] = &[
     OUT,
     Flag(&["--offset"], Field::I64("offset")),
@@ -94,65 +89,69 @@ const DIFF: &[Flag] = &[
     Flag(&["--out-dir"], Field::Str("out_dir")),
 ];
 
-fn parse_flags(cmd: &str, args: &[String], table: &[Flag]) -> Result<json::Obj, String> {
-    let mut fields = json::Obj::default();
+fn scan<'a>(
+    cmd: &str,
+    args: &'a [String],
+    mut take: impl FnMut(&'a str, &mut usize) -> Result<bool, String>,
+) -> Result<(), String> {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
-        let Some(Flag(names, field)) = table.iter().find(|f| f.0.contains(&arg)) else {
+        if !take(arg, &mut i)? {
             return Err(format!("Unknown {cmd} flag: {arg}"));
-        };
-        let name = names[0];
-        fields = match field {
-            Field::True(keys) => keys.iter().fold(fields, |f, k| f.raw(k, true)),
-            Field::OptCount(key, default) => match args.get(i + 1).filter(|n| !n.starts_with("--"))
-            {
-                Some(n) => {
-                    i += 1;
-                    let count = n
-                        .parse::<usize>()
-                        .map_err(|_| format!("Invalid {name} count: {n}"))?;
-                    fields.raw(key, count)
-                }
-                None => fields.raw(key, default),
-            },
-            Field::Str(key) => fields.str(key, next_val(args, &mut i, name)?),
-            Field::Num(key) => fields.raw(key, parse_number(next_val(args, &mut i, name)?, name)?),
-            Field::U32(key) => {
-                fields.raw(key, parse_int::<u32>(next_val(args, &mut i, name)?, name)?)
-            }
-            Field::Usize(key) => fields.raw(
-                key,
-                parse_int::<usize>(next_val(args, &mut i, name)?, name)?,
-            ),
-            Field::I64(key) => {
-                fields.raw(key, parse_int::<i64>(next_val(args, &mut i, name)?, name)?)
-            }
-            Field::Roi => {
-                let nums = next_val(args, &mut i, name)?
-                    .split(',')
-                    .map(|s| parse_number(s.trim(), name))
-                    .collect::<Result<Vec<_>, _>>()?;
-                if nums.len() != 4 {
-                    return Err("--roi expects 4 comma-separated floats: x,y,w,h".into());
-                }
-                fields.raw("roi", format!("[{}]", nums.join(",")))
-            }
-            Field::Frames => {
-                let nums = next_val(args, &mut i, name)?
-                    .split(',')
-                    .map(|s| {
-                        s.trim()
-                            .parse::<i64>()
-                            .map(|n| n.to_string())
-                            .map_err(|_| format!("Invalid frame offset: {s}"))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                fields.raw("frames", format!("[{}]", nums.join(",")))
-            }
-        };
+        }
         i += 1;
     }
+    Ok(())
+}
+
+fn take_flag(
+    table: &[Flag],
+    fields: &mut json::Obj,
+    args: &[String],
+    i: &mut usize,
+) -> Result<bool, String> {
+    let Some(Flag(names, field)) = table.iter().find(|f| f.0.contains(&args[*i].as_str())) else {
+        return Ok(false);
+    };
+    let name = names[0];
+    let f = std::mem::take(fields);
+    *fields = match field {
+        Field::True(keys) => keys.iter().fold(f, |f, k| f.raw(k, true)),
+        Field::Str(key) => f.str(key, next_val(args, i, name)?),
+        Field::Num(key) => f.raw(key, parse_number(next_val(args, i, name)?, name)?),
+        Field::U32(key) => f.raw(key, parse_int::<u32>(next_val(args, i, name)?, name)?),
+        Field::Usize(key) => f.raw(key, parse_int::<usize>(next_val(args, i, name)?, name)?),
+        Field::I64(key) => f.raw(key, parse_int::<i64>(next_val(args, i, name)?, name)?),
+        Field::Roi => {
+            let nums = next_val(args, i, name)?
+                .split(',')
+                .map(|s| parse_number(s.trim(), name))
+                .collect::<Result<Vec<_>, _>>()?;
+            if nums.len() != 4 {
+                return Err("--roi expects 4 comma-separated floats: x,y,w,h".into());
+            }
+            f.raw("roi", format!("[{}]", nums.join(",")))
+        }
+        Field::Frames => {
+            let nums = next_val(args, i, name)?
+                .split(',')
+                .map(|s| {
+                    s.trim()
+                        .parse::<i64>()
+                        .map(|n| n.to_string())
+                        .map_err(|_| format!("Invalid frame offset: {s}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            f.raw("frames", format!("[{}]", nums.join(",")))
+        }
+    };
+    Ok(true)
+}
+
+fn parse_flags(cmd: &str, args: &[String], table: &[Flag]) -> Result<json::Obj, String> {
+    let mut fields = json::Obj::default();
+    scan(cmd, args, |_, i| take_flag(table, &mut fields, args, i))?;
     Ok(fields)
 }
 
@@ -160,34 +159,60 @@ fn parse_int<T: std::str::FromStr + std::fmt::Display>(raw: &str, flag: &str) ->
     raw.parse::<T>().map_err(|_| format!("Invalid {flag}"))
 }
 
-fn do_payload(args: &[String]) -> Result<String, String> {
-    let mut ops_raw: Option<String> = None;
-    let mut snapshot = false;
-    let mut dry_run = false;
-    let mut stop_on_error = true;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--ops" => ops_raw = Some(next_val(args, &mut i, "--ops")?.to_string()),
-            "--file" | "-f" => {
-                let p = next_val(args, &mut i, "--file")?;
-                ops_raw = Some(fs::read_to_string(p).map_err(|e| format!("Cannot read {p}: {e}"))?);
+fn audit_args(args: &[String]) -> Result<(json::Obj, Option<usize>), String> {
+    let mut fields = json::Obj::default();
+    let mut history = None;
+    scan("audit", args, |arg, i| {
+        if arg != "--history" {
+            return take_flag(&[TIMELINE], &mut fields, args, i);
+        }
+        history = Some(match args.get(*i + 1).filter(|n| !n.starts_with("--")) {
+            Some(n) => {
+                *i += 1;
+                n.parse::<usize>()
+                    .map_err(|_| format!("Invalid --history count: {n}"))?
             }
-            "--stdin" => ops_raw = Some(read_stdin_all()?),
+            None => 20,
+        });
+        Ok(true)
+    })?;
+    Ok((fields, history))
+}
+
+fn read_source<'a>(
+    cmd: &str,
+    args: &'a [String],
+    inline: &[&str],
+    mut take: impl FnMut(&'a str, &mut usize) -> Result<bool, String>,
+) -> Result<String, String> {
+    let mut source = None;
+    scan(cmd, args, |arg, i| {
+        source = Some(match arg {
+            _ if inline.contains(&arg) => next_val(args, i, inline[0])?.to_string(),
+            "--file" | "-f" => {
+                let p = next_val(args, i, "--file")?;
+                fs::read_to_string(p).map_err(|e| format!("Cannot read {p}: {e}"))?
+            }
+            "--stdin" => read_stdin_all()?,
+            _ if !arg.starts_with('-') && source.is_none() => arg.to_string(),
+            _ => return take(arg, i),
+        });
+        Ok(true)
+    })?;
+    source.map_or_else(read_stdin_all, Ok)
+}
+
+fn do_payload(args: &[String]) -> Result<String, String> {
+    let (mut dry_run, mut snapshot, mut stop_on_error) = (false, false, true);
+    let ops_json = read_source("do", args, &["--ops"], |arg, _| {
+        match arg {
             "--dry-run" => dry_run = true,
             "--snapshot" => snapshot = true,
             "--continue-on-error" => stop_on_error = false,
-            other if !other.starts_with('-') && ops_raw.is_none() => {
-                ops_raw = Some(other.to_string());
-            }
-            other => return Err(format!("Unknown do flag: {other}")),
+            _ => return Ok(false),
         }
-        i += 1;
-    }
-    let ops_json = match ops_raw {
-        Some(s) => s,
-        None => read_stdin_all()?,
-    };
+        Ok(true)
+    })?;
     let trimmed = ops_json.trim();
     if trimmed.is_empty() {
         return Err("Empty ops payload (pass --ops '[...]', --file, or pipe stdin)".into());
@@ -212,76 +237,47 @@ fn diff_payload(args: &[String]) -> Result<String, String> {
 }
 
 fn exec_payload(args: &[String]) -> Result<(String, u64), String> {
-    let mut code: Option<String> = None;
     let mut timeout: u64 = 30;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--code" | "-c" => code = Some(next_val(args, &mut i, "--code")?.to_string()),
-            "--file" | "-f" => {
-                let p = next_val(args, &mut i, "--file")?;
-                code = Some(fs::read_to_string(p).map_err(|e| format!("Cannot read {p}: {e}"))?);
-            }
-            "--stdin" => code = Some(read_stdin_all()?),
-            "--timeout" => {
-                timeout = next_val(args, &mut i, "--timeout")?
-                    .parse::<u64>()
-                    .map_err(|_| "Invalid --timeout")?;
-            }
-            other if !other.starts_with('-') && code.is_none() => {
-                code = Some(other.to_string());
-            }
-            other => return Err(format!("Unknown exec flag: {other}")),
+    let src = read_source("exec", args, &["--code", "-c"], |arg, i| {
+        if arg != "--timeout" {
+            return Ok(false);
         }
-        i += 1;
-    }
-    let src = match code {
-        Some(s) => s,
-        None => read_stdin_all()?,
-    };
+        timeout = next_val(args, i, "--timeout")?
+            .parse::<u64>()
+            .map_err(|_| "Invalid --timeout")?;
+        Ok(true)
+    })?;
     let payload = format!("{{\"code\":{},\"timeout\":{timeout}}}", json::escape(&src));
     Ok((payload, timeout.saturating_add(10)))
 }
 
 fn cmd_api(args: &[String]) -> Result<Output, CliError> {
-    let mut query_parts: Vec<String> = Vec::new();
-    let mut class_filter: Option<String> = None;
-    let mut stub_filter = "all".to_string();
-    let mut limit: Option<usize> = None;
+    let mut query: Vec<&str> = Vec::new();
+    let mut class_filter = None;
+    let mut stub_filter = "all";
+    let mut limit = None;
     let mut end_of_flags = false;
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if end_of_flags {
-            query_parts.push(arg.to_string());
-            i += 1;
-            continue;
-        }
+    scan("api", args, |arg, i| {
         match arg {
+            _ if end_of_flags || !arg.starts_with('-') => query.push(arg),
             "--" => end_of_flags = true,
-            "--class" | "-c" => {
-                class_filter = Some(next_val(args, &mut i, "--class")?.to_string());
-            }
-            "--stub" => {
-                stub_filter = next_val(args, &mut i, "--stub")?.to_string();
-            }
+            "--class" | "-c" => class_filter = Some(next_val(args, i, "--class")?),
+            "--stub" => stub_filter = next_val(args, i, "--stub")?,
             "--limit" | "-n" => {
-                let n = next_val(args, &mut i, "--limit")?
-                    .parse::<usize>()
-                    .map_err(|_| "Invalid --limit")?;
-                limit = Some(n);
+                limit = Some(
+                    next_val(args, i, "--limit")?
+                        .parse::<usize>()
+                        .map_err(|_| "Invalid --limit")?,
+                );
             }
-            other if other.starts_with('-') => {
-                return Err(format!("Unknown api flag: {other}").into());
-            }
-            other => query_parts.push(other.to_string()),
+            _ => return Ok(false),
         }
-        i += 1;
-    }
+        Ok(true)
+    })?;
     let out = api_search::search_api(
-        &query_parts.join(" "),
-        class_filter.as_deref(),
-        api_search::Stub::parse_filter(&stub_filter)?,
+        &query.join(" "),
+        class_filter,
+        api_search::Stub::parse_filter(stub_filter)?,
         limit,
     )?;
     Ok(Output::Text(format!("{out}\n")))
@@ -322,8 +318,7 @@ pub fn run(sub: &str, args: &[String]) -> Result<Output, CliError> {
         }
         "inspect" => (parse_flags("inspect", args, INSPECT)?.build(), 60),
         "audit" => {
-            let fields = parse_flags("audit", args, AUDIT)?;
-            let history = fields.get("history").and_then(|n| n.parse::<usize>().ok());
+            let (fields, history) = audit_args(args)?;
             if fields.has("timeline") && history.is_some() {
                 return Err("--timeline cannot be combined with --history".into());
             }
@@ -388,9 +383,15 @@ mod tests {
             build("diff", &["--frames", ""], DIFF).unwrap_err(),
             "Invalid frame offset: "
         );
+        let history = |a: &[&str]| audit_args(&args(a)).map(|(_, n)| n);
         assert_eq!(
-            build("audit", &["--history", "x"], AUDIT).unwrap_err(),
+            history(&["--history", "x"]).unwrap_err(),
             "Invalid --history count: x"
+        );
+        assert_eq!(history(&["--history"]), Ok(Some(20)));
+        assert_eq!(
+            history(&["--history", "5", "--history", "--timeline", "T"]),
+            Ok(Some(20))
         );
         assert_eq!(
             build("status", &["x"], &[]).unwrap_err(),

@@ -142,14 +142,6 @@ impl Obj {
         self.0.iter().any(|(k, _)| *k == key)
     }
 
-    pub fn get(&self, key: &str) -> Option<&str> {
-        self.0
-            .iter()
-            .rev()
-            .find(|(k, _)| *k == key)
-            .map(|(_, v)| v.as_str())
-    }
-
     pub fn build(&self) -> String {
         let fields: Vec<String> = self
             .0
