@@ -108,6 +108,37 @@ fn parse_starting_with<'a>(src: &'a str, open: &[u8], err: &str) -> Result<Json<
     parse(src)
 }
 
+#[derive(Default)]
+pub struct Obj(Vec<(&'static str, String)>);
+
+impl Obj {
+    pub fn raw(mut self, key: &'static str, json: impl std::fmt::Display) -> Self {
+        self.0.push((key, json.to_string()));
+        self
+    }
+
+    pub fn str(self, key: &'static str, value: &str) -> Self {
+        self.raw(key, escape(value))
+    }
+
+    pub fn opt_str(self, key: &'static str, value: Option<String>) -> Self {
+        self.raw(key, value.as_deref().map_or_else(|| "null".into(), escape))
+    }
+
+    pub fn has(&self, key: &str) -> bool {
+        self.0.iter().any(|(k, _)| *k == key)
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.0.iter().rev().find(|(k, _)| *k == key).map(|(_, v)| v.as_str())
+    }
+
+    pub fn build(&self) -> String {
+        let fields: Vec<String> = self.0.iter().map(|(k, v)| format!("{}:{v}", escape(k))).collect();
+        format!("{{{}}}", fields.join(","))
+    }
+}
+
 pub fn pretty(src: &str) -> Result<String, String> {
     parse(src).map(|v| v.pretty())
 }

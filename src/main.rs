@@ -22,6 +22,8 @@ use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use json::Obj;
+
 #[cfg(unix)]
 const DEFAULT_RESOLVE_PYTHONS: &[&str] = &[
     "/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Applications/ResolvePython",
@@ -432,7 +434,7 @@ fn run_doctor(no_probe: bool) -> Output {
     }
 
     let probe_json = if no_probe {
-        "{\"skipped\":true}".to_string()
+        Obj::default().raw("skipped", true).build()
     } else {
         let tp = Instant::now();
         let spawn_daemon_if_missing = true;
@@ -444,12 +446,11 @@ fn run_doctor(no_probe: bool) -> Output {
                         "Live probe returned ok=false (see liveProbe.response for details).".into(),
                     );
                 }
-                format!(
-                    "{{\"ok\":{},\"latencyMs\":{:.2},\"response\":{}}}",
-                    ok,
-                    ms,
-                    body
-                )
+                Obj::default()
+                    .raw("ok", ok)
+                    .raw("latencyMs", format!("{ms:.2}"))
+                    .raw("response", body)
+                    .build()
             }
             Err(e) => {
                 issues.push(format!("Live probe failed: {e}"));
@@ -468,42 +469,40 @@ fn run_doctor(no_probe: bool) -> Output {
     let sock_mode: Option<String> = sock_exists.then(|| "tcp-token".into());
     let daemon_alive = connect_endpoint(&sock).is_ok();
 
-    let issues_json = issues
-        .iter()
-        .map(|s| json::escape(s))
-        .collect::<Vec<_>>()
-        .join(",");
-
-    let opt_str = |o: Option<String>| -> String {
-        match o {
-            Some(v) => json::escape(&v),
-            None => "null".into(),
-        }
-    };
-
+    let display = |p: PathBuf| p.display().to_string();
+    let data = Obj::default()
+        .str("version", env!("CARGO_PKG_VERSION"))
+        .str("platform", &format!("{}-{}", env::consts::OS, env::consts::ARCH))
+        .raw("python", Obj::default().str("path", &python).raw("exists", python_exists).build())
+        .raw(
+            "daemonScript",
+            Obj::default().str("path", &daemon_path).raw("exists", daemon_exists).build(),
+        )
+        .raw(
+            "socket",
+            Obj::default()
+                .str("path", &sock.display().to_string())
+                .raw("exists", sock_exists)
+                .opt_str("mode", sock_mode)
+                .raw("daemonAlive", daemon_alive)
+                .build(),
+        )
+        .opt_str("apiStub", api_stub.map(display))
+        .opt_str("fusionscriptLib", fusionscript_lib.map(display))
+        .opt_str("auditLog", audit_path.map(display))
+        .raw("resolveProcessRunning", resolve_running)
+        .opt_str("scriptingMode", scripting_mode)
+        .raw("liveProbe", probe_json)
+        .raw("issues", format!("[{}]", issues.iter().map(|s| json::escape(s)).collect::<Vec<_>>().join(",")))
+        .build();
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let out = format!(
-        "{{\"ok\":true,\"ms\":{:.2},\"data\":{{\"version\":{},\"platform\":{},\"python\":{{\"path\":{},\"exists\":{}}},\"daemonScript\":{{\"path\":{},\"exists\":{}}},\"socket\":{{\"path\":{},\"exists\":{},\"mode\":{},\"daemonAlive\":{}}},\"apiStub\":{},\"fusionscriptLib\":{},\"auditLog\":{},\"resolveProcessRunning\":{},\"scriptingMode\":{},\"liveProbe\":{},\"issues\":[{}]}}}}",
-        total_ms,
-        json::escape(env!("CARGO_PKG_VERSION")),
-        json::escape(&format!("{}-{}", env::consts::OS, env::consts::ARCH)),
-        json::escape(&python),
-        python_exists,
-        json::escape(&daemon_path),
-        daemon_exists,
-        json::escape(&sock.display().to_string()),
-        sock_exists,
-        opt_str(sock_mode),
-        daemon_alive,
-        opt_str(api_stub.map(|p| p.display().to_string())),
-        opt_str(fusionscript_lib.map(|p| p.display().to_string())),
-        opt_str(audit_path.map(|p| p.display().to_string())),
-        resolve_running,
-        opt_str(scripting_mode),
-        probe_json,
-        issues_json,
-    );
-    Output::json(out)
+    Output::json(
+        Obj::default()
+            .raw("ok", true)
+            .raw("ms", format!("{total_ms:.2}"))
+            .raw("data", data)
+            .build(),
+    )
 }
 
 fn read_audit_history(limit: usize) -> Result<Output, String> {
@@ -517,12 +516,7 @@ fn read_audit_history(limit: usize) -> Result<Output, String> {
     };
     let text = match fs::read_to_string(&path) {
         Ok(t) => t,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Ok(Output::json(format!(
-                "{{\"ok\":true,\"data\":{{\"enabled\":true,\"path\":{},\"count\":0,\"entries\":[]}}}}",
-                json::escape(&path.display().to_string())
-            )));
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => {
             return Err(format!("Failed to read audit log {}: {e}", path.display()));
         }
@@ -541,21 +535,16 @@ fn read_audit_history(limit: usize) -> Result<Output, String> {
         }
     }
 
-    let start = valid_entries.len().saturating_sub(limit);
-    let tail = &valid_entries[start..];
-    let skipped_field = if skipped_malformed > 0 {
-        format!(",\"skippedMalformed\":{skipped_malformed}")
-    } else {
-        String::new()
-    };
-    let out = format!(
-        "{{\"ok\":true,\"data\":{{\"enabled\":true,\"path\":{},\"count\":{}{},\"entries\":[{}]}}}}",
-        json::escape(&path.display().to_string()),
-        tail.len(),
-        skipped_field,
-        tail.join(",")
-    );
-    Ok(Output::json(out))
+    let tail = &valid_entries[valid_entries.len().saturating_sub(limit)..];
+    let mut data = Obj::default()
+        .raw("enabled", true)
+        .str("path", &path.display().to_string())
+        .raw("count", tail.len());
+    if skipped_malformed > 0 {
+        data = data.raw("skippedMalformed", skipped_malformed);
+    }
+    data = data.raw("entries", format!("[{}]", tail.join(",")));
+    Ok(Output::json(Obj::default().raw("ok", true).raw("data", data.build()).build()))
 }
 
 fn find_daemon_script() -> Result<PathBuf, String> {
@@ -1094,7 +1083,7 @@ fn restart_daemon() -> Result<Output, CliError> {
     } else if let Some(stale_pid) = pid_from_file {
         cleanup_stopped_daemon_files(&sock, &pid_file, stale_pid);
     }
-    rpc_call("ping", "{}", true, 10).map(Output::Json)
+    rpc("ping", "{}", 10)
 }
 
 fn rpc_call(
@@ -1334,92 +1323,139 @@ fn parse_number(raw: &str, flag: &str) -> Result<String, String> {
     Ok(format!("{normalized}"))
 }
 
-fn cmd_doctor(args: &[String]) -> Result<Output, CliError> {
-    let mut no_probe = false;
-    for a in args {
-        match a.as_str() {
-            "--no-probe" => no_probe = true,
-            other => return Err(format!("Unknown doctor flag: {other}").into()),
-        }
+enum Field {
+    Str(&'static str),
+    Num(&'static str),
+    U32(&'static str),
+    Usize(&'static str),
+    I64(&'static str),
+    Roi,
+    Frames,
+    True(&'static [&'static str]),
+    OptCount(&'static str, usize),
+}
+
+struct Flag(&'static [&'static str], Field);
+
+const OUT: Flag = Flag(&["--out", "-o"], Field::Str("out"));
+const TIMELINE: Flag = Flag(&["--timeline"], Field::Str("timeline"));
+const MAX_DIM: Flag = Flag(&["--max-dim"], Field::U32("max_dim"));
+const QUALITY: Flag = Flag(&["--quality"], Field::U32("quality"));
+const FRAMES: Flag = Flag(&["--frames"], Field::Frames);
+
+const DOCTOR: &[Flag] = &[Flag(&["--no-probe"], Field::True(&["no_probe"]))];
+const INSPECT: &[Flag] = &[
+    Flag(&["--window"], Field::Num("window")),
+    Flag(&["--max-clips"], Field::Usize("max_clips")),
+    Flag(&["--media"], Field::True(&["media"])),
+    Flag(&["--markers"], Field::True(&["markers"])),
+    Flag(&["--render"], Field::True(&["render"])),
+    Flag(&["--all-clips"], Field::True(&["all_clips"])),
+    Flag(&["--rich"], Field::True(&["rich"])),
+    TIMELINE,
+    Flag(&["--all"], Field::True(&["media", "markers", "render", "all_clips"])),
+];
+const AUDIT: &[Flag] = &[TIMELINE, Flag(&["--history"], Field::OptCount("history", 20))];
+const FRAME: &[Flag] = &[
+    OUT,
+    Flag(&["--offset"], Field::I64("offset")),
+    Flag(&["--tc"], Field::Str("tc")),
+    MAX_DIM,
+    QUALITY,
+    Flag(&["--roi"], Field::Roi),
+    Flag(&["--target"], Field::Str("target")),
+    TIMELINE,
+];
+const THUMBS: &[Flag] = &[OUT, FRAMES, MAX_DIM, QUALITY, TIMELINE];
+const DIFF: &[Flag] = &[
+    Flag(&["--a"], Field::Str("a")),
+    Flag(&["--b"], Field::Str("b")),
+    FRAMES,
+    MAX_DIM,
+    QUALITY,
+    Flag(&["--out-dir"], Field::Str("out_dir")),
+];
+
+fn parse_flags(cmd: &str, args: &[String], table: &[Flag]) -> Result<json::Obj, String> {
+    let mut fields = json::Obj::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let Some(Flag(names, field)) = table.iter().find(|f| f.0.contains(&arg)) else {
+            return Err(format!("Unknown {cmd} flag: {arg}"));
+        };
+        let name = names[0];
+        fields = match field {
+            Field::True(keys) => keys.iter().fold(fields, |f, k| f.raw(k, true)),
+            Field::OptCount(key, default) => match args.get(i + 1).filter(|n| !n.starts_with("--")) {
+                Some(n) => {
+                    i += 1;
+                    let count = n
+                        .parse::<usize>()
+                        .map_err(|_| format!("Invalid {name} count: {n}"))?;
+                    fields.raw(key, count)
+                }
+                None => fields.raw(key, default),
+            },
+            Field::Str(key) => fields.str(key, next_val(args, &mut i, name)?),
+            Field::Num(key) => fields.raw(key, parse_number(next_val(args, &mut i, name)?, name)?),
+            Field::U32(key) => fields.raw(key, parse_int::<u32>(next_val(args, &mut i, name)?, name)?),
+            Field::Usize(key) => fields.raw(key, parse_int::<usize>(next_val(args, &mut i, name)?, name)?),
+            Field::I64(key) => fields.raw(key, parse_int::<i64>(next_val(args, &mut i, name)?, name)?),
+            Field::Roi => {
+                let nums = next_val(args, &mut i, name)?
+                    .split(',')
+                    .map(|s| parse_number(s.trim(), name))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if nums.len() != 4 {
+                    return Err("--roi expects 4 comma-separated floats: x,y,w,h".into());
+                }
+                fields.raw("roi", format!("[{}]", nums.join(",")))
+            }
+            Field::Frames => {
+                let nums = next_val(args, &mut i, name)?
+                    .split(',')
+                    .map(|s| {
+                        s.trim()
+                            .parse::<i64>()
+                            .map(|n| n.to_string())
+                            .map_err(|_| format!("Invalid frame offset: {s}"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                fields.raw("frames", format!("[{}]", nums.join(",")))
+            }
+        };
+        i += 1;
     }
-    Ok(run_doctor(no_probe))
+    Ok(fields)
+}
+
+fn parse_int<T: std::str::FromStr + std::fmt::Display>(raw: &str, flag: &str) -> Result<T, String> {
+    raw.parse::<T>().map_err(|_| format!("Invalid {flag}"))
+}
+
+fn rpc(cmd: &str, args_json: &str, timeout_secs: u64) -> Result<Output, CliError> {
+    rpc_call(cmd, args_json, true, timeout_secs).map(Output::Json)
+}
+
+fn cmd_doctor(args: &[String]) -> Result<Output, CliError> {
+    let flags = parse_flags("doctor", args, DOCTOR)?;
+    Ok(run_doctor(flags.has("no_probe")))
 }
 
 fn cmd_inspect(args: &[String]) -> Result<Output, CliError> {
-    let mut fields: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--window" => {
-                let v = parse_number(next_val(args, &mut i, "--window")?, "--window")?;
-                fields.push(format!("\"window\":{v}"));
-            }
-            "--max-clips" => {
-                let v = next_val(args, &mut i, "--max-clips")?
-                    .parse::<usize>()
-                    .map_err(|_| "Invalid --max-clips")?;
-                fields.push(format!("\"max_clips\":{v}"));
-            }
-            "--media" => fields.push("\"media\":true".into()),
-            "--markers" => fields.push("\"markers\":true".into()),
-            "--render" => fields.push("\"render\":true".into()),
-            "--all-clips" => fields.push("\"all_clips\":true".into()),
-            "--rich" => fields.push("\"rich\":true".into()),
-            "--timeline" => {
-                let v = next_val(args, &mut i, "--timeline")?;
-                fields.push(format!("\"timeline\":{}", json::escape(v)));
-            }
-            "--all" => {
-                fields.push("\"media\":true".into());
-                fields.push("\"markers\":true".into());
-                fields.push("\"render\":true".into());
-                fields.push("\"all_clips\":true".into());
-            }
-            other => return Err(format!("Unknown inspect flag: {other}").into()),
-        }
-        i += 1;
-    }
-    rpc_call("inspect", &format!("{{{}}}", fields.join(",")), true, 60).map(Output::Json)
+    rpc("inspect", &parse_flags("inspect", args, INSPECT)?.build(), 60)
 }
 
 fn cmd_audit(args: &[String]) -> Result<Output, CliError> {
-    let mut fields: Vec<String> = Vec::new();
-    let mut has_timeline = false;
-    let mut history_limit: Option<usize> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--timeline" => {
-                let v = next_val(args, &mut i, "--timeline")?;
-                has_timeline = true;
-                fields.push(format!("\"timeline\":{}", json::escape(v)));
-            }
-            "--history" => {
-                if let Some(next) = args.get(i + 1) {
-                    if next.starts_with("--") {
-                        history_limit = Some(20);
-                    } else {
-                        let n = next
-                            .parse::<usize>()
-                            .map_err(|_| format!("Invalid --history count: {next}"))?;
-                        i += 1;
-                        history_limit = Some(n);
-                    }
-                } else {
-                    history_limit = Some(20);
-                }
-            }
-            other => return Err(format!("Unknown audit flag: {other}").into()),
-        }
-        i += 1;
-    }
-    if has_timeline && history_limit.is_some() {
+    let fields = parse_flags("audit", args, AUDIT)?;
+    let history = fields.get("history").and_then(|n| n.parse::<usize>().ok());
+    if fields.has("timeline") && history.is_some() {
         return Err("--timeline cannot be combined with --history".into());
     }
-    if let Some(n) = history_limit {
-        Ok(read_audit_history(n)?)
-    } else {
-        rpc_call("audit", &format!("{{{}}}", fields.join(",")), true, 60).map(Output::Json)
+    match history {
+        Some(n) => Ok(read_audit_history(n)?),
+        None => rpc("audit", &fields.build(), 60),
     }
 }
 
@@ -1461,170 +1497,26 @@ fn cmd_do(args: &[String]) -> Result<Output, CliError> {
     let payload = format!(
         "{{\"ops\":{single_line},\"dry_run\":{dry_run},\"snapshot\":{snapshot},\"stop_on_error\":{stop_on_error}}}"
     );
-    rpc_call("do", &payload, true, 300).map(Output::Json)
+    rpc("do", &payload, 300)
 }
 
 fn cmd_frame(args: &[String]) -> Result<Output, CliError> {
-    let mut fields: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--out" | "-o" => {
-                let v = next_val(args, &mut i, "--out")?;
-                fields.push(format!("\"out\":{}", json::escape(v)));
-            }
-            "--offset" => {
-                let v = next_val(args, &mut i, "--offset")?
-                    .parse::<i64>()
-                    .map_err(|_| "Invalid --offset")?;
-                fields.push(format!("\"offset\":{v}"));
-            }
-            "--tc" => {
-                let v = next_val(args, &mut i, "--tc")?;
-                fields.push(format!("\"tc\":{}", json::escape(v)));
-            }
-            "--max-dim" => {
-                let v = next_val(args, &mut i, "--max-dim")?
-                    .parse::<u32>()
-                    .map_err(|_| "Invalid --max-dim")?;
-                fields.push(format!("\"max_dim\":{v}"));
-            }
-            "--quality" => {
-                let v = next_val(args, &mut i, "--quality")?
-                    .parse::<u32>()
-                    .map_err(|_| "Invalid --quality")?;
-                fields.push(format!("\"quality\":{v}"));
-            }
-            "--roi" => {
-                let raw = next_val(args, &mut i, "--roi")?;
-                let nums: Result<Vec<String>, String> = raw
-                    .split(',')
-                    .map(|s| parse_number(s.trim(), "--roi"))
-                    .collect();
-                let nums = nums?;
-                if nums.len() != 4 {
-                    return Err("--roi expects 4 comma-separated floats: x,y,w,h".into());
-                }
-                fields.push(format!("\"roi\":[{}]", nums.join(",")));
-            }
-            "--target" => {
-                let v = next_val(args, &mut i, "--target")?;
-                fields.push(format!("\"target\":{}", json::escape(v)));
-            }
-            "--timeline" => {
-                let v = next_val(args, &mut i, "--timeline")?;
-                fields.push(format!("\"timeline\":{}", json::escape(v)));
-            }
-            other => return Err(format!("Unknown frame flag: {other}").into()),
-        }
-        i += 1;
-    }
-    rpc_call("frame", &format!("{{{}}}", fields.join(",")), true, 120).map(Output::Json)
+    rpc("frame", &parse_flags("frame", args, FRAME)?.build(), 120)
 }
 
 fn cmd_thumbs(args: &[String]) -> Result<Output, CliError> {
-    let mut fields: Vec<String> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--out" | "-o" => {
-                let v = next_val(args, &mut i, "--out")?;
-                fields.push(format!("\"out\":{}", json::escape(v)));
-            }
-            "--frames" => {
-                let raw = next_val(args, &mut i, "--frames")?;
-                let nums: Result<Vec<String>, String> = raw
-                    .split(',')
-                    .map(|s| {
-                        s.trim()
-                            .parse::<i64>()
-                            .map(|n| n.to_string())
-                            .map_err(|_| format!("Invalid frame offset: {s}"))
-                    })
-                    .collect();
-                fields.push(format!("\"frames\":[{}]", nums?.join(",")));
-            }
-            "--max-dim" => {
-                let v = next_val(args, &mut i, "--max-dim")?
-                    .parse::<u32>()
-                    .map_err(|_| "Invalid --max-dim")?;
-                fields.push(format!("\"max_dim\":{v}"));
-            }
-            "--quality" => {
-                let v = next_val(args, &mut i, "--quality")?
-                    .parse::<u32>()
-                    .map_err(|_| "Invalid --quality")?;
-                fields.push(format!("\"quality\":{v}"));
-            }
-            "--timeline" => {
-                let v = next_val(args, &mut i, "--timeline")?;
-                fields.push(format!("\"timeline\":{}", json::escape(v)));
-            }
-            other => return Err(format!("Unknown thumbs flag: {other}").into()),
-        }
-        i += 1;
-    }
-    rpc_call("thumbs", &format!("{{{}}}", fields.join(",")), true, 120).map(Output::Json)
+    rpc("thumbs", &parse_flags("thumbs", args, THUMBS)?.build(), 120)
 }
 
 fn cmd_diff(args: &[String]) -> Result<Output, CliError> {
-    let mut fields: Vec<String> = Vec::new();
-    let mut has_a = false;
-    let mut has_frames = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--a" => {
-                let v = next_val(args, &mut i, "--a")?;
-                has_a = true;
-                fields.push(format!("\"a\":{}", json::escape(v)));
-            }
-            "--b" => {
-                let v = next_val(args, &mut i, "--b")?;
-                fields.push(format!("\"b\":{}", json::escape(v)));
-            }
-            "--frames" => {
-                let raw = next_val(args, &mut i, "--frames")?;
-                let nums: Result<Vec<String>, String> = raw
-                    .split(',')
-                    .map(|s| {
-                        s.trim()
-                            .parse::<i64>()
-                            .map(|n| n.to_string())
-                            .map_err(|_| format!("Invalid frame offset: {s}"))
-                    })
-                    .collect();
-                let nums = nums?;
-                has_frames = true;
-                fields.push(format!("\"frames\":[{}]", nums.join(",")));
-            }
-            "--max-dim" => {
-                let v = next_val(args, &mut i, "--max-dim")?
-                    .parse::<u32>()
-                    .map_err(|_| "Invalid --max-dim")?;
-                fields.push(format!("\"max_dim\":{v}"));
-            }
-            "--quality" => {
-                let v = next_val(args, &mut i, "--quality")?
-                    .parse::<u32>()
-                    .map_err(|_| "Invalid --quality")?;
-                fields.push(format!("\"quality\":{v}"));
-            }
-            "--out-dir" => {
-                let v = next_val(args, &mut i, "--out-dir")?;
-                fields.push(format!("\"out_dir\":{}", json::escape(v)));
-            }
-            other => return Err(format!("Unknown diff flag: {other}").into()),
-        }
-        i += 1;
-    }
-    if !has_a {
+    let fields = parse_flags("diff", args, DIFF)?;
+    if !fields.has("a") {
         return Err("diff requires --a <timelineA>".into());
     }
-    if !has_frames {
+    if !fields.has("frames") {
         return Err("diff requires --frames <f1,f2,...>".into());
     }
-    rpc_call("diff", &format!("{{{}}}", fields.join(",")), true, 180).map(Output::Json)
+    rpc("diff", &fields.build(), 180)
 }
 
 fn cmd_exec(args: &[String]) -> Result<Output, CliError> {
@@ -1656,7 +1548,7 @@ fn cmd_exec(args: &[String]) -> Result<Output, CliError> {
         None => read_stdin_all()?,
     };
     let payload = format!("{{\"code\":{},\"timeout\":{timeout}}}", json::escape(&src));
-    rpc_call("exec", &payload, true, timeout.saturating_add(10)).map(Output::Json)
+    rpc("exec", &payload, timeout.saturating_add(10))
 }
 
 fn cmd_api(args: &[String]) -> Result<Output, CliError> {
@@ -1710,7 +1602,7 @@ fn cmd_daemon(args: &[String]) -> Result<Output, CliError> {
     let action = args.first().map(|s| s.as_str()).unwrap_or("status");
     match action {
         "status" => rpc_call("ping", "{}", false, 5).map(Output::Json),
-        "start" => rpc_call("ping", "{}", true, 10).map(Output::Json),
+        "start" => rpc("ping", "{}", 10),
         "stop" => stop_daemon(),
         "restart" => restart_daemon(),
         "log" => {
@@ -1752,13 +1644,9 @@ fn main() -> ExitCode {
     let args = &rest[1..];
 
     let result: Result<Output, CliError> = match sub {
-        "status" => {
-            if let Some(extra) = args.first() {
-                Err(format!("Unknown status flag: {extra}").into())
-            } else {
-                rpc_call("status", "{}", true, 30).map(Output::Json)
-            }
-        }
+        "status" => parse_flags("status", args, &[])
+            .map_err(CliError::from)
+            .and_then(|_| rpc("status", "{}", 30)),
         "doctor" => cmd_doctor(args),
         "inspect" => cmd_inspect(args),
         "audit" => cmd_audit(args),
@@ -1911,6 +1799,25 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn flag_tables_build_args_in_order_and_keep_error_text() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let build = |cmd, a: &[&str], t| parse_flags(cmd, &args(a), t).map(|f| f.build());
+        assert_eq!(
+            build("frame", &["-o", "a b.jpg", "--offset", "+5", "--roi", "1,.5,-0.0,2", "--timeline", "T", "--timeline", "U"], FRAME).unwrap(),
+            r#"{"out":"a b.jpg","offset":5,"roi":[1,0.5,0,2],"timeline":"T","timeline":"U"}"#
+        );
+        assert_eq!(
+            build("inspect", &["--all", "--max-clips", "3"], INSPECT).unwrap(),
+            r#"{"media":true,"markers":true,"render":true,"all_clips":true,"max_clips":3}"#
+        );
+        assert_eq!(build("frame", &["-o"], FRAME).unwrap_err(), "Missing value for --out");
+        assert_eq!(build("thumbs", &["--max-dim", "-1"], THUMBS).unwrap_err(), "Invalid --max-dim");
+        assert_eq!(build("diff", &["--frames", ""], DIFF).unwrap_err(), "Invalid frame offset: ");
+        assert_eq!(build("audit", &["--history", "x"], AUDIT).unwrap_err(), "Invalid --history count: x");
+        assert_eq!(build("status", &["x"], &[]).unwrap_err(), "Unknown status flag: x");
+    }
 
     #[test]
     fn parse_number_rejects_non_finite_and_canonicalizes() {
