@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import socket
 import statistics
 import subprocess
@@ -827,11 +828,338 @@ def test_wedged_and_stale_handles():
     print("[PASS] wedged Resolve INSTANCE_STUCK + stale-handle auto-reconnect (RO) & CONNECTION_LOST (mutating)")
 
 
+
+BASEEXC_SCRIPTAPP_MOCK_CODE = textwrap.dedent(
+    """\
+    def scriptapp(name, *args):
+        raise KeyboardInterrupt("handshake interrupted")
+    """
+)
+
+
+PM_DROP_MOCK_CODE = MOCK_DVR_CODE + textwrap.dedent(
+    """\
+
+    _orig_gpm = MockResolve.GetProjectManager
+    def _gpm(self):
+        if getattr(self, "_pm_dead", 0) > 0:
+            self._pm_dead -= 1
+            return None
+        return _orig_gpm(self)
+    MockResolve.GetProjectManager = _gpm
+    """
+)
+
+
+def _mock_env(tmp, tag, mock_code, **extra):
+    mock_path = os.path.join(tmp, f"{tag}_dvr.py")
+    with open(mock_path, "w") as fh:
+        fh.write(mock_code)
+    env = dict(os.environ)
+    env["SERVAL_SOCKET"] = os.path.join(tmp, f"{tag}.sock")
+    env["SERVAL_PID"] = os.path.join(tmp, f"{tag}.pid")
+    env["SERVAL_LOG"] = os.path.join(tmp, f"{tag}.log")
+    env["SERVAL_AUDIT_LOG"] = os.path.join(tmp, f"{tag}_audit.jsonl")
+    env["SERVAL_PYTHON"] = sys.executable
+    env["SERVAL_DAEMON"] = DAEMON
+    env["SERVAL_MOCK_DVR"] = mock_path
+    env["SERVAL_TEST_TMP"] = tmp
+    env.update(extra)
+    return env
+
+
+def _jrun(args, env, stdin_text=None):
+    p, dt = run_cli(args, env, stdin_text)
+    return p.returncode, json.loads(p.stdout), dt
+
+
+def _audit_entries(env):
+    with open(env["SERVAL_AUDIT_LOG"], encoding="utf-8") as fh:
+        return [json.loads(line) for line in fh if line.strip()]
+
+
+def test_exec_base_exceptions_and_streams():
+    with tempfile.TemporaryDirectory(prefix="serval-bx-") as tmp:
+        env = _mock_env(tmp, "bx", MOCK_DVR_CODE)
+        rc, res, dt = _jrun(["exec", "--timeout", "3", "--code", "raise KeyboardInterrupt('stop')"], env)
+        assert rc != 0 and res["errorDetail"]["code"] == "EXEC_ERROR", res
+        assert "KeyboardInterrupt" in res["error"] and dt < 2500, (dt, res)
+
+        rc, res, _ = _jrun(["do", "--continue-on-error", "--ops", json.dumps([
+            {"op": "exec", "code": "raise KeyboardInterrupt('stop')", "timeout": 2},
+            {"op": "set_clip_color", "target": "V1:0", "color": "Orange"},
+        ])], env)
+        assert res["ok"] and res["data"]["failed"] == 1, res
+        assert res["data"]["results"][0]["errorDetail"]["code"] == "EXEC_ERROR", res
+        assert res["data"]["results"][1]["ok"] is True, res
+        rc, res, _ = _jrun(["exec", "--code", "result = timeline.GetItemListInTrack('video', 1)[0].GetClipColor()"], env)
+        assert res["data"]["result"] == "Orange", res
+
+        rc, res, _ = _jrun(["exec", "--code", "import sys\nresult = [sys.stdout.tell(), sys.stdout.readable()]"], env)
+        assert res["ok"] and res["data"]["result"] == [0, True], res
+        rc, res, _ = _jrun(["exec", "--code", "import sys\nprint('before')\nsys.stdout.close()\nprint('after')\nresult = 1"], env)
+        assert rc == 0 and res["ok"] and res["data"]["output"] == "before\nafter\n", res
+        rc, res, _ = _jrun(["exec", "--code", "import sys\nresult = sys.stdout.closed"], env)
+        assert res["ok"] and res["data"]["result"] is False, res
+        run_cli(["daemon", "stop"], env)
+
+        env_hs = _mock_env(tmp, "hs", BASEEXC_SCRIPTAPP_MOCK_CODE, SERVAL_HANDSHAKE_TIMEOUT="2")
+        rc, res, dt = _jrun(["status"], env_hs)
+        assert rc != 0 and res["errorDetail"]["code"] == "RESOLVE_NOT_RUNNING", res
+        assert res["errorDetail"]["details"]["lastError"].startswith("KeyboardInterrupt"), res
+        assert dt < 1500, dt
+        run_cli(["daemon", "stop"], env_hs)
+    print("[PASS] exec/handshake BaseException -> EXEC_ERROR / RESOLVE_NOT_RUNNING + stdout proxy tell/readable/close")
+
+
+def test_snapshot_and_audit_integrity():
+    with tempfile.TemporaryDirectory(prefix="serval-sa-") as tmp:
+        env = _mock_env(tmp, "sa", PM_DROP_MOCK_CODE)
+        rc, res, _ = _jrun(["do", "--snapshot", "--ops", json.dumps([
+            {"op": "set_timeline", "name": "Secondary Cut"},
+            {"op": "add_marker", "frame": 10, "name": "after switch"},
+        ])], env)
+        assert res["ok"] and res["data"]["failed"] == 0, res
+        snaps = res["data"].get("snapshots") or [res["data"]["snapshot"]]
+        assert any(s.startswith("Secondary Cut_serval_snap_") for s in snaps), snaps
+        assert any(s.startswith("Main Cut_serval_snap_") for s in snaps), snaps
+
+        rc, res, _ = _jrun(["do", "--ops", json.dumps([
+            {"op": "set_timeline", "name": "Main Cut"},
+            {"op": "set_clip_color", "target": "V1:0", "color": "Orange"},
+            {"op": "exec", "code": "resolve._pm_dead = 1\nresult = 'drop'"},
+            {"op": "set_clip_color", "target": "V1:2", "color": "Red"},
+        ])], env)
+        assert rc != 0 and res["errorDetail"]["code"] == "CONNECTION_LOST", res
+        det = res["errorDetail"].get("details", {})
+        assert det.get("failedOpIndex") == 3 and len(det.get("partialResults", [])) == 3, det
+        last = [e for e in _audit_entries(env) if e["cmd"] == "do"][-1]
+        assert last["aborted"] == "CONNECTION_LOST" and last["executed"] == 3, last
+        assert last["ops"][:3] == ["set_timeline", "set_clip_color", "exec"], last
+
+        rc, res, _ = _jrun(["do", "--ops", json.dumps([
+            {"op": "set_timecode", "tc": "03:00:00:00"},
+            {"op": "exec", "timeout": 0.5, "code": "import time; time.sleep(3)"},
+        ])], env)
+        assert rc != 0 and res["errorDetail"]["code"] == "TIMEOUT", res
+        assert res["errorDetail"]["retryable"] is False and "inspect" in res["errorDetail"]["fix"], res
+        assert res["errorDetail"]["details"]["failedOpIndex"] == 1, res
+        last = [e for e in _audit_entries(env) if e["cmd"] == "do"][-1]
+        assert last["aborted"] == "TIMEOUT" and last["executed"] == 1, last
+
+        rc, res, _ = _jrun(["exec", "--timeout", "1", "--code", "import time; time.sleep(3)"], env)
+        assert rc != 0 and res["errorDetail"]["code"] == "TIMEOUT" and res["errorDetail"]["retryable"] is False, res
+        run_cli(["daemon", "stop"], env)
+
+        blocker = os.path.join(tmp, "not_a_dir")
+        with open(blocker, "w") as fh:
+            fh.write("x")
+        env_bad = _mock_env(tmp, "ab", MOCK_DVR_CODE, SERVAL_AUDIT_LOG=os.path.join(blocker, "audit.jsonl"))
+        rc, res, _ = _jrun(["do", "--ops", json.dumps([{"op": "set_clip_color", "target": "V1:0", "color": "Blue"}])], env_bad)
+        assert res["ok"] and res["data"].get("auditError"), res
+        rc, res, _ = _jrun(["exec", "--code", "result = 1"], env_bad)
+        assert res["ok"] and res["data"].get("auditError"), res
+        run_cli(["daemon", "stop"], env_bad)
+
+        env_rot = _mock_env(tmp, "rot", MOCK_DVR_CODE)
+        import ops as ops_mod
+        audit_path = env_rot["SERVAL_AUDIT_LOG"]
+        for tag in ("FIRST", "SECOND"):
+            with open(audit_path, "w") as fh:
+                fh.write(tag + "\n" + "x" * ops_mod.AUDIT_ROTATE_BYTES + "\n")
+            rc, res, _ = _jrun(["do", "--ops", json.dumps([{"op": "set_clip_color", "target": "V1:0", "color": "Blue"}])], env_rot)
+            assert res["ok"], res
+        with open(audit_path + ".1") as fh:
+            assert fh.read(6) == "SECOND"
+        with open(audit_path + ".2") as fh:
+            assert fh.read(5) == "FIRST"
+        run_cli(["daemon", "stop"], env_rot)
+
+        env_ns = _mock_env(tmp, "ns", MOCK_DVR_CODE)
+        rc, res, _ = _jrun(["do", "--snapshot", "--ops", json.dumps([
+            {"op": "create_timeline", "name": "Brand New"},
+            {"op": "set_timeline", "name": "Brand New"},
+        ])], env_ns)
+        assert rc == 0 and res["ok"] and res["data"]["failed"] == 0, res
+        assert res["data"]["snapshot"].startswith("Main Cut_serval_snap_"), res
+        rc, res, _ = _jrun(["do", "--snapshot", "--continue-on-error", "--ops", json.dumps([
+            {"op": "set_timeline", "name": "Nope"},
+            {"op": "set_timeline", "name": "Main Cut"},
+            {"op": "set_clip_color", "target": "V1:0", "color": "Green"},
+        ])], env_ns)
+        assert res["ok"] and res["data"]["failed"] == 1, res
+        assert res["data"]["results"][0]["errorDetail"]["code"] == "TIMELINE_NOT_FOUND", res
+        assert res["data"]["results"][1]["ok"] is True and res["data"]["results"][2]["ok"] is True, res
+        run_cli(["daemon", "stop"], env_ns)
+
+        env_sw = _mock_env(tmp, "sw", MOCK_DVR_CODE + "\nMockProject.SetCurrentTimeline = lambda self, tl: False\n")
+        rc, res, _ = _jrun(["do", "--snapshot", "--ops", json.dumps([{"op": "set_clip_color", "target": "V1:0", "color": "Blue"}])], env_sw)
+        assert rc != 0 and res["errorDetail"]["code"] == "TIMELINE_SWITCH_FAILED", res
+        dos = [e for e in _audit_entries(env_sw) if e["cmd"] == "do"] if os.path.exists(env_sw["SERVAL_AUDIT_LOG"]) else []
+        assert dos and dos[-1]["aborted"] == "TIMELINE_SWITCH_FAILED" and dos[-1]["executed"] == 0, dos
+        assert dos[-1]["snapshot"].startswith("Main Cut_serval_snap_"), dos
+        run_cli(["daemon", "stop"], env_sw)
+
+        rot_path = os.path.join(tmp, "flaky_audit.jsonl")
+        archives = {n: f"ARCHIVE{n}" for n in range(1, ops_mod.AUDIT_KEEP_ARCHIVES + 1)}
+        for n, body in archives.items():
+            with open(f"{rot_path}.{n}", "w") as fh:
+                fh.write(body + "\n")
+        with open(rot_path, "w") as fh:
+            fh.write("LIVE" + "x" * ops_mod.AUDIT_ROTATE_BYTES + "\n")
+        real_replace = os.replace
+        fail = {"src": rot_path}
+
+        def flaky_replace(src, dst):
+            if src == fail["src"]:
+                raise PermissionError(13, "in use")
+            return real_replace(src, dst)
+
+        def archive_state():
+            out = {}
+            for n in range(1, ops_mod.AUDIT_KEEP_ARCHIVES + 1):
+                with open(f"{rot_path}.{n}") as fh:
+                    out[n] = fh.readline().strip()
+            return out
+
+        old_env = os.environ.get("SERVAL_AUDIT_LOG")
+        os.environ["SERVAL_AUDIT_LOG"] = rot_path
+        os.replace = flaky_replace
+        try:
+            for i in range(3):
+                err = ops_mod._append_audit_log({"cmd": "do", "i": i})
+                assert err and "in use" in err, err
+                assert archive_state() == archives, archive_state()
+            with open(rot_path) as fh:
+                assert [json.loads(l)["i"] for l in fh.read().splitlines()[1:]] == [0, 1, 2]
+            fail["src"] = f"{rot_path}.2"
+            err = ops_mod._append_audit_log({"cmd": "do", "i": 3})
+            assert err and "in use" in err, err
+            fail["src"] = None
+            assert ops_mod._append_audit_log({"cmd": "do", "i": 4}) is None
+            st = archive_state()
+            assert st[1].startswith("LIVE") and [st[n] for n in range(2, 6)] == ["ARCHIVE1", "ARCHIVE2", "ARCHIVE3", "ARCHIVE4"], st
+        finally:
+            os.replace = real_replace
+            if old_env is None:
+                os.environ.pop("SERVAL_AUDIT_LOG", None)
+            else:
+                os.environ["SERVAL_AUDIT_LOG"] = old_env
+    print("[PASS] snapshot covers set_timeline target + aborted-batch audit/details + non-retryable write TIMEOUT + auditError + rotation keeps archives")
+
+
+def test_param_and_wire_validation():
+    with tempfile.TemporaryDirectory(prefix="serval-pv-") as tmp:
+        env = _mock_env(tmp, "pv", MOCK_DVR_CODE, SERVAL_CONN_TIMEOUT="0.25")
+        for spec in (
+            {"op": "set_fades", "target": "V1:0", "fadeIn": "abc"},
+            {"op": "trim", "target": "V1:0", "start": "abc"},
+            {"op": "add_marker", "frame": 10, "duration": "two"},
+        ):
+            for extra in (["--dry-run"], []):
+                rc, res, _ = _jrun(["do", *extra, "--ops", json.dumps([spec])], env)
+                r0 = res["data"]["results"][0]
+                assert r0["ok"] is False and r0["errorDetail"]["code"] == "INVALID_PARAMS", (spec, extra, r0)
+
+        rc, res, _ = _jrun(["do", "--ops", json.dumps([{"op": "set_clip_color", "target": {"ids": 5}, "color": "Blue"}])], env)
+        r0 = res["data"]["results"][0]
+        assert r0["ok"] is False and r0["errorDetail"]["code"], r0
+
+        rc, res, _ = _jrun(["do", "--ops", json.dumps([{"op": "set_clip_color", "target": {"ids": ["v1-1", "v1-typo"]}, "color": "Pink"}])], env)
+        r0 = res["data"]["results"][0]
+        assert r0["errorDetail"]["code"] == "TARGET_NOT_FOUND" and "v1-typo" in r0["error"], r0
+        rc, res, _ = _jrun(["exec", "--code", "result = timeline.GetItemListInTrack('video', 1)[2].GetClipColor()"], env)
+        assert res["data"]["result"] == "Blue", res
+
+        rc, res, _ = _jrun(["do", "--ops", json.dumps([{"op": "set_clip_color", "target": {"ids": []}, "color": "Blue"}])], env)
+        r0 = res["data"]["results"][0]
+        assert r0["ok"] is False and r0["errorDetail"]["code"] == "TARGET_NOT_FOUND", r0
+
+        for ops_text in (
+            '[{"op":"set_speed","target":"V1:0","percentage":1e999}]',
+            '[{"op":"trim","target":"V1:0","start":"NaN"}]',
+            '[{"op":"add_marker","frame":1e999}]',
+        ):
+            for extra in (["--dry-run"], []):
+                rc, res, _ = _jrun(["do", *extra, "--ops", ops_text], env)
+                r0 = res["data"]["results"][0]
+                assert r0["ok"] is False and r0["errorDetail"]["code"] == "INVALID_PARAMS", (ops_text, extra, r0)
+
+        for raw in (b'{"id":1,"cmd":"ping","args":{"x":NaN}}\n', b'{"id":2,"cmd":"ping","args":{"x":Infinity}}\n'):
+            resp = json.loads(raw_socket_send(env["SERVAL_SOCKET"], raw).decode("utf-8"))
+            assert resp["ok"] is False and resp["errorDetail"]["code"] == "INVALID_JSON", resp
+
+        s = _open_raw_conn(env["SERVAL_SOCKET"])
+        try:
+            t0 = time.perf_counter()
+            for b in b'{"id":3,"cmd":"ping","args":{"pad":"xxxxxxxxxxxxxxxxxxxx"}}':
+                if select.select([s], [], [], 0)[0]:
+                    break
+                try:
+                    s.sendall(bytes([b]))
+                except OSError:
+                    break
+                time.sleep(0.05)
+            data = s.recv(65536)
+            elapsed = time.perf_counter() - t0
+        finally:
+            s.close()
+        resp = json.loads(data.decode("utf-8"))
+        assert resp["ok"] is False and resp["errorDetail"]["code"] == "REQUEST_TIMEOUT", resp
+        assert resp["errorDetail"]["retryable"] is True and elapsed < 3.0, (elapsed, resp)
+        run_cli(["daemon", "stop"], env)
+    print("[PASS] numeric param validation (dry-run == live) + generic errorDetail + ids TARGET_NOT_FOUND + NaN rejected + request deadline")
+
+
+def test_cli_ipc_error_detail():
+    with tempfile.TemporaryDirectory(prefix="serval-ipc-") as tmp:
+        env = _mock_env(tmp, "ipc", MOCK_DVR_CODE)
+
+        def expect(args, code, retryable, fix_has=None, stdin_text=None):
+            p, _ = run_cli(args, env, stdin_text)
+            res = json.loads(p.stdout)
+            ed = res.get("errorDetail") or {}
+            assert p.returncode != 0 and res["ok"] is False, (args[:2], res)
+            assert ed.get("code") == code and ed.get("retryable") is retryable, (args[:2], res)
+            assert ed.get("message") == res["error"], (args[:2], res)
+            if fix_has:
+                assert fix_has in (ed.get("fix") or ""), (args[:2], res)
+
+        expect(["daemon", "status"], "DAEMON_NOT_RUNNING", True)
+        expect(["bogus"], "CLI_ERROR", False)
+        run_cli(["status"], env)
+        big = os.path.join(tmp, "big.json")
+        with open(big, "w") as fh:
+            json.dump([{"op": "add_marker", "frame": 10, "note": "x" * (9 * 1024 * 1024)}], fh)
+        expect(["do", "--dry-run", "--file", big], "PAYLOAD_TOO_LARGE", False)
+        expect(["exec", "--stdin"], "PAYLOAD_TOO_LARGE", False, stdin_text="result = 1\n#" + "x" * (9 * 1024 * 1024))
+        rc, res, _ = _jrun(["daemon", "status"], env)
+        assert res["ok"], res
+
+        busy = subprocess.Popen(
+            [BIN, "exec", "--timeout", "20", "--code", "import time\ntime.sleep(8)\nresult = 'done'"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        time.sleep(0.5)
+        expect(["daemon", "status"], "DAEMON_TIMEOUT", False, "serval inspect")
+        busy.communicate()
+        expect(["exec", "--code", "import os\nos._exit(0)"], "DAEMON_DISCONNECTED", False, "serval inspect")
+        run_cli(["daemon", "stop"], env)
+
+        env = _mock_env(tmp, "nospawn", MOCK_DVR_CODE, SERVAL_PYTHON=os.path.join(tmp, "missing", "python3"))
+        expect(["status"], "DAEMON_SPAWN_FAILED", False)
+    print("[PASS] CLI-side IPC errors carry errorDetail (not running, usage, >8 MiB, busy timeout, disconnect, spawn failure)")
+
+
 def main():
     assert os.path.isfile(BIN), f"Binary not built: {BIN}"
     test_op_dispatch_table()
     test_skill_sync_and_tc_math()
     test_wedged_and_stale_handles()
+    test_exec_base_exceptions_and_streams()
+    test_snapshot_and_audit_integrity()
+    test_param_and_wire_validation()
+    test_cli_ipc_error_detail()
 
     with tempfile.TemporaryDirectory(prefix="serval-test-") as tmp:
         mock_path = os.path.join(tmp, "mock_dvr.py")
@@ -1348,10 +1676,13 @@ result = {'cdl': v10._cdl, 'fades': v10.GetFades(), 'page': resolve.GetCurrentPa
         if sys.platform == "win32":
             unauth_resp = json.loads(raw_socket_send(env["SERVAL_SOCKET"], b'{"id":1,"cmd":"ping","args":{}}\n').decode("utf-8"))
             assert unauth_resp["ok"] is False and unauth_resp["errorDetail"]["code"] == "UNAUTHORIZED", unauth_resp
-        # 13c. Oversize >8 MiB payload -> structured PAYLOAD_TOO_LARGE error
+        big_env = _mock_env(tmp, "big", MOCK_DVR_CODE)
+        run_cli(["status"], big_env)
         big_payload = b'{"id":1,"cmd":"ping","args":{"pad":"' + (b"x" * (8 * 1024 * 1024 + 128)) + b'"}}\n'
-        big_resp = json.loads(raw_socket_send(env["SERVAL_SOCKET"], big_payload).decode("utf-8"))
+        big_resp = json.loads(raw_socket_send(big_env["SERVAL_SOCKET"], big_payload).decode("utf-8"))
         assert big_resp["ok"] is False and big_resp["errorDetail"]["code"] == "PAYLOAD_TOO_LARGE", big_resp
+        assert json.loads(run_cli(["daemon", "status"], big_env)[0].stdout)["ok"], "oversize must NOT crash the daemon"
+        run_cli(["daemon", "stop"], big_env)
         # Verify same daemon PID is still healthy!
         pid_sock_after = json.loads(run_cli(["daemon", "status"], env)[0].stdout)["data"]["pid"]
         assert pid_sock_after == pid_sock_before, "Socket EOF/timeout/oversize must NOT crash the daemon!"
