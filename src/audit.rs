@@ -3,8 +3,8 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 
-use crate::cli::Output;
 use crate::json::{self, Obj};
+use crate::output::Output;
 
 fn expand_tilde_with_home(raw: &str, home: Option<&str>) -> PathBuf {
     if let Some(h) = home.filter(|s| !s.trim().is_empty()) {

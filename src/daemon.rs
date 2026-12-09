@@ -18,11 +18,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::audit::audit_log_path;
-use crate::cli::Output;
-use crate::env_nonempty;
+use crate::config::env_nonempty;
 use crate::error::CliError;
-use crate::ipc::{self, connect_endpoint, ClientConn, Reply};
+use crate::ipc::{self, connect_endpoint, ClientConn};
 use crate::json;
+use crate::output::{Output, Reply};
 
 #[cfg(unix)]
 const DEFAULT_RESOLVE_PYTHONS: &[&str] = &[

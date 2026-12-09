@@ -6,19 +6,8 @@ use crate::audit::read_audit_history;
 use crate::daemon::{log_path, restart_daemon, rpc, rpc_no_spawn, stop_daemon};
 use crate::doctor::run_doctor;
 use crate::error::CliError;
-use crate::ipc::Reply;
 use crate::json;
-
-pub enum Output {
-    Json(Reply),
-    Text(String),
-}
-
-impl Output {
-    pub fn json(body: String) -> Self {
-        Self::Json(Reply { body, ok: true })
-    }
-}
+use crate::output::Output;
 
 fn read_stdin_all() -> Result<String, String> {
     let mut s = String::new();

@@ -8,11 +8,11 @@ use std::time::Instant;
 
 use crate::api_search;
 use crate::audit::audit_log_path;
-use crate::cli::Output;
+use crate::config::env_nonempty;
 use crate::daemon::{find_daemon_script, find_python, rpc, socket_path};
-use crate::env_nonempty;
-use crate::ipc::{connect_endpoint, Reply};
+use crate::ipc::connect_endpoint;
 use crate::json::{self, Obj};
+use crate::output::{Output, Reply};
 
 fn check_resolve_process() -> bool {
     #[cfg(windows)]

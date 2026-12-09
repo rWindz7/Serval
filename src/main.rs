@@ -1,16 +1,18 @@
 mod api_search;
 mod audit;
 mod cli;
+mod config;
 mod daemon;
 mod doctor;
 mod error;
 mod ipc;
 mod json;
+mod output;
 
 use std::env;
 use std::process::ExitCode;
 
-use cli::Output;
+use output::Output;
 
 fn print_json(body: String, pretty: bool) {
     let body = if pretty {
@@ -59,13 +61,6 @@ ENV:
   SERVAL_AUDIT_LOG    JSONL write audit log path (default: ~/.local/state/serval/audit.jsonl; 'off' to disable)
   RESOLVE_SCRIPT_LIB  Override path to fusionscript.so"
     );
-}
-
-fn env_nonempty(name: &str) -> Option<String> {
-    env::var(name)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
 }
 
 fn split_global_flags(args: &[String]) -> (bool, &[String]) {

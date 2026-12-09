@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use crate::error::CliError;
 use crate::json;
+use crate::output::Reply;
 
 const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -156,21 +157,6 @@ fn exchange<S: Read + Write>(mut stream: S, line: &str) -> Result<Reply, CliErro
 fn reply_ok(resp: &str) -> Result<bool, String> {
     let reply = json::parse_object(resp, "RPC response must be a JSON object")?;
     Ok(reply.get("ok").is_some_and(json::Json::is_true))
-}
-
-#[derive(Debug)]
-pub struct Reply {
-    pub body: String,
-    pub ok: bool,
-}
-
-impl Reply {
-    fn new(mut line: String, ok: bool) -> Self {
-        if line.ends_with('\n') {
-            line.pop();
-        }
-        Self { body: line, ok }
-    }
 }
 
 #[cfg(test)]

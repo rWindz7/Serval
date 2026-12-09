@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::config::env_nonempty;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Stub {
     Resolve,
@@ -64,9 +66,7 @@ fn developer_dirs() -> Vec<PathBuf> {
 
 pub fn stub_sources(filter: Option<Stub>) -> Vec<(Stub, PathBuf)> {
     sources_in(
-        crate::env_nonempty("SERVAL_API_DIR")
-            .map(PathBuf::from)
-            .as_deref(),
+        env_nonempty("SERVAL_API_DIR").map(PathBuf::from).as_deref(),
         filter,
     )
 }
