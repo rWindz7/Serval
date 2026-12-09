@@ -294,13 +294,13 @@ def test_snapshot_and_audit_integrity():
 
 
 def test_audit_rotation():
-    import ops as ops_mod
+    import audit_log
 
     with Serval() as s:
         audit_path = s.env["SERVAL_AUDIT_LOG"]
         for tag in ("FIRST", "SECOND"):
             with open(audit_path, "w") as fh:
-                fh.write(tag + "\n" + "x" * ops_mod.AUDIT_ROTATE_BYTES + "\n")
+                fh.write(tag + "\n" + "x" * audit_log.AUDIT_ROTATE_BYTES + "\n")
             s.op({"op": "set_clip_color", "target": "V1:0", "color": "Blue"})
         with open(audit_path + ".1") as fh:
             assert fh.read(6) == "SECOND"
@@ -309,12 +309,12 @@ def test_audit_rotation():
 
     with tempfile.TemporaryDirectory(prefix="serval-rot-") as tmp:
         rot_path = os.path.join(tmp, "flaky_audit.jsonl")
-        archives = {n: f"ARCHIVE{n}" for n in range(1, ops_mod.AUDIT_KEEP_ARCHIVES + 1)}
+        archives = {n: f"ARCHIVE{n}" for n in range(1, audit_log.AUDIT_KEEP_ARCHIVES + 1)}
         for n, body in archives.items():
             with open(f"{rot_path}.{n}", "w") as fh:
                 fh.write(body + "\n")
         with open(rot_path, "w") as fh:
-            fh.write("LIVE" + "x" * ops_mod.AUDIT_ROTATE_BYTES + "\n")
+            fh.write("LIVE" + "x" * audit_log.AUDIT_ROTATE_BYTES + "\n")
         real_replace = os.replace
         fail = {"src": rot_path}
 
@@ -325,7 +325,7 @@ def test_audit_rotation():
 
         def archive_state():
             out = {}
-            for n in range(1, ops_mod.AUDIT_KEEP_ARCHIVES + 1):
+            for n in range(1, audit_log.AUDIT_KEEP_ARCHIVES + 1):
                 with open(f"{rot_path}.{n}") as fh:
                     out[n] = fh.readline().strip()
             return out
@@ -335,16 +335,16 @@ def test_audit_rotation():
         os.replace = flaky_replace
         try:
             for i in range(3):
-                err = ops_mod._append_audit_log({"cmd": "do", "i": i})
+                err = audit_log._append_audit_log({"cmd": "do", "i": i})
                 assert err and "in use" in err, err
                 assert archive_state() == archives, archive_state()
             with open(rot_path) as fh:
                 assert [json.loads(l)["i"] for l in fh.read().splitlines()[1:]] == [0, 1, 2]
             fail["src"] = f"{rot_path}.2"
-            err = ops_mod._append_audit_log({"cmd": "do", "i": 3})
+            err = audit_log._append_audit_log({"cmd": "do", "i": 3})
             assert err and "in use" in err, err
             fail["src"] = None
-            assert ops_mod._append_audit_log({"cmd": "do", "i": 4}) is None
+            assert audit_log._append_audit_log({"cmd": "do", "i": 4}) is None
             st = archive_state()
             assert st[1].startswith("LIVE") and [st[n] for n in range(2, 6)] == ["ARCHIVE1", "ARCHIVE2", "ARCHIVE3", "ARCHIVE4"], st
         finally:

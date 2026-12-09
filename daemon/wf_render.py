@@ -3,14 +3,7 @@ from __future__ import annotations
 import os
 from typing import Any, Dict, List, Optional
 
-from resolve_core import (
-    ServalError,
-    _get_project,
-    _get_timeline,
-    _require,
-    _require_object,
-    _safe,
-)
+from resolve_core import ServalError, _get_project, _get_timeline, _require, _require_object, _safe
 
 
 EXPORT_FORMAT_MAP = {

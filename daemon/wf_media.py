@@ -19,14 +19,7 @@ from resolve_core import (
     _track_label,
     _tracks,
 )
-from media_pool import (
-    _is_still_clip,
-    _is_compound_clip,
-    _clip_prop,
-    MediaPoolIndex,
-    _mpi_frames,
-    _mpi_duration_frames,
-)
+from media_pool import _is_still_clip, _is_compound_clip, _clip_prop, MediaPoolIndex, _mpi_frames, _mpi_duration_frames
 
 
 def _estimate_append_duration_tl(entry: Dict[str, Any], mpi: Any, tl_fps: float) -> float:

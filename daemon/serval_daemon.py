@@ -27,7 +27,9 @@ _DAEMON_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DAEMON_DIR not in sys.path:
     sys.path.insert(0, _DAEMON_DIR)
 
-import ops  # noqa: E402
+import do_cmd  # noqa: E402
+import exec_sandbox  # noqa: E402
+import read_cmds  # noqa: E402
 import wf_conform  # noqa: E402
 from resolve_core import ServalError  # noqa: E402
 
@@ -41,7 +43,7 @@ def _reject_json_constant(name: str) -> Any:
 
 
 def _call_with_timeout(fn: Callable[[], Any], timeout: float) -> "concurrent.futures.Future[Any]":
-    call = ops.run_in_daemon_thread(fn)
+    call = exec_sandbox.run_in_daemon_thread(fn)
     concurrent.futures.wait([call], timeout=timeout)
     return call
 
@@ -290,14 +292,14 @@ class Command(NamedTuple):
 
 
 _COMMANDS: Dict[str, Command] = {
-    "status": Command(lambda resolve, args: ops.cmd_status(resolve), True),
-    "inspect": Command(ops.cmd_inspect, True),
+    "status": Command(lambda resolve, args: read_cmds.cmd_status(resolve), True),
+    "inspect": Command(read_cmds.cmd_inspect, True),
     "audit": Command(lambda resolve, args: wf_conform.op_conform_audit(resolve, args, dry_run=False), True),
-    "frame": Command(ops.cmd_frame, True),
-    "thumbs": Command(ops.cmd_thumbs, True),
-    "diff": Command(ops.cmd_diff, True),
-    "do": Command(ops.cmd_do, False),
-    "exec": Command(ops.cmd_exec, False),
+    "frame": Command(read_cmds.cmd_frame, True),
+    "thumbs": Command(read_cmds.cmd_thumbs, True),
+    "diff": Command(read_cmds.cmd_diff, True),
+    "do": Command(do_cmd.cmd_do, False),
+    "exec": Command(exec_sandbox.cmd_exec, False),
 }
 
 

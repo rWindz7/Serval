@@ -4,13 +4,7 @@ import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from resolve_core import (
-    ServalError,
-    _iter_values,
-    _safe,
-    _subfolders,
-    _tc_to_frames_or_none,
-)
+from resolve_core import ServalError, _iter_values, _safe, _subfolders, _tc_to_frames_or_none
 
 
 _STILL_TYPES = {
