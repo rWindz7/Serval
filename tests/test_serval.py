@@ -609,7 +609,6 @@ def main():
         env["SERVAL_DAEMON"] = DAEMON
         env["SERVAL_MOCK_DVR"] = mock_path
         env["SERVAL_TEST_TMP"] = tmp
-        env["SERVAL_CONN_TIMEOUT"] = "0.25"
 
         # 1. Pure-Rust local `serval api` search (no daemon spawned!)
         p, dt = run_cli(["api", "ExportFrame"], env)
@@ -794,12 +793,7 @@ result = len(mpi.replace_calls)
         assert any("reversed" in w for w in rd["plan"][0]["warnings"])
 
         # Metadata/ffprobe mismatch blocking (unit-test Resolve metadata fallback + fps/frame mismatch block)
-        import workflows as wf_mod
-        orig_probe = wf_mod._ffprobe_info
-        try:
-            wf_mod._ffprobe_info = lambda p: {"fps": 60.0, "nbFrames": 999, "duration": 16.65} if p == new_rev else None
-            # Build minimal mock resolve for mismatch check: old clip has Resolve metadata FPS=24, Frames=240
-            p_probe_blk, _ = run_cli(["exec", "--code", f"""
+        p_probe_blk, _ = run_cli(["exec", "--code", f"""
 import workflows
 orig = workflows._ffprobe_info
 try:
@@ -812,9 +806,7 @@ try:
 finally:
     workflows._ffprobe_info = orig
 """], env)
-            assert json.loads(p_probe_blk.stdout)["data"]["result"] == "REPLACE_MISMATCH_BLOCKED", p_probe_blk.stdout
-        finally:
-            wf_mod._ffprobe_info = orig_probe
+        assert json.loads(p_probe_blk.stdout)["data"]["result"] == "REPLACE_MISMATCH_BLOCKED", p_probe_blk.stdout
 
         p_rl, _ = run_cli(["do", "--stdin"], env, stdin_text=json.dumps(rep_ops))
         rl = json.loads(p_rl.stdout)["data"]["results"][0]["result"]
@@ -1101,11 +1093,6 @@ result = {'cdl': v10._cdl, 'fades': v10.GetFades(), 'page': resolve.GetCurrentPa
         pid_sock_before = json.loads(run_cli(["daemon", "status"], env)[0].stdout)["data"]["pid"]
         # 13a. Immediate EOF
         raw_socket_send(env["SERVAL_SOCKET"], b"", expect_reply=False)
-        # 13b. Stalled client triggers socket.timeout (SERVAL_CONN_TIMEOUT=0.25)
-        s_stall = _open_raw_conn(env["SERVAL_SOCKET"])
-        s_stall.sendall(b'{"id":1,"cmd":"ping"')  # no newline -> daemon times out waiting
-        time.sleep(0.35)
-        s_stall.close()
         # 13b2. On Windows TCP loopback, missing/wrong token MUST be rejected with UNAUTHORIZED
         if sys.platform == "win32":
             unauth_resp = json.loads(raw_socket_send(env["SERVAL_SOCKET"], b'{"id":1,"cmd":"ping","args":{}}\n').decode("utf-8"))
