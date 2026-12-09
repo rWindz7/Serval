@@ -108,11 +108,7 @@ _TEXT = "non-empty string"
 class Op(NamedTuple):
     run: Callable[..., Any]
     aliases: Tuple[Tuple[str, str], ...] = ()
-    required: Tuple[Tuple[str, Any], ...] = ()
-    numeric: Dict[str, Callable[[Any], Any]] = {}
-    check: Optional[Callable[[str, Dict[str, Any]], None]] = None
     repair: Optional[Callable[[Dict[str, Any], List[str]], None]] = None
-    workflow: bool = False
 
 
 def _repair_op_spec(entry: Optional[Op], raw_spec: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
@@ -266,7 +262,9 @@ def run_op(resolve: Any, spec: Dict[str, Any], *, dry_run: bool = False) -> Any:
     eff_dry = bool(dry_run or spec.get("dryRun", False) or spec.get("dry_run", False))
     explicit_page = spec.get("requirePage")
     with _page_guard(resolve, explicit_page if not eff_dry else None) as page_switched:
-        res = _dispatch(resolve, op, entry, spec, eff_dry)
+        if entry is None:
+            raise _unknown_op(op)
+        res = entry.run(resolve, spec, dry_run=eff_dry)
     if isinstance(res, dict):
         if repairs:
             res["repairedParams"] = repairs
@@ -275,37 +273,45 @@ def run_op(resolve: Any, spec: Dict[str, Any], *, dry_run: bool = False) -> Any:
     return res
 
 
-def _dispatch(resolve: Any, op: str, entry: Optional[Op], spec: Dict[str, Any], dry_run: bool) -> Any:
-    if entry is None:
-        suggestions = difflib.get_close_matches(op, KNOWN_OPS, n=3, cutoff=0.55)
-        hint = f"Did you mean: {', '.join(suggestions)}?" if suggestions else "Check SKILL.md or README.md for supported op names."
-        raise ServalError(
-            f"Unknown op: {op!r}",
-            code="UNKNOWN_OP",
-            fix=hint,
-            details={"suggestions": suggestions} if suggestions else None,
-        )
-    if entry.workflow:
-        return entry.run(resolve, spec, dry_run=dry_run)
+def _unknown_op(op: str) -> ServalError:
+    suggestions = difflib.get_close_matches(op, KNOWN_OPS, n=3, cutoff=0.55)
+    hint = f"Did you mean: {', '.join(suggestions)}?" if suggestions else "Check SKILL.md or README.md for supported op names."
+    return ServalError(
+        f"Unknown op: {op!r}",
+        code="UNKNOWN_OP",
+        fix=hint,
+        details={"suggestions": suggestions} if suggestions else None,
+    )
 
-    _check_required(op, spec, entry.required)
-    if entry.check:
-        entry.check(op, spec)
-    _check_numeric(spec, entry.numeric)
 
-    if dry_run:
-        if op == "validate_dctl":
-            err = resolve.ValidateDCTL(str(spec["source"]))
-            return {"dryRun": True, "valid": err is None, "error": err}
-        preview: Dict[str, Any] = {"dryRun": True, "op": op, "wouldExecute": True}
-        if "target" in spec and spec["target"] is not None:
-            tl = get_timeline(resolve, spec.get("timeline"))
-            items = resolve_target_items(tl, spec["target"])
-            preview["wouldAffectCount"] = len(items)
-            preview["targets"] = [{"id": safe(it.GetUniqueId), "name": safe(it.GetName)} for it in items[:25]]
-        return preview
+def _target_preview(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
+    preview: Dict[str, Any] = {"dryRun": True, "op": spec["op"], "wouldExecute": True}
+    if spec.get("target") is not None:
+        items = resolve_target_items(get_timeline(resolve, spec.get("timeline")), spec["target"])
+        preview["wouldAffectCount"] = len(items)
+        preview["targets"] = [{"id": safe(it.GetUniqueId), "name": safe(it.GetName)} for it in items[:25]]
+    return preview
 
-    return entry.run(resolve, spec)
+
+def _standard(
+    fn: Callable[[Any, Dict[str, Any]], Any],
+    *,
+    aliases: Tuple[Tuple[str, str], ...] = (),
+    repair: Optional[Callable[[Dict[str, Any], List[str]], None]] = None,
+    required: Tuple[Tuple[str, Any], ...] = (),
+    numeric: Optional[Dict[str, Callable[[Any], Any]]] = None,
+    check: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+    preview: Callable[[Any, Dict[str, Any]], Any] = _target_preview,
+) -> Op:
+    def run(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Any:
+        op = spec["op"]
+        _check_required(op, spec, required)
+        if check:
+            check(op, spec)
+        _check_numeric(spec, numeric or {})
+        return preview(resolve, spec) if dry_run else fn(resolve, spec)
+
+    return Op(run, aliases, repair)
 
 
 def _op_open_page(resolve: Any, spec: Dict[str, Any]) -> Any:
@@ -778,6 +784,10 @@ def _op_validate_dctl(resolve: Any, spec: Dict[str, Any]) -> Any:
     return {"valid": err is None, "error": err}
 
 
+def _preview_validate_dctl(resolve: Any, spec: Dict[str, Any]) -> Any:
+    return {"dryRun": True, **_op_validate_dctl(resolve, spec)}
+
+
 def _op_load_render_preset(resolve: Any, spec: Dict[str, Any]) -> Any:
     proj = get_project(resolve)
     return {"ok": bool(proj.LoadRenderPreset(spec["name"]))}
@@ -815,82 +825,82 @@ _NODE_ALIASES = (("nodeIndex", "node"), ("NodeIndex", "node"))
 _FRAME_ALIASES = (("frameId", "frame"),)
 _MOVE_NUMERIC = {"trackIndex": int, "startFrame": float}
 OPS: Dict[str, Op] = {
-    "conform_audit": Op(wf_conform.op_conform_audit, workflow=True),
-    "add_take_conform": Op(wf_conform.op_add_take_conform, workflow=True),
-    "finalize_takes": Op(wf_conform.op_finalize_takes, workflow=True),
-    "replace_clip_safe": Op(wf_conform.op_replace_clip_safe, workflow=True),
-    "batch_append": Op(wf_media.op_batch_append, workflow=True),
-    "batch_move_clips": Op(wf_media.op_batch_move_clips, workflow=True),
-    "export_timeline": Op(wf_render.op_export_timeline, workflow=True),
-    "batch_render_ranges": Op(wf_render.op_batch_render_ranges, workflow=True),
-    "set_color_space_batch": Op(wf_media.op_set_color_space_batch, workflow=True),
-    "rename_bin": Op(wf_media.op_rename_bin, aliases=(("folderPath", "path"),), workflow=True),
-    "decompose_compound": Op(wf_media.op_decompose_compound, workflow=True),
-    "open_page": Op(_op_open_page, required=(("page", _TEXT),)),
-    "save_project": Op(_op_save_project),
-    "load_project": Op(_op_load_project, required=_NAME),
-    "set_timeline": Op(_op_set_timeline, required=_NAME),
-    "create_timeline": Op(_op_create_timeline, required=_NAME),
-    "duplicate_timeline": Op(_op_duplicate_timeline, required=_NAME),
-    "set_timecode": Op(_op_set_timecode, aliases=(("timecode", "tc"),), required=(("tc", _TEXT),)),
-    "import_timeline": Op(_op_import_timeline, required=_PATH),
-    "import_media": Op(_op_import_media, check=_check_import_media),
-    "create_bin": Op(_op_create_bin, required=_NAME),
-    "append_clips": Op(_op_append_clips, check=lambda op, spec: require_list(spec, "clips", op)),
-    "add_track": Op(_op_add_track),
-    "delete_track": Op(_op_delete_track, required=_TRACK_ID, numeric={"trackIndex": int}),
-    "set_track_name": Op(
+    "conform_audit": Op(wf_conform.op_conform_audit),
+    "add_take_conform": Op(wf_conform.op_add_take_conform),
+    "finalize_takes": Op(wf_conform.op_finalize_takes),
+    "replace_clip_safe": Op(wf_conform.op_replace_clip_safe),
+    "batch_append": Op(wf_media.op_batch_append),
+    "batch_move_clips": Op(wf_media.op_batch_move_clips),
+    "export_timeline": Op(wf_render.op_export_timeline),
+    "batch_render_ranges": Op(wf_render.op_batch_render_ranges),
+    "set_color_space_batch": Op(wf_media.op_set_color_space_batch),
+    "rename_bin": Op(wf_media.op_rename_bin, aliases=(("folderPath", "path"),)),
+    "decompose_compound": Op(wf_media.op_decompose_compound),
+    "open_page": _standard(_op_open_page, required=(("page", _TEXT),)),
+    "save_project": _standard(_op_save_project),
+    "load_project": _standard(_op_load_project, required=_NAME),
+    "set_timeline": _standard(_op_set_timeline, required=_NAME),
+    "create_timeline": _standard(_op_create_timeline, required=_NAME),
+    "duplicate_timeline": _standard(_op_duplicate_timeline, required=_NAME),
+    "set_timecode": _standard(_op_set_timecode, aliases=(("timecode", "tc"),), required=(("tc", _TEXT),)),
+    "import_timeline": _standard(_op_import_timeline, required=_PATH),
+    "import_media": _standard(_op_import_media, check=_check_import_media),
+    "create_bin": _standard(_op_create_bin, required=_NAME),
+    "append_clips": _standard(_op_append_clips, check=lambda op, spec: require_list(spec, "clips", op)),
+    "add_track": _standard(_op_add_track),
+    "delete_track": _standard(_op_delete_track, required=_TRACK_ID, numeric={"trackIndex": int}),
+    "set_track_name": _standard(
         _track_op(lambda tl, tt, ti, e: tl.SetTrackName(tt, ti, str(e["name"]))),
         check=_check_track_batch(("name", _TEXT)),
     ),
-    "set_track_enabled": Op(
+    "set_track_enabled": _standard(
         _track_op(lambda tl, tt, ti, e: tl.SetTrackEnable(tt, ti, bool(e["enabled"]))),
         check=_check_track_batch(("enabled", bool)),
     ),
-    "set_track_locked": Op(
+    "set_track_locked": _standard(
         _track_op(lambda tl, tt, ti, e: tl.SetTrackLock(tt, ti, bool(e["locked"]))),
         check=_check_track_batch(("locked", bool)),
     ),
-    "delete_clips": Op(_op_delete_clips),
-    "delete_gaps": Op(_op_delete_gaps),
-    "trim": Op(
+    "delete_clips": _standard(_op_delete_clips),
+    "delete_gaps": _standard(_op_delete_gaps),
+    "trim": _standard(
         _op_trim,
         aliases=(("startFrame", "start"), ("endFrame", "end")),
         check=_check_trim,
         numeric={"start": float, "end": float, "duration": float, "leftOffset": float, "rightOffset": float},
     ),
-    "move": Op(_op_move, check=_check_move, numeric=_MOVE_NUMERIC),
-    "move_items": Op(_op_move_items, check=_check_move, numeric=_MOVE_NUMERIC),
-    "set_speed": Op(_items_op("SetSpeed", _speed_args), required=(("percentage", (int, float)),), numeric={"percentage": float}),
-    "set_fades": Op(
+    "move": _standard(_op_move, check=_check_move, numeric=_MOVE_NUMERIC),
+    "move_items": _standard(_op_move_items, check=_check_move, numeric=_MOVE_NUMERIC),
+    "set_speed": _standard(_items_op("SetSpeed", _speed_args), required=(("percentage", (int, float)),), numeric={"percentage": float}),
+    "set_fades": _standard(
         _items_op("SetFades", _fades_args),
         aliases=(("fade_in", "fadeIn"), ("fade_out", "fadeOut")),
         check=_check_fades,
         numeric={"fadeIn": int, "fadeOut": int},
     ),
-    "add_transition": Op(_op_add_transition, aliases=(("transitionType", "type"),), numeric={"duration": int}),
-    "add_effect": Op(_op_add_effect, aliases=(("effectId", "id"),), required=(("category", _TEXT), ("id", _TEXT))),
-    "set_properties": Op(_items_op("SetProperties", lambda spec: (spec["properties"],)), required=(("properties", dict),)),
-    "set_enabled": Op(_items_op("SetClipEnabled", lambda spec: (spec["enabled"],)), required=(("enabled", bool),)),
-    "set_clip_color": Op(_op_set_clip_color, check=_check_clip_color),
-    "rename": Op(_items_op("SetName", lambda spec: (spec["name"],)), required=_NAME),
-    "add_marker": Op(_op_add_marker, aliases=_FRAME_ALIASES, required=(("frame", int),), numeric={"frame": int, "duration": int}),
-    "delete_marker": Op(_op_delete_marker, aliases=_FRAME_ALIASES, required=(("frame", int),), numeric={"frame": int}),
-    "ripple_silence": Op(_items_op("RippleDeleteSilence", lambda spec: (spec["options"],) if spec.get("options") else ())),
-    "normalize_audio": Op(_op_normalize_audio),
-    "insert_title": Op(_insert_op("InsertTitleIntoTimeline"), required=_NAME),
-    "insert_fusion_title": Op(_insert_op("InsertFusionTitleIntoTimeline"), required=_NAME),
-    "insert_generator": Op(_insert_op("InsertGeneratorIntoTimeline"), required=_NAME),
-    "detect_scene_cuts": Op(_op_detect_scene_cuts),
-    "create_subtitles": Op(_op_create_subtitles),
-    "set_lut": Op(
+    "add_transition": _standard(_op_add_transition, aliases=(("transitionType", "type"),), numeric={"duration": int}),
+    "add_effect": _standard(_op_add_effect, aliases=(("effectId", "id"),), required=(("category", _TEXT), ("id", _TEXT))),
+    "set_properties": _standard(_items_op("SetProperties", lambda spec: (spec["properties"],)), required=(("properties", dict),)),
+    "set_enabled": _standard(_items_op("SetClipEnabled", lambda spec: (spec["enabled"],)), required=(("enabled", bool),)),
+    "set_clip_color": _standard(_op_set_clip_color, check=_check_clip_color),
+    "rename": _standard(_items_op("SetName", lambda spec: (spec["name"],)), required=_NAME),
+    "add_marker": _standard(_op_add_marker, aliases=_FRAME_ALIASES, required=(("frame", int),), numeric={"frame": int, "duration": int}),
+    "delete_marker": _standard(_op_delete_marker, aliases=_FRAME_ALIASES, required=(("frame", int),), numeric={"frame": int}),
+    "ripple_silence": _standard(_items_op("RippleDeleteSilence", lambda spec: (spec["options"],) if spec.get("options") else ())),
+    "normalize_audio": _standard(_op_normalize_audio),
+    "insert_title": _standard(_insert_op("InsertTitleIntoTimeline"), required=_NAME),
+    "insert_fusion_title": _standard(_insert_op("InsertFusionTitleIntoTimeline"), required=_NAME),
+    "insert_generator": _standard(_insert_op("InsertGeneratorIntoTimeline"), required=_NAME),
+    "detect_scene_cuts": _standard(_op_detect_scene_cuts),
+    "create_subtitles": _standard(_op_create_subtitles),
+    "set_lut": _standard(
         _items_op("SetLUT", lambda spec: (int(spec.get("node", 1)), spec["path"]), node_graph=True),
         aliases=_NODE_ALIASES + (("lutPath", "path"), ("lut", "path")),
         required=_PATH,
         numeric={"node": int},
     ),
-    "set_cdl": Op(_items_op("SetCDL", _cdl_args), aliases=_NODE_ALIASES, repair=_repair_cdl, required=(("cdl", dict),), numeric={"node": int}),
-    "apply_drx": Op(
+    "set_cdl": _standard(_items_op("SetCDL", _cdl_args), aliases=_NODE_ALIASES, repair=_repair_cdl, required=(("cdl", dict),), numeric={"node": int}),
+    "apply_drx": _standard(
         _items_op(
             "ApplyGradeFromDRX",
             lambda spec: (os.path.abspath(os.path.expanduser(spec["path"])), int(spec.get("gradeMode", 0))),
@@ -900,28 +910,28 @@ OPS: Dict[str, Op] = {
         required=_PATH,
         numeric={"gradeMode": int},
     ),
-    "apply_auto_color": Op(_op_apply_auto_color),
-    "set_node_enabled": Op(
+    "apply_auto_color": _standard(_op_apply_auto_color),
+    "set_node_enabled": _standard(
         _items_op("SetNodeEnabled", lambda spec: (spec["node"], spec["enabled"]), node_graph=True),
         aliases=_NODE_ALIASES,
         required=(("node", int), ("enabled", bool)),
         numeric={"node": int},
     ),
-    "set_node_label": Op(
+    "set_node_label": _standard(
         _items_op("SetNodeLabel", lambda spec: (spec["node"], spec["label"]), node_graph=True),
         aliases=_NODE_ALIASES,
         required=(("node", int), ("label", str)),
         numeric={"node": int},
     ),
-    "reset_grades": Op(_items_op("ResetAllGrades", node_graph=True)),
-    "validate_dctl": Op(_op_validate_dctl, required=(("source", str),)),
-    "load_render_preset": Op(_op_load_render_preset, required=_NAME),
-    "set_render_settings": Op(_op_set_render_settings, required=(("settings", dict),)),
-    "add_render_job": Op(_op_add_render_job),
-    "start_render": Op(_op_start_render),
-    "stop_render": Op(_op_stop_render),
-    "export_frame": Op(cmd_frame, required=(("out", _TEXT),), numeric={"offset": int, "max_dim": int, "quality": int}),
-    "export_thumbnails": Op(cmd_thumbs, required=(("out", _TEXT), ("frames", list)), numeric={"max_dim": int, "quality": int}),
-    "exec": Op(cmd_exec, required=(("code", _TEXT),), numeric={"timeout": float}),
+    "reset_grades": _standard(_items_op("ResetAllGrades", node_graph=True)),
+    "validate_dctl": _standard(_op_validate_dctl, required=(("source", str),), preview=_preview_validate_dctl),
+    "load_render_preset": _standard(_op_load_render_preset, required=_NAME),
+    "set_render_settings": _standard(_op_set_render_settings, required=(("settings", dict),)),
+    "add_render_job": _standard(_op_add_render_job),
+    "start_render": _standard(_op_start_render),
+    "stop_render": _standard(_op_stop_render),
+    "export_frame": _standard(cmd_frame, required=(("out", _TEXT),), numeric={"offset": int, "max_dim": int, "quality": int}),
+    "export_thumbnails": _standard(cmd_thumbs, required=(("out", _TEXT), ("frames", list)), numeric={"max_dim": int, "quality": int}),
+    "exec": _standard(cmd_exec, required=(("code", _TEXT),), numeric={"timeout": float}),
 }
 KNOWN_OPS = tuple(OPS)

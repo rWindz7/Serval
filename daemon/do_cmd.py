@@ -76,6 +76,10 @@ def _create_snapshots(resolve: Any, ops: List[Any], dry_run: bool, names: List[s
             )
 
 
+def is_dry_run(args: Dict[str, Any]) -> bool:
+    return bool(args.get("dry_run", False))
+
+
 def cmd_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     ops = args.get("ops")
     if isinstance(ops, dict):
@@ -83,7 +87,7 @@ def cmd_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(ops, list) or not ops:
         raise ServalError("'ops' must be a non-empty JSON array of operation objects", code="INVALID_PARAMS")
 
-    dry_run = bool(args.get("dry_run", False))
+    dry_run = is_dry_run(args)
     stop_on_error = bool(args.get("stop_on_error", True))
     snapshot_names: List[str] = []
     t_batch0 = time.perf_counter()

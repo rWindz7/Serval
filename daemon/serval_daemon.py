@@ -277,18 +277,26 @@ class ResolveSession:
 
 class Command(NamedTuple):
     run: Callable[[Any, Dict[str, Any]], Any]
-    read_only: bool
+    read_only: Callable[[Dict[str, Any]], bool]
+
+
+def _always(args: Dict[str, Any]) -> bool:
+    return True
+
+
+def _never(args: Dict[str, Any]) -> bool:
+    return False
 
 
 _COMMANDS: Dict[str, Command] = {
-    "status": Command(lambda resolve, args: read_cmds.cmd_status(resolve), True),
-    "inspect": Command(read_cmds.cmd_inspect, True),
-    "audit": Command(lambda resolve, args: wf_conform.op_conform_audit(resolve, args, dry_run=False), True),
-    "frame": Command(read_cmds.cmd_frame, True),
-    "thumbs": Command(read_cmds.cmd_thumbs, True),
-    "diff": Command(read_cmds.cmd_diff, True),
-    "do": Command(do_cmd.cmd_do, False),
-    "exec": Command(exec_sandbox.cmd_exec, False),
+    "status": Command(lambda resolve, args: read_cmds.cmd_status(resolve), _always),
+    "inspect": Command(read_cmds.cmd_inspect, _always),
+    "audit": Command(lambda resolve, args: wf_conform.op_conform_audit(resolve, args, dry_run=False), _always),
+    "frame": Command(read_cmds.cmd_frame, _always),
+    "thumbs": Command(read_cmds.cmd_thumbs, _always),
+    "diff": Command(read_cmds.cmd_diff, _always),
+    "do": Command(do_cmd.cmd_do, do_cmd.is_dry_run),
+    "exec": Command(exec_sandbox.cmd_exec, _never),
 }
 
 
@@ -398,7 +406,7 @@ class ServalDaemon:
 
     def _dispatch_resolve(self, cmd: Any, args: Dict[str, Any]) -> Any:
         command = _COMMANDS.get(cmd) if isinstance(cmd, str) else None
-        read_only = command is not None and (command.read_only or (cmd == "do" and bool(args.get("dry_run", False))))
+        read_only = command is not None and command.read_only(args)
         for attempt in range(2 if read_only else 1):
             resolve = self.session.get()
             try:
