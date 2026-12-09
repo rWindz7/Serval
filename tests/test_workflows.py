@@ -292,6 +292,14 @@ def test_eager_multi_item_ops():
         assert all(f["reason"] == "no_node_graph" for f in lut_r["failedItems"])
 
 
+def test_clip_color_generator_only_shape():
+    with Serval() as s:
+        gen_only = s.op({"op": "set_clip_color", "target": {"ids": ["v1-gen"]}, "color": "Blue"})
+        mixed = s.op({"op": "set_clip_color", "target": {"ids": ["v1-0", "v1-gen"]}, "color": "Blue"})
+        assert set(gen_only) == set(mixed), (gen_only, mixed)
+        assert gen_only["count"] == 0 and gen_only["applied"] == 0 and gen_only["skippedGenerators"] == 1, gen_only
+
+
 def test_color_space_doctor_page_guard_and_audit_log():
     with Serval() as s:
         cs = s.op({

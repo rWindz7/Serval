@@ -228,7 +228,7 @@ def op_set_clip_color(resolve: Any, spec: Dict[str, Any]) -> Any:
     color = spec["color"]
     non_gen = [it for it in items if safe(it.GetType) != "generator"]
     skipped_gen = len(items) - len(non_gen)
-    res = _apply_to_items(non_gen, lambda it: it.SetClipColor(color)) if non_gen else {"ok": True, "count": 0, "succeeded": 0}
+    res = _apply_to_items(non_gen, lambda it: it.SetClipColor(color))
     if skipped_gen:
         res["skippedGenerators"] = skipped_gen
         res["note"] = "DaVinci Resolve generators (e.g. Solid Color, Text) do not support SetClipColor and were skipped."
