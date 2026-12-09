@@ -1,0 +1,113 @@
+from __future__ import annotations
+
+import json
+import os
+import select
+import subprocess
+import time
+
+from serval_harness import BIN, run_cli, open_raw_conn, raw_socket_send, Serval
+
+
+def expect_error(s, args, code, retryable, fix_has="", stdin=None):
+    res = s.call(*args, stdin=stdin)
+    ed = res["errorDetail"]
+    assert res["ok"] is False and ed["code"] == code and ed["retryable"] is retryable, (args[:2], res)
+    assert ed["message"] == res["error"] and fix_has in ed.get("fix", ""), (args[:2], res)
+
+
+def test_param_and_wire_validation():
+    with Serval(SERVAL_CONN_TIMEOUT="0.25") as s:
+        for spec in (
+            {"op": "set_fades", "target": "V1:0", "fadeIn": "abc"},
+            {"op": "trim", "target": "V1:0", "start": "abc"},
+            {"op": "add_marker", "frame": 10, "duration": "two"},
+        ):
+            for extra in (["--dry-run"], []):
+                s.fails(spec, "INVALID_PARAMS", *extra)
+
+        r0 = s.do([{"op": "set_clip_color", "target": {"ids": 5}, "color": "Blue"}])["data"]["results"][0]
+        assert r0["ok"] is False and r0["errorDetail"]["code"], r0
+
+        r0 = s.fails({"op": "set_clip_color", "target": {"ids": ["v1-1", "v1-typo"]}, "color": "Pink"}, "TARGET_NOT_FOUND")
+        assert "v1-typo" in r0["error"], r0
+        assert s.exec("result = timeline.GetItemListInTrack('video', 1)[2].GetClipColor()") == "Blue"
+
+        s.fails({"op": "set_clip_color", "target": {"ids": []}, "color": "Blue"}, "TARGET_NOT_FOUND")
+
+        for ops_text in (
+            '[{"op":"set_speed","target":"V1:0","percentage":1e999}]',
+            '[{"op":"trim","target":"V1:0","start":"NaN"}]',
+            '[{"op":"add_marker","frame":1e999}]',
+        ):
+            for extra in (["--dry-run"], []):
+                r0 = s.call("do", *extra, "--ops", ops_text)["data"]["results"][0]
+                assert r0["ok"] is False and r0["errorDetail"]["code"] == "INVALID_PARAMS", (ops_text, extra, r0)
+
+        for raw in (b'{"id":1,"cmd":"ping","args":{"x":NaN}}\n', b'{"id":2,"cmd":"ping","args":{"x":Infinity}}\n'):
+            resp = json.loads(raw_socket_send(s.env["SERVAL_SOCKET"], raw).decode("utf-8"))
+            assert resp["ok"] is False and resp["errorDetail"]["code"] == "INVALID_JSON", resp
+
+        pid = s.pid
+        conn = open_raw_conn(s.env["SERVAL_SOCKET"])
+        try:
+            t0 = time.perf_counter()
+            for b in b'{"id":3,"cmd":"ping","args":{"pad":"xxxxxxxxxxxxxxxxxxxx"}}':
+                if select.select([conn], [], [], 0)[0]:
+                    break
+                try:
+                    conn.sendall(bytes([b]))
+                except OSError:
+                    break
+                time.sleep(0.05)
+            data = conn.recv(65536)
+            elapsed = time.perf_counter() - t0
+        finally:
+            conn.close()
+        resp = json.loads(data.decode("utf-8"))
+        assert resp["ok"] is False and resp["errorDetail"]["code"] == "REQUEST_TIMEOUT", resp
+        assert resp["errorDetail"]["retryable"] is True and elapsed < 3.0, (elapsed, resp)
+        assert s.pid == pid, "a stalled client must not crash the daemon"
+
+
+def test_cli_ipc_error_detail():
+    with Serval() as s:
+        expect_error(s, ["daemon", "status"], "DAEMON_NOT_RUNNING", True)
+        expect_error(s, ["bogus"], "CLI_ERROR", False)
+        s.call("status")
+        big = s.path("big.json")
+        with open(big, "w") as fh:
+            json.dump([{"op": "add_marker", "frame": 10, "note": "x" * (9 * 1024 * 1024)}], fh)
+        expect_error(s, ["do", "--dry-run", "--file", big], "PAYLOAD_TOO_LARGE", False)
+        expect_error(s, ["exec", "--stdin"], "PAYLOAD_TOO_LARGE", False, stdin="result = 1\n#" + "x" * (9 * 1024 * 1024))
+        assert s.call("daemon", "status")["ok"]
+
+        started = s.path("busy.started")
+        busy = subprocess.Popen(
+            [BIN, "exec", "--timeout", "20", "--code", f"import time\nopen({started!r}, 'w').close()\ntime.sleep(8)\nresult = 'done'"],
+            env=s.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        deadline = time.monotonic() + 10
+        while not os.path.exists(started):
+            assert time.monotonic() < deadline, "busy exec never started"
+            time.sleep(0.02)
+        expect_error(s, ["daemon", "status"], "DAEMON_TIMEOUT", False, "serval inspect")
+        busy.communicate()
+        expect_error(s, ["exec", "--code", "import os\nos._exit(0)"], "DAEMON_DISCONNECTED", False, "serval inspect")
+
+    with Serval() as s:
+        s.env["SERVAL_PYTHON"] = s.path(os.path.join("missing", "python3"))
+        expect_error(s, ["status"], "DAEMON_SPAWN_FAILED", False)
+
+
+def test_api_and_client_side_rejection():
+    with Serval() as s:
+        p, _ = run_cli(["api", "ExportFrame"], s.env)
+        assert p.returncode == 0 and "def ExportFrame" in p.stdout, p.stdout
+        p, _ = run_cli(["api", "SetStart"], s.env)
+        assert p.returncode == 0 and "def SetStart" in p.stdout, p.stdout
+        assert not os.path.exists(s.env["SERVAL_SOCKET"]), "api must not spawn the daemon"
+
+        res = s.call("do", "--dry-run", "--stdin", stdin='[]},"cmd":"exec","args":{"code":"result=999"},"_":{"a":0')
+        assert res["ok"] is False, f"Frame injection must be rejected: {res}"
+        assert not os.path.exists(s.env["SERVAL_SOCKET"]), "Invalid JSON must be rejected before spawning the daemon"

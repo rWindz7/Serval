@@ -1,0 +1,335 @@
+from __future__ import annotations
+
+import json
+import os
+import sys
+
+from serval_harness import Serval
+
+
+def test_status_and_conform_audit():
+    with Serval() as s:
+        st = s.call("status")
+        assert st["ok"] and st["data"]["version"] == "21.2.1.0001"
+        assert st["data"]["library"]["ProjectLibraryName"] == "Studio_Shared_Lib"
+
+        au = s.call("audit")
+        assert au["ok"]
+        summary = au["data"]["summary"]
+        # V1:0 + A1:0 proxy offline; VFX_Plate.[0001-0050].exr is online; the compound is virtual.
+        assert summary["offline"] == 2, f"Expected 2 offline, got {au['data']['offline']}"
+        # V1:1 (150%), V2:2 freeze (0%), V2:3 (-50%) are retimed; the still Title_Old.png (0%) is not.
+        assert summary["retimed"] == 3, f"Expected 3 retimed (150%, 0%, -50%), got {au['data']['retimed']}"
+        assert summary["reversed"] == 1
+        assert summary["compounds"] == 2
+        assert au["data"]["transitions"] == 1, f"Generator must not be counted as transition: {au['data']['transitions']}"
+
+
+def test_dry_run_guardrails():
+    conform_ops = [
+        {"op": "add_take_conform", "colorAfter": "Teal", "mappings": [
+            {"target": {"track": "V1"}, "newMediaName": "A001_RAW.MOV"},
+            {"target": "V2:0", "newMediaName": "Title_v2.png", "startFrame": 0},
+            {"target": "V3:0", "newMediaName": "A003_50P_RAW.MOV"},
+        ]},
+        {"op": "save_project"},
+    ]
+    with Serval() as s:
+        dr = s.do(conform_ops, "--dry-run", "--snapshot")
+        assert dr["ok"] and dr["data"]["dryRun"] is True
+        assert "(dry-run:" in dr["data"]["snapshot"]
+        c_plan = dr["data"]["results"][0]["result"]
+        assert c_plan["dryRun"] is True
+        still_row = next(r for r in c_plan["plan"] if r["id"] == "v2-0")
+        assert still_row["isStill"] is True and still_row["startFrame"] == 0 and still_row["endFrame"] == 400
+        # 48fps clip on a 24fps timeline with left_offset=12 -> 12 * (48/24) = 24 source frames.
+        fps_row = next(r for r in c_plan["plan"] if r["id"] == "v3-50p")
+        assert fps_row["startFrame"] == 24 and fps_row["endFrame"] == 144, f"Mixed-FPS math wrong: {fps_row}"
+        assert not os.path.exists(s.env["SERVAL_AUDIT_LOG"]), "dry-run must not write audit log"
+
+        unk = s.fails({"op": "set_clip_colr", "target": "V1:0", "color": "Blue"}, "UNKNOWN_OP", "--dry-run")
+        assert "set_clip_color" in unk["errorDetail"]["details"]["suggestions"]
+        s.fails({"op": "set_clip_color", "target": "V1:0"}, "INVALID_PARAMS", "--dry-run")
+        assert s.op({"op": "delete_clips", "target": "all", "dry_run": True})["dryRun"] is True
+
+        chk = s.exec("""
+st = timeline.GetItemListInTrack('video', 2)[0]
+result = {
+    'dups': len(timeline.duplicates),
+    'saves': pm.save_calls,
+    'takes': timeline.GetItemListInTrack('video',1)[0].GetTakesCount(),
+    'stillRange': [st.GetStart(), st.GetEnd()],
+    'links': len(timeline.link_calls),
+    'deleted': len(timeline.deleted_clips),
+}
+""")
+        assert chk == {"dups": 0, "saves": 0, "takes": 0, "stillRange": [86400, 86800], "links": 0, "deleted": 0}, f"dry-run mutated Resolve: {chk}"
+
+
+def test_add_take_conform_and_finalize():
+    with Serval() as s:
+        # A004_LATE_RAW starts at 02:00:00:00, after proxy 01:00:00:00 + 24f.
+        neg = s.op({"op": "add_take_conform", "mappings": [{"target": "V1:0", "newMediaName": "A004_LATE_RAW.MOV"}]})
+        assert neg["failedCount"] == 1 and "negative" in neg["failed"][0]["error"].lower(), neg
+
+        conform = {
+            "op": "add_take_conform",
+            "mappings": [
+                {"target": "V1:0", "newMediaName": "A001_RAW.MOV"},
+                {"target": "V2:0", "newMediaName": "Title_v2.png"},
+            ],
+            "limit": 1,
+            "colorAfter": "Teal",
+        }
+        cf1 = s.do([conform], "--snapshot")
+        assert cf1["ok"]
+        c_res1 = cf1["data"]["results"][0]["result"]
+        assert c_res1["succeededCount"] == 1 and c_res1["skippedCount"] == 0
+        assert c_res1["savedLinkGroups"] == [["v1-0", "a1-0"]]
+
+        cf2 = s.do([conform], "--snapshot")
+        assert cf2["ok"]
+        assert cf2["data"]["snapshot"] != cf1["data"]["snapshot"], "Same-second snapshots must have unique names"
+        c_res2 = cf2["data"]["results"][0]["result"]
+        assert c_res2["succeededCount"] == 1 and c_res2["skippedCount"] == 1, f"limit resume broken: {c_res2}"
+        still_after = c_res2["succeeded"][0]
+        assert still_after["start"] == 86400 and still_after["end"] == 86800 and still_after.get("stillRangeRestored") is True
+
+        rt = s.op({"op": "add_take_conform", "mappings": [{"target": "V1:2", "newMediaName": "A001_RAW.MOV"}]})
+        assert rt["failedCount"] == 1 and rt["savedLinkGroups"] == []
+
+        fin = s.op({"op": "finalize_takes", "restoreLinkGroups": c_res1["savedLinkGroups"], "colorAfter": "Green"})
+        assert fin["finalized"] == 2 and fin["restoredLinkGroups"] == 1
+        vl = s.exec("""
+v10 = timeline.GetItemListInTrack('video', 1)[0]
+result = {'linked': [x.GetUniqueId() for x in v10.GetLinkedItems()], 'color': v10.GetClipColor(), 'tl': project.GetCurrentTimeline().GetName()}
+""")
+        assert vl == {"linked": ["a1-0"], "color": "Green", "tl": "Main Cut"}, vl
+
+
+def test_replace_clip_safe():
+    with Serval() as s:
+        new_rev = s.path("A002_REV_UPSCALED.mov")
+        with open(new_rev, "wb") as fh:
+            fh.write(b"upscaled")
+        s.fails({
+            "op": "replace_clip_safe",
+            "checkFfprobe": False,
+            "replacements": [
+                {"mediaName": "A002_REV.mov", "newPath": new_rev},
+                {"mediaName": "A001_RAW.MOV", "newPath": s.path("does_not_exist.mov")},
+            ],
+        }, "FILE_NOT_FOUND")
+        untouched = s.exec("""
+mpi = [c for c in mp.GetRootFolder().GetClipList() if c.GetName() == 'A002_REV.mov'][0]
+result = len(mpi.replace_calls)
+""")
+        assert untouched == 0, "replace_clip_safe mutated entry #0 before validating entry #1"
+
+        rep = {"op": "replace_clip_safe", "replacements": [{"mediaName": "A002_REV.mov", "newPath": new_rev}], "checkFfprobe": False}
+        rd = s.op(rep, "--dry-run")
+        assert rd["plan"][0]["currentTimelineUsage"] == 1 and rd["plan"][0]["globalUsage"] == 3
+        assert any("used_in_other_timelines" in w for w in rd["plan"][0]["warnings"])
+        assert any("reversed" in w for w in rd["plan"][0]["warnings"])
+
+        # The mock reports FPS=24, Frames=240 for A002_REV.mov; ffprobe is faked to disagree.
+        s.exec(f"import wf_replace\nwf_replace.real_ffprobe_info = wf_replace.ffprobe_info\nwf_replace.ffprobe_info = lambda p: {{'fps': 60.0, 'nbFrames': 999, 'duration': 16.65}} if p == {new_rev!r} else None")
+        try:
+            s.fails({**rep, "checkFfprobe": True}, "REPLACE_MISMATCH_BLOCKED")
+        finally:
+            s.exec("import wf_replace\nwf_replace.ffprobe_info = wf_replace.real_ffprobe_info")
+
+        rl = s.op(rep)
+        assert rl["replaced"] == 1 and rl["videoTrackDrifts"] == []
+
+
+def test_batch_append_and_append_clips():
+    secondary = """
+sec = [project.GetTimelineByIndex(i) for i in range(1, project.GetTimelineCount()+1) if project.GetTimelineByIndex(i).GetName() == 'Secondary Cut'][0]
+result = {'cur': project.GetCurrentTimeline().GetName(), 'secV1': len(sec.GetItemListInTrack('video', 1))}
+"""
+    with Serval() as s:
+        nc = s.do([{
+            "op": "batch_append",
+            "timeline": "Secondary Cut",
+            "clips": [{"mediaName": "A001_RAW.MOV", "trackIndex": 1, "recordFrame": 86400, "startFrame": 0, "endFrame": 48, "mediaType": 1}],
+        }], "--snapshot")
+        assert nc["ok"] and nc["data"]["snapshot"].startswith("Secondary Cut_serval_snap_"), nc
+        assert nc["data"]["results"][0]["result"]["timeline"] == "Secondary Cut"
+        assert s.exec(secondary) == {"cur": "Main Cut", "secV1": 1}
+
+        s.op({
+            "op": "append_clips",
+            "timeline": "Secondary Cut",
+            "clips": [{"name": "A001_RAW.MOV", "trackIndex": 1, "recordFrame": 86500, "startFrame": 0, "endFrame": 24, "mediaType": 1}],
+        })
+        assert s.exec(secondary) == {"cur": "Main Cut", "secV1": 2}
+
+        s.fails({
+            "op": "batch_append",
+            "clips": [
+                {"mediaName": "A001_RAW.MOV", "trackIndex": 1, "recordFrame": 88000, "startFrame": 0, "endFrame": 60, "mediaType": 1},
+                {"mediaName": "A001_RAW.MOV", "trackIndex": 1, "recordFrame": 88030, "startFrame": 0, "endFrame": 60, "mediaType": 1},
+            ],
+        }, "TRACK_COLLISION")
+        # With no range, Frames=240 reaches the V1 clip at 86400.
+        s.fails({
+            "op": "batch_append",
+            "clips": [{"mediaName": "A001_RAW.MOV", "trackIndex": 1, "recordFrame": 86300, "mediaType": 1}],
+        }, "TRACK_COLLISION")
+        # V1 is empty at 86810, but with mediaType unset the audio lands on a1-comp [86800, 86900].
+        va = s.fails({
+            "op": "batch_append",
+            "clips": [{"mediaName": "A001_RAW.MOV", "trackIndex": 1, "recordFrame": 86810, "startFrame": 0, "endFrame": 40}],
+        }, "TRACK_COLLISION")
+        assert "A1" in va["error"], va
+
+        ga = s.op({"op": "batch_append", "chainFromEnd": True, "skipExistingStarts": True, "clips": [
+            {"mediaName": "A001_RAW.MOV", "trackIndex": 1, "recordFrame": 86400, "startFrame": 0, "endFrame": 48, "mediaType": 1},
+            {"mediaName": "A001_RAW.MOV", "trackIndex": 1, "recordFrame": 87100, "startFrame": 0, "endFrame": 48, "mediaType": 1},
+            {"mediaName": "A001_RAW.MOV", "trackIndex": 1, "startFrame": 48, "endFrame": 96, "mediaType": 1},
+        ]})
+        assert ga["skipped"] == 1 and ga["appended"] == 2 and ga["items"][1]["start"] == ga["items"][0]["end"] == 87148
+
+
+def test_bins_render_and_timeline_roundtrip():
+    with Serval() as s:
+        s.fails({
+            "op": "batch_move_clips",
+            "moves": [{"clipNames": ["A001_RAW.MOV"], "targetFolder": "Master/NoSuchBin", "createFolder": False}],
+        }, "FOLDER_NOT_FOUND", "--dry-run")
+        mv = s.op({"op": "batch_move_clips", "moves": [
+            {"clipNames": ["A001_RAW.MOV", "Title_v2.png"], "targetFolder": "Master/RAW/Day1", "createFolder": True},
+        ]})["moves"][0]
+        assert mv["verified"] is True and mv["verifiedLanded"] == 2
+
+        r0 = s.fails({"op": "rename_bin", "path": "Master", "name": "NewRoot"}, "INVALID_PARAMS", "--dry-run")
+        assert "root 'Master'" in r0["error"], r0
+        r0 = s.fails({"op": "rename_bin", "path": "Master/RAW/Day1", "name": "Bad/Name"}, "INVALID_PARAMS", "--dry-run")
+        assert "path separators" in r0["error"], r0
+
+        ej = s.op({"op": "batch_render_ranges", "targetDir": s.path("renders_empty"), "jobs": [], "startRender": True})
+        assert ej["queuedJobIds"] == [] and ej["started"] is False
+        assert s.exec("result = {'calls': project.start_render_calls, 'jobs': len(project.render_jobs)}") == {"calls": 0, "jobs": 0}
+
+        r0 = s.fails({"op": "batch_render_ranges", "targetDir": s.tmp, "jobs": [{"markIn": 100, "markOut": 50}]}, "INVALID_PARAMS", "--dry-run")
+        assert "markIn (100) > markOut (50)" in r0["error"], r0
+        r0 = s.fails({"op": "batch_render_ranges", "targetDir": s.tmp, "jobs": [{"endFrame": 0}]}, "INVALID_PARAMS", "--dry-run")
+        assert "endFrame must be > 0" in r0["error"], r0
+        r0 = s.fails({"op": "export_timeline", "path": s.path("bad.fcpxml"), "format": "fcpxml11"}, "INVALID_PARAMS", "--dry-run")
+        assert "'fcpxml11'" in r0["error"], r0
+
+        otio_out = s.path("roundtrip.otio")
+        render = {
+            "op": "batch_render_ranges", "timeline": "Main Cut", "preset": "Premiere XML", "renderMode": 0,
+            "targetDir": s.path("renders"), "formatWidth": 3840, "formatHeight": 2160,
+            "renderAtSourceResolution": True, "disableSizingAndBlanking": True, "flatPass": 1,
+            "settings": {"ReplaceExistingFilesInPlace": True},
+            "jobs": [{"name": "EP01", "markIn": 0, "endFrame": 120, "settings": {"ReplaceExistingFilesInPlace": True}}],
+            "exportTimeline": {"path": otio_out, "format": "otio"},
+        }
+        rn_dr = s.op(render, "--dry-run")
+        assert rn_dr["exportTimeline"]["timeline"] == "Main Cut"
+        assert any("job_0" in w for w in rn_dr["warnings"])
+        rn = s.op(render)
+        assert len(rn["queuedJobIds"]) == 1 and os.path.isfile(otio_out)
+        rj = s.exec("result = project.GetRenderJobList()[0]['settings']")
+        assert rj["MarkIn"] == 0 and rj["MarkOut"] == 119 and rj["FormatWidth"] == 3840
+        assert rj["RenderAtSourceResolution"] is True and rj["DisableSizingAndBlankingOutput"] is True and rj["FlatPass"] == 1
+
+        imp_file = s.path("extra_clip.mov")
+        with open(imp_file, "wb") as fh:
+            fh.write(b"clip")
+        r21 = s.do([
+            # Expand-first trim: [86400, 86800] -> [86850, 86950], the new start lies past the old end.
+            {"op": "trim", "target": "V2:0", "start": 86850, "end": 86950},
+            {"op": "rename_bin", "folderPath": "Master/RAW/Day1", "name": "Day1_Renamed"},
+            # v2-comp is a compound, v1-0 is not, and a1-comp is v2-comp's linked partner.
+            {"op": "decompose_compound", "target": {"ids": ["v2-comp", "a1-comp", "v1-0"]}, "decomposeLinked": True},
+            {"op": "import_timeline", "path": otio_out, "timelineName": "Reimported", "setProjectSettings": False, "sourceClipsFolders": ["Master/RAW/Day1_Renamed"]},
+            {"op": "import_media", "paths": [imp_file]},
+            {"op": "add_marker", "target": "VFX: Shot 01", "frameId": 12, "color": "Red", "name": "Note"},
+            {"op": "delete_marker", "target": "VFX: Shot 01", "frameId": 12},
+        ])
+        assert r21["ok"] and r21["data"]["failed"] == 0, r21
+        tr_r = r21["data"]["results"][0]["result"]["results"][0]
+        assert tr_r["start"] is True and tr_r["end"] is True and tr_r["startAfter"] == 86850 and tr_r["endAfter"] == 86950
+        assert r21["data"]["results"][1]["result"]["verified"] is True
+        dec_r = r21["data"]["results"][2]["result"]
+        assert dec_r["decomposed"] == 1 and dec_r["failed"] == 0
+        assert dec_r["results"][0] == {"id": "v2-comp", "name": "Compound_01", "ok": True}
+        assert len(dec_r["skippedNonCompounds"]) == 1 and dec_r["skippedNonCompounds"][0]["id"] == "v1-0"
+        assert r21["data"]["results"][3]["result"]["timeline"] == "Reimported"
+        assert r21["data"]["results"][6]["result"]["ok"] is True and r21["data"]["results"][6]["result"]["applied"] == 1
+
+        imp_chk = s.exec("""
+path, opts = mp.last_import
+result = {
+    'setProj': opts.get('setProjectSettings'),
+    'folderNames': [f.GetName() for f in opts.get('sourceClipsFolders', [])],
+    'importMediaIsStr': isinstance(mp.last_import_media[0], str),
+}
+""")
+        assert imp_chk == {"setProj": False, "folderNames": ["Day1_Renamed"], "importMediaIsStr": True}, imp_chk
+
+        r0 = s.fails({"op": "trim", "target": "V2:0", "end": 86900, "duration": 50}, "INVALID_PARAMS")
+        assert "both 'end' and 'duration'" in r0["error"], r0
+
+
+def test_eager_multi_item_ops():
+    with Serval() as s:
+        eag = s.do([
+            {"op": "set_clip_color", "target": {"track": "V1"}, "color": "Orange"},
+            {"op": "set_lut", "target": {"track": "V1"}, "nodeIndex": 1, "lutPath": "/tmp/test.cube"},
+        ])
+        assert eag["ok"] and eag["data"]["failed"] == 0, eag
+        # V1 holds v1-0, tr-0 (a transition), v1-1, v1-2 and v1-gen (a generator); the loop must not stop at tr-0.
+        col_r = eag["data"]["results"][0]["result"]
+        assert col_r["ok"] is False and col_r["count"] == 4 and col_r["applied"] == 3 and col_r["failed"] == 1 and col_r["skippedGenerators"] == 1, col_r
+        # tr-0 and v1-gen both return GetNodeGraph() == None.
+        lut_r = eag["data"]["results"][1]["result"]
+        assert lut_r["ok"] is False and lut_r["count"] == 5 and lut_r["applied"] == 3 and lut_r["failed"] == 2, lut_r
+        assert all(f["reason"] == "no_node_graph" for f in lut_r["failedItems"])
+
+
+def test_color_space_doctor_page_guard_and_audit_log():
+    with Serval() as s:
+        cs = s.op({
+            "op": "set_color_space_batch",
+            "property": "Input Color Space",
+            "items": [
+                {"mediaId": "mpi-raw-", "value": "DJI D-Gamut/D-Log"},
+                {"mediaId": "mpi-rev-", "value": "DJI D-Gamut/DJI D-Log"},
+            ],
+        })
+        assert cs["updated"] == 1 and cs["mismatches"] == 1
+
+        doc = s.call("doctor")
+        assert doc["ok"] and doc["data"]["liveProbe"]["ok"] is True
+        assert doc["data"]["socket"]["mode"] == ("tcp-token" if sys.platform == "win32" else "0600")
+
+        pg = s.call("do", "--stdin", stdin=json.dumps([
+            {"op": "open_page", "page": "edit"},
+            {"op": "apply_auto_color", "target": "V1:0"},
+            {"op": "set_cdl", "target": "V1:0", "NodeIndex": 2, "cdl": {"slope": "1.02 1.0 1.0", "saturation": "1.05"}},
+            {"op": "set_fades", "target": "V1:0", "fade_in": 6, "fade_out": 8},
+        ], indent=2))
+        assert pg["ok"] and pg["data"]["failed"] == 0, pg
+        assert pg["data"]["results"][1]["result"]["pageGuarded"] == "color"
+        repaired = pg["data"]["results"][2]["result"]["repairedParams"]
+        assert "NodeIndex->node" in repaired and "cdl.slope->cdl.Slope" in repaired and "cdl.Saturation->float" in repaired
+        vc = s.exec("""
+v10 = timeline.GetItemListInTrack('video', 1)[0]
+result = {'cdl': v10._cdl, 'fades': v10.GetFades(), 'page': resolve.GetCurrentPage()}
+""")
+        assert vc["page"] == "edit"
+        assert vc["cdl"]["NodeIndex"] == 2 and vc["cdl"]["Slope"] == "1.02 1.0 1.0" and vc["cdl"]["Saturation"] == 1.05
+        assert vc["fades"] == {"FadeIn": 6, "FadeOut": 8}
+
+        s.fails({"op": "set_clip_color", "target": "V1:0", "color": "Lime", "requirePage": "invalid_page"}, "PAGE_SWITCH_FAILED")
+
+        assert os.path.isfile(s.env["SERVAL_AUDIT_LOG"])
+        if sys.platform != "win32":
+            assert (os.stat(s.env["SERVAL_AUDIT_LOG"]).st_mode & 0o777) == 0o600
+        hist = s.call("audit", "--history", "5")
+        assert hist["ok"] and 1 <= hist["data"]["count"] <= 5
