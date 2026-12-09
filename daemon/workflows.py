@@ -298,7 +298,7 @@ def _ffprobe_info(path: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def op_conform_audit(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
+def op_conform_audit(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
     proj = _get_project(resolve)
     tl = _get_timeline(resolve, spec.get("timeline"))
     tl_fps = _timeline_fps(tl, proj)

@@ -1753,7 +1753,7 @@ _FRAME_ALIASES = (("frameId", "frame"),)
 _MOVE_NUMERIC = {"trackIndex": int, "startFrame": float}
 
 OPS: Dict[str, Op] = {
-    "conform_audit": Op(lambda resolve, spec, dry_run: workflows.op_conform_audit(resolve, spec), workflow=True),
+    "conform_audit": Op(workflows.op_conform_audit, workflow=True),
     "add_take_conform": Op(workflows.op_add_take_conform, workflow=True),
     "finalize_takes": Op(workflows.op_finalize_takes, workflow=True),
     "replace_clip_safe": Op(workflows.op_replace_clip_safe, workflow=True),

@@ -292,7 +292,7 @@ class Command(NamedTuple):
 _COMMANDS: Dict[str, Command] = {
     "status": Command(lambda resolve, args: ops.cmd_status(resolve), True),
     "inspect": Command(ops.cmd_inspect, True),
-    "audit": Command(workflows.op_conform_audit, True),
+    "audit": Command(lambda resolve, args: workflows.op_conform_audit(resolve, args, dry_run=False), True),
     "frame": Command(ops.cmd_frame, True),
     "thumbs": Command(ops.cmd_thumbs, True),
     "diff": Command(ops.cmd_diff, True),
