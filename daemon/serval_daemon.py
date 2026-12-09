@@ -633,9 +633,9 @@ class ServalDaemon:
                 if not isinstance(token, str) or not hmac.compare_digest(token, self._auth_token):
                     unauthorized = ServalError("Unauthorized: invalid or missing daemon auth token", code="UNAUTHORIZED")
                     return _error_envelope(req.get("id"), unauthorized, 0.0)
+            return self.handle_request(req)
         except Exception as exc:
             return _error_envelope(None, ServalError(f"Invalid JSON request: {exc}", code="INVALID_JSON"), 0.0)
-        return self.handle_request(req)
 
 
 def main() -> int:
