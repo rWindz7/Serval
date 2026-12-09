@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 if sys.platform == "win32":
     import msvcrt
@@ -288,6 +288,89 @@ class ResolveSession:
         return self._resolve
 
 
+class Command(NamedTuple):
+    run: Callable[[Any, Dict[str, Any]], Any]
+    read_only: bool
+
+
+_COMMANDS: Dict[str, Command] = {
+    "status": Command(lambda resolve, args: ops.cmd_status(resolve), True),
+    "inspect": Command(ops.cmd_inspect, True),
+    "audit": Command(workflows.op_conform_audit, True),
+    "frame": Command(ops.cmd_frame, True),
+    "thumbs": Command(ops.cmd_thumbs, True),
+    "diff": Command(ops.cmd_diff, True),
+    "do": Command(ops.cmd_do, False),
+    "exec": Command(ops.cmd_exec, False),
+}
+
+
+def _ms_since(t0: float) -> float:
+    return round((time.perf_counter() - t0) * 1000, 2)
+
+
+def _error_envelope(req_id: Any, exc: BaseException, ms: float) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {"id": req_id, "ok": False, "ms": ms, "error": str(exc)}
+    if isinstance(exc, ServalError):
+        payload["errorDetail"] = exc.to_dict()
+    return payload
+
+
+def _encode(resp: Dict[str, Any], pretty: bool) -> bytes:
+    if pretty:
+        text = json.dumps(resp, ensure_ascii=False, indent=2, allow_nan=False)
+    else:
+        text = json.dumps(resp, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return (text + "\n").encode("utf-8")
+
+
+def _read_line(conn: socket.socket, conn_timeout: float) -> bytes:
+    timed_out = ServalError(
+        f"Request not received within {conn_timeout:g}s (SERVAL_CONN_TIMEOUT)",
+        code="REQUEST_TIMEOUT",
+        retryable=True,
+    )
+    deadline = time.monotonic() + conn_timeout
+    buf = bytearray()
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise timed_out
+        conn.settimeout(remaining)
+        try:
+            chunk = conn.recv(65536)
+        except socket.timeout:
+            raise timed_out from None
+        if not chunk:
+            return bytes(buf)
+        nl = chunk.find(b"\n")
+        end = nl if nl != -1 else len(chunk)
+        if len(buf) + end > MAX_LINE_BYTES:
+            raise ServalError(f"Request exceeds maximum line size ({MAX_LINE_BYTES} bytes)", code="PAYLOAD_TOO_LARGE")
+        buf.extend(chunk[:end])
+        if nl != -1:
+            return bytes(buf)
+
+
+def _send(conn: socket.socket, wire: bytes) -> None:
+    try:
+        conn.sendall(wire)
+    except OSError:
+        pass
+
+
+def _drain(conn: socket.socket) -> None:
+    try:
+        conn.shutdown(socket.SHUT_WR)
+        end = time.monotonic() + 1.0
+        while (left := end - time.monotonic()) > 0:
+            conn.settimeout(left)
+            if not conn.recv(65536):
+                break
+    except OSError:
+        pass
+
+
 class ServalDaemon:
     def __init__(self, socket_path: str, pid_path: str, mock_module: Optional[str] = None) -> None:
         self.socket_path = socket_path
@@ -297,6 +380,8 @@ class ServalDaemon:
         self.started_at = time.time()
         self.request_count = 0
         self.should_stop = False
+        self._auth_token: Optional[str] = None
+        self._socket_ino: Optional[int] = None
 
     def handle_request(self, req: Dict[str, Any]) -> Dict[str, Any]:
         t0 = time.perf_counter()
@@ -304,124 +389,55 @@ class ServalDaemon:
         cmd = req.get("cmd")
         args = req.get("args") or {}
         if not isinstance(args, dict):
-            return self._err(
-                req_id,
-                "Request 'args' must be a JSON object",
-                t0,
-                detail={"code": "INVALID_PARAMS", "message": "Request 'args' must be a JSON object", "retryable": False},
-            )
+            return _error_envelope(req_id, ServalError("Request 'args' must be a JSON object", code="INVALID_PARAMS"), _ms_since(t0))
 
         self.request_count += 1
-
         try:
             if cmd == "ping":
-                return self._ok(
-                    req_id,
-                    {
-                        "pid": os.getpid(),
-                        "socket": self.socket_path,
-                        "uptimeSec": round(time.time() - self.started_at, 2),
-                        "requests": self.request_count,
-                        "resolveCached": self.session.is_connected(),
-                        "python": sys.executable,
-                    },
-                    t0,
-                )
-
-            if cmd == "shutdown":
+                data: Any = {
+                    "pid": os.getpid(),
+                    "socket": self.socket_path,
+                    "uptimeSec": round(time.time() - self.started_at, 2),
+                    "requests": self.request_count,
+                    "resolveCached": self.session.is_connected(),
+                    "python": sys.executable,
+                }
+            elif cmd == "shutdown":
                 self.should_stop = True
-                return self._ok(req_id, {"stopping": True, "pid": os.getpid()}, t0)
-
-            return self._ok(req_id, self._dispatch_resolve(cmd, args), t0)
+                data = {"stopping": True, "pid": os.getpid()}
+            else:
+                data = self._dispatch_resolve(cmd, args)
         except Exception as exc:
-            detail = exc.to_dict() if hasattr(exc, "to_dict") else None
-            if isinstance(detail, dict) and detail.get("code") == "TIMEOUT":
+            if isinstance(exc, ServalError) and exc.code == "TIMEOUT":
                 self.should_stop = True
-            return self._err(req_id, str(exc), t0, detail=detail)
+            return _error_envelope(req_id, exc, _ms_since(t0))
+        return {"id": req_id, "ok": True, "ms": _ms_since(t0), "data": data}
 
-    @staticmethod
-    def _is_read_only(cmd: Any, args: Dict[str, Any]) -> bool:
-        if cmd in ("status", "inspect", "audit", "frame", "thumbs", "diff"):
-            return True
-        if cmd == "do" and bool(args.get("dry_run", False)):
-            return True
-        return False
-
-    def _dispatch_resolve(self, cmd: Any, args: Dict[str, Any]):
-        allow_retry = self._is_read_only(cmd, args)
-        max_attempts = 2 if allow_retry else 1
-        for attempt in range(max_attempts):
+    def _dispatch_resolve(self, cmd: Any, args: Dict[str, Any]) -> Any:
+        command = _COMMANDS.get(cmd) if isinstance(cmd, str) else None
+        read_only = command is not None and (command.read_only or (cmd == "do" and bool(args.get("dry_run", False))))
+        for attempt in range(2 if read_only else 1):
             resolve = self.session.get()
             try:
-                if cmd == "status":
-                    return ops.cmd_status(resolve)
-                if cmd == "inspect":
-                    return ops.cmd_inspect(resolve, args)
-                if cmd == "audit":
-                    return workflows.op_conform_audit(resolve, args)
-                if cmd == "do":
-                    return ops.cmd_do(resolve, args)
-                if cmd == "frame":
-                    return ops.cmd_frame(resolve, args)
-                if cmd == "thumbs":
-                    return ops.cmd_thumbs(resolve, args)
-                if cmd == "diff":
-                    return ops.cmd_diff(resolve, args)
-                if cmd == "exec":
-                    return ops.cmd_exec(resolve, args)
-                raise ServalError(f"Unknown command: {cmd!r}", code="UNKNOWN_COMMAND")
-            except ServalError as exc:
-                if exc.code == "CONNECTION_LOST":
-                    self.session.invalidate()
-                    if attempt + 1 < max_attempts:
-                        continue
-                    if not allow_retry:
-                        raise ServalError(
-                            f"Resolve connection lost during mutating command {cmd!r}: {exc}",
-                            code="CONNECTION_LOST",
-                            fix="Do not blindly replay writes; run `serval inspect` to verify timeline state first.",
-                            retryable=False,
-                            details=exc.details,
-                        ) from exc
-                raise
+                if command is None:
+                    raise ServalError(f"Unknown command: {cmd!r}", code="UNKNOWN_COMMAND")
+                return command.run(resolve, args)
             except Exception as exc:
+                lost = isinstance(exc, ServalError)
+                if lost and exc.code != "CONNECTION_LOST":
+                    raise
                 self.session.invalidate()
-                if attempt + 1 < max_attempts:
+                if read_only and attempt == 0:
                     continue
-                if not allow_retry:
-                    raise ServalError(
-                        f"Resolve connection error during mutating command {cmd!r}: {exc}",
-                        code="CONNECTION_LOST",
-                        fix="Do not blindly replay writes; run `serval inspect` to verify timeline state first.",
-                        retryable=False,
-                    ) from exc
-                raise
-
-    @staticmethod
-    def _ok(req_id: Any, data: Any, t0: float) -> Dict[str, Any]:
-        return {
-            "id": req_id,
-            "ok": True,
-            "ms": round((time.perf_counter() - t0) * 1000, 2),
-            "data": data,
-        }
-
-    @staticmethod
-    def _err(
-        req_id: Any,
-        message: str,
-        t0: float,
-        detail: Optional[Dict[str, Any]] = None,
-    ) -> Dict[str, Any]:
-        payload: Dict[str, Any] = {
-            "id": req_id,
-            "ok": False,
-            "ms": round((time.perf_counter() - t0) * 1000, 2),
-            "error": message,
-        }
-        if detail:
-            payload["errorDetail"] = detail
-        return payload
+                if read_only:
+                    raise
+                raise ServalError(
+                    f"Resolve connection {'lost' if lost else 'error'} during mutating command {cmd!r}: {exc}",
+                    code="CONNECTION_LOST",
+                    fix="Do not blindly replay writes; run `serval inspect` to verify timeline state first.",
+                    retryable=False,
+                    details=exc.details if lost else None,
+                ) from exc
 
     def _is_socket_live(self) -> bool:
         if not os.path.exists(self.socket_path):
@@ -499,14 +515,74 @@ class ServalDaemon:
         except OSError:
             pass
 
+    def _bind(self) -> socket.socket:
+        family = socket.AF_INET if sys.platform == "win32" else socket.AF_UNIX
+        srv = socket.socket(family, socket.SOCK_STREAM)
+        try:
+            if sys.platform == "win32":
+                self._bind_tcp_endpoint(srv)
+            else:
+                self._bind_unix_socket(srv)
+        except BaseException:
+            try:
+                srv.close()
+            except OSError:
+                pass
+            raise
+        return srv
+
+    def _bind_tcp_endpoint(self, srv: socket.socket) -> None:
+        srv.bind(("127.0.0.1", 0))
+        port = int(srv.getsockname()[1])
+        self._auth_token = secrets.token_hex(32)
+        srv.listen(32)
+        srv.settimeout(1.0)
+        endpoint_payload = json.dumps(
+            {"host": "127.0.0.1", "port": port, "token": self._auth_token, "pid": os.getpid()},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        self._write_file_atomic(self.socket_path, endpoint_payload + b"\n")
+        self._write_pid_atomic()
+
+    def _bind_unix_socket(self, srv: socket.socket) -> None:
+        old_umask = os.umask(0o077)
+        try:
+            srv.bind(self.socket_path)
+        finally:
+            os.umask(old_umask)
+        try:
+            os.chmod(self.socket_path, 0o600)
+        except OSError:
+            pass
+        self._socket_ino = os.stat(self.socket_path).st_ino
+        self._write_pid_atomic()
+        srv.listen(32)
+        srv.settimeout(1.0)
+
+    def _remove_owned_endpoint(self) -> None:
+        try:
+            if sys.platform == "win32":
+                with open(self.socket_path, "r", encoding="utf-8") as fh:
+                    owned = json.load(fh).get("pid") == os.getpid()
+            else:
+                owned = self._socket_ino is not None and os.stat(self.socket_path).st_ino == self._socket_ino
+            if owned:
+                os.unlink(self.socket_path)
+        except (OSError, ValueError, TypeError):
+            pass
+        try:
+            with open(self.pid_path, "r", encoding="utf-8") as fh:
+                cur_pid = fh.read().strip()
+            if cur_pid == str(os.getpid()):
+                os.unlink(self.pid_path)
+        except OSError:
+            pass
+
     def serve(self) -> None:
         parent = os.path.dirname(self.socket_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
 
-        srv: Optional[socket.socket] = None
-        sock_ino: Optional[int] = None
-        self._auth_token: Optional[str] = None
         lock_fd = self._acquire_lock()
         try:
             if self._is_socket_live():
@@ -516,42 +592,7 @@ class ServalDaemon:
                     os.unlink(self.socket_path)
                 except OSError:
                     pass
-
-            if sys.platform == "win32":
-                srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                srv.bind(("127.0.0.1", 0))
-                port = int(srv.getsockname()[1])
-                self._auth_token = secrets.token_hex(32)
-                srv.listen(32)
-                srv.settimeout(1.0)
-                endpoint_payload = json.dumps(
-                    {"host": "127.0.0.1", "port": port, "token": self._auth_token, "pid": os.getpid()},
-                    separators=(",", ":"),
-                ).encode("utf-8")
-                self._write_file_atomic(self.socket_path, endpoint_payload + b"\n")
-                self._write_pid_atomic()
-            else:
-                srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                old_umask = os.umask(0o077)
-                try:
-                    srv.bind(self.socket_path)
-                finally:
-                    os.umask(old_umask)
-                try:
-                    os.chmod(self.socket_path, 0o600)
-                except OSError:
-                    pass
-                sock_ino = os.stat(self.socket_path).st_ino
-                self._write_pid_atomic()
-                srv.listen(32)
-                srv.settimeout(1.0)
-        except BaseException:
-            if srv is not None:
-                try:
-                    srv.close()
-                except OSError:
-                    pass
-            raise
+            srv = self._bind()
         finally:
             self._release_lock(lock_fd)
 
@@ -586,171 +627,47 @@ class ServalDaemon:
             cleanup_lock: Optional[int] = None
             try:
                 cleanup_lock = self._acquire_lock()
-                if sys.platform == "win32":
-                    try:
-                        with open(self.socket_path, "r", encoding="utf-8") as fh:
-                            info = json.load(fh)
-                        if info.get("pid") == os.getpid():
-                            os.unlink(self.socket_path)
-                    except (OSError, ValueError, TypeError, json.JSONDecodeError):
-                        pass
-                elif sock_ino is not None:
-                    try:
-                        if os.stat(self.socket_path).st_ino == sock_ino:
-                            os.unlink(self.socket_path)
-                    except OSError:
-                        pass
-                try:
-                    with open(self.pid_path, "r", encoding="utf-8") as fh:
-                        cur_pid = fh.read().strip()
-                    if cur_pid == str(os.getpid()):
-                        os.unlink(self.pid_path)
-                except OSError:
-                    pass
+                self._remove_owned_endpoint()
             finally:
                 self._release_lock(cleanup_lock)
 
     def _handle_conn(self, conn: socket.socket) -> None:
         conn_timeout = max(0.05, float(os.environ.get("SERVAL_CONN_TIMEOUT", "30.0")))
-
-        def drain() -> None:
-            try:
-                conn.shutdown(socket.SHUT_WR)
-                end = time.monotonic() + 1.0
-                while (left := end - time.monotonic()) > 0:
-                    conn.settimeout(left)
-                    if not conn.recv(65536):
-                        break
-            except OSError:
-                pass
-
         with conn:
-            deadline = time.monotonic() + conn_timeout
-            buf = bytearray()
             try:
-                oversize = False
-                while True:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise socket.timeout()
-                    conn.settimeout(remaining)
-                    chunk = conn.recv(65536)
-                    if not chunk:
-                        break
-                    nl = chunk.find(b"\n")
-                    if nl != -1:
-                        if len(buf) + nl > MAX_LINE_BYTES:
-                            oversize = True
-                        else:
-                            buf.extend(chunk[:nl])
-                        break
-                    if len(buf) + len(chunk) > MAX_LINE_BYTES:
-                        oversize = True
-                        break
-                    buf.extend(chunk)
-            except socket.timeout:
-                msg = f"Request not received within {conn_timeout:g}s (SERVAL_CONN_TIMEOUT)"
-                wire = json.dumps({
-                    "id": None,
-                    "ok": False,
-                    "ms": round(conn_timeout * 1000, 2),
-                    "error": msg,
-                    "errorDetail": {"code": "REQUEST_TIMEOUT", "message": msg, "retryable": True},
-                }, separators=(",", ":")) + "\n"
-                try:
-                    conn.settimeout(conn_timeout)
-                    conn.sendall(wire.encode("utf-8"))
-                except OSError:
-                    pass
-                drain()
+                line = _read_line(conn, conn_timeout)
+            except ServalError as exc:
+                ms = round(conn_timeout * 1000, 2) if exc.code == "REQUEST_TIMEOUT" else 0.0
+                conn.settimeout(conn_timeout)
+                _send(conn, _encode(_error_envelope(None, exc, ms), pretty=False))
+                _drain(conn)
                 return
             except OSError:
+                return
+            if not line:
                 return
             conn.settimeout(conn_timeout)
-
-            if not oversize and not buf:
-                return
-
-            pretty = False
-            if oversize:
-                msg = f"Request exceeds maximum line size ({MAX_LINE_BYTES} bytes)"
-                resp = {
-                    "id": None,
-                    "ok": False,
-                    "ms": 0.0,
-                    "error": msg,
-                    "errorDetail": {
-                        "code": "PAYLOAD_TOO_LARGE",
-                        "message": msg,
-                        "retryable": False,
-                    },
-                }
-            else:
-                try:
-                    req = json.loads(buf.decode("utf-8"), parse_constant=_reject_json_constant)
-                    if not isinstance(req, dict):
-                        raise ValueError("Request must be a JSON object")
-                    expected_tok = getattr(self, "_auth_token", None)
-                    if expected_tok is not None:
-                        got_tok = req.get("token")
-                        if not isinstance(got_tok, str) or not hmac.compare_digest(got_tok, expected_tok):
-                            resp = {
-                                "id": req.get("id"),
-                                "ok": False,
-                                "ms": 0.0,
-                                "error": "Unauthorized: invalid or missing daemon auth token",
-                                "errorDetail": {
-                                    "code": "UNAUTHORIZED",
-                                    "message": "Unauthorized: invalid or missing daemon auth token",
-                                    "retryable": False,
-                                },
-                            }
-                            pretty = False
-                        else:
-                            pretty = bool(req.get("pretty", False))
-                            resp = self.handle_request(req)
-                    else:
-                        pretty = bool(req.get("pretty", False))
-                        resp = self.handle_request(req)
-                except Exception as exc:
-                    pretty = False
-                    resp = {
-                        "id": None,
-                        "ok": False,
-                        "ms": 0.0,
-                        "error": f"Invalid JSON request: {exc}",
-                        "errorDetail": {
-                            "code": "INVALID_JSON",
-                            "message": f"Invalid JSON request: {exc}",
-                            "retryable": False,
-                        },
-                    }
-
+            resp, pretty = self._respond(line)
             try:
-                if pretty:
-                    wire = (json.dumps(resp, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
-                else:
-                    wire = (json.dumps(resp, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+                wire = _encode(resp, pretty)
             except (TypeError, ValueError) as exc:
-                fallback = {
-                    "id": resp.get("id") if isinstance(resp, dict) else None,
-                    "ok": False,
-                    "ms": resp.get("ms", 0.0) if isinstance(resp, dict) else 0.0,
-                    "error": f"Response serialization failed: {exc}",
-                    "errorDetail": {
-                        "code": "SERIALIZATION_ERROR",
-                        "message": f"Response serialization failed: {exc}",
-                        "retryable": False,
-                    },
-                }
-                wire = (json.dumps(fallback, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+                failed = ServalError(f"Response serialization failed: {exc}", code="SERIALIZATION_ERROR")
+                wire = _encode(_error_envelope(resp.get("id"), failed, resp.get("ms", 0.0)), pretty=False)
+            _send(conn, wire)
 
-            try:
-                conn.sendall(wire)
-            except OSError:
-                pass
-            if oversize:
-                drain()
+    def _respond(self, line: bytes) -> Tuple[Dict[str, Any], bool]:
+        try:
+            req = json.loads(line.decode("utf-8"), parse_constant=_reject_json_constant)
+            if not isinstance(req, dict):
+                raise ValueError("Request must be a JSON object")
+            if self._auth_token is not None:
+                token = req.get("token")
+                if not isinstance(token, str) or not hmac.compare_digest(token, self._auth_token):
+                    unauthorized = ServalError("Unauthorized: invalid or missing daemon auth token", code="UNAUTHORIZED")
+                    return _error_envelope(req.get("id"), unauthorized, 0.0), False
+            return self.handle_request(req), bool(req.get("pretty", False))
+        except Exception as exc:
+            return _error_envelope(None, ServalError(f"Invalid JSON request: {exc}", code="INVALID_JSON"), 0.0), False
 
 
 def main() -> int:
