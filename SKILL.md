@@ -100,7 +100,7 @@ serval api --class TimelineItem
 
 ## Results & Errors
 
-- **Per-item failures**: in every op result, `failed` and `skipped` are lists of entries carrying `error` or `reason`; their sizes are `failedCount` and `skippedCount`. The `serval do` envelope's own `failed` is the number of failed ops in the batch.
+- **Per-item failures**: in every op result, `failed` and `skipped` are lists of entries carrying `error` or `reason`; their full sizes are `failedCount` and `skippedCount` (per-clip ops list at most 50 failed entries). The `serval do` envelope's own `failed` is the number of failed ops in the batch.
 - **Errors** are `{code, message, fix, retryable}`. `CONNECTION_LOST` means Resolve stopped answering mid-command, including while enumerating tracks, clips, the media pool, or switching pages: read-only commands retry once; writes report `failedOpIndex` and `partialResults` and must not be replayed blindly. `UNKNOWN_COMMAND` is returned without contacting Resolve; `INVALID_JSON` only for unparseable requests; `INTERNAL_ERROR` for an unexpected daemon failure.
 - **Dry run**: use `dryRun` on an op (`dry_run` is an alias); giving both with different values fails with `INVALID_PARAMS`.
 

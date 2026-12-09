@@ -21,6 +21,7 @@ from resolve_core import (
     require_list,
     resolve_target_items,
     safe,
+    StaleHandleError,
     tc_to_frames_or_none,
     timeline_fps,
     timeline_items,
@@ -472,6 +473,8 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
             continue
         try:
             raw_items = resolve_target_items(tl, target_sel)
+        except StaleHandleError:
+            raise
         except Exception as exc:
             failed.append({"mappingIndex": m_idx, "target": target_sel, "error": str(exc)})
             continue

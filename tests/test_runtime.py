@@ -116,6 +116,9 @@ def test_track_enumeration_errors_surface_as_connection_lost():
         assert res["ok"] is False and res["errorDetail"]["code"] == "CONNECTION_LOST", res
         assert res["errorDetail"]["details"]["failedOpIndex"] == 0, res
 
+        res = s.do([{"op": "add_take_conform", "mappings": [{"target": "V1:0", "newMediaName": "A001_RAW.MOV"}]}])
+        assert res["ok"] is False and res["errorDetail"]["code"] == "CONNECTION_LOST", res
+
         before = s.exec("result = type(project.GetCurrentTimeline()).enum_calls")
         res = s.call("inspect")
         assert res["ok"] is False and res["errorDetail"]["code"] == "CONNECTION_LOST", res
@@ -125,6 +128,24 @@ def test_track_enumeration_errors_surface_as_connection_lost():
         res = s.do([{"op": "set_timecode", "tc": "01:00:02:00", "requirePage": "color"}])
         assert res["ok"] is False and res["errorDetail"]["code"] == "CONNECTION_LOST", res
         assert res["errorDetail"]["details"]["failedOpIndex"] == 0, res
+
+
+def test_malformed_track_selectors_are_invalid_params():
+    with Serval(SERVAL_AUDIT_LOG="off") as s:
+        for target in (
+            {"trackType": ["video"], "trackIndex": 1},
+            {"trackType": "video", "trackIndex": "x"},
+            {"trackType": "video", "trackIndex": 2**40},
+            {"trackType": "vidoe", "trackIndex": 1},
+        ):
+            res = s.do([
+                {"op": "set_clip_color", "target": target, "color": "Blue"},
+                {"op": "set_timecode", "tc": "01:00:01:00"},
+            ], "--continue-on-error")
+            assert res["ok"] and res["data"]["failed"] == 1 and res["data"]["executed"] == 2, (target, res)
+            assert res["data"]["results"][0]["errorDetail"]["code"] == "INVALID_PARAMS", (target, res)
+        ok = s.op({"op": "set_clip_color", "target": {"trackType": "video", "trackIndex": "1"}, "color": "Blue"})
+        assert ok["applied"] >= 1, ok
 
 
 def test_exec_base_exceptions_and_streams():

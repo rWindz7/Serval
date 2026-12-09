@@ -171,11 +171,14 @@ def track_op(apply: Callable[[Any, str, int, Dict[str, Any]], Any]) -> Callable[
             if bool(apply(tl, tt, ti, entry)):
                 updated += 1
             else:
-                failed_entries.append({"trackType": tt, "trackIndex": ti})
-        out: Dict[str, Any] = {"ok": len(failed_entries) == 0, "updated": updated, "total": len(entries)}
-        if failed_entries:
-            out["failed"] = failed_entries
-        return out
+                failed_entries.append({"trackType": tt, "trackIndex": ti, "error": "Resolve call returned False"})
+        return {
+            "ok": len(failed_entries) == 0,
+            "updated": updated,
+            "total": len(entries),
+            "failedCount": len(failed_entries),
+            "failed": failed_entries,
+        }
 
     return run
 

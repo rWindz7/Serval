@@ -358,9 +358,22 @@ def resolve_target_items(tl: Any, target: Any) -> List[Any]:
     track_spec = target.get("track")
     if isinstance(track_spec, str) and track_spec:
         track_type, track_index = _parse_track_label(track_spec) or (track_spec.lower(), track_index)
+    if track_type and track_type not in ALL_TRACK_TYPES:
+        raise ServalError(
+            f"Unsupported trackType {track_type!r}",
+            code="INVALID_PARAMS",
+            fix=f"Use one of {', '.join(ALL_TRACK_TYPES)}.",
+        )
+    if track_index is not None:
+        try:
+            track_index = int(track_index)
+        except (TypeError, ValueError):
+            track_index = 0
+        if not 0 < track_index < 2**31:
+            raise ServalError(f"Invalid trackIndex {target.get('trackIndex', track_spec)!r}", code="INVALID_PARAMS", fix="Use a 1-based track number.")
 
     if track_type and track_index is not None:
-        items = track_items(tl, track_type, int(track_index))
+        items = track_items(tl, track_type, track_index)
         if "index" in target and target["index"] is not None:
             return _pick_index(
                 items,

@@ -334,6 +334,11 @@ def test_workflow_failed_skipped_types():
         _assert_report_types(col, failed=1, skipped=None)
         assert col["failed"][0]["id"] == "tr-0", col
 
+        trk = s.op({"op": "set_track_name", "trackType": "video", "trackIndex": 99, "name": "X"})
+        _assert_report_types(trk, failed=1, skipped=None)
+        ok_trk = s.op({"op": "set_track_name", "trackType": "video", "trackIndex": 1, "name": "X"})
+        _assert_report_types(ok_trk, failed=0, skipped=None)
+
 
 def test_eager_multi_item_ops():
     with Serval() as s:
