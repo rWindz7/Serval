@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
+from media_pool import MediaPoolIndex, append_info, clip_prop, is_compound_clip, is_still_clip, mpi_duration_frames, mpi_frames
 from resolve_core import (
     ServalError,
     as_current_timeline,
     find_folder_by_path,
     get_project,
     get_timeline,
+    iter_tracks,
     iter_values,
     parse_fps,
     require,
@@ -17,9 +19,7 @@ from resolve_core import (
     safe,
     timeline_fps,
     track_label,
-    iter_tracks,
 )
-from media_pool import append_info, is_still_clip, is_compound_clip, clip_prop, MediaPoolIndex, mpi_frames, mpi_duration_frames
 
 
 def _estimate_append_duration_tl(entry: Dict[str, Any], mpi: Any, tl_fps: float) -> float:
