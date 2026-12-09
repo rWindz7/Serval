@@ -8,6 +8,7 @@ import hashlib
 import io
 import itertools
 import json
+import math
 import os
 import re
 import shutil
@@ -30,6 +31,7 @@ import workflows
 
 
 AUDIT_ROTATE_BYTES = 10 * 1024 * 1024
+AUDIT_KEEP_ARCHIVES = 5
 _SNAPSHOT_COUNTER = itertools.count(1)
 _SNAPSHOT_LOCK = threading.Lock()
 
@@ -326,11 +328,12 @@ def _write_all(fd: int, data: bytes) -> None:
         written += n
 
 
-def _append_audit_log(entry: Dict[str, Any]) -> None:
+def _append_audit_log(entry: Dict[str, Any]) -> Optional[str]:
     path = _audit_log_path()
     if not path:
-        return
+        return None
     lock_fd: Optional[int] = None
+    rotate_error: Optional[str] = None
     try:
         parent = os.path.dirname(path)
         if parent:
@@ -344,19 +347,25 @@ def _append_audit_log(entry: Dict[str, Any]) -> None:
         lock_path = f"{path}.lock"
         lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         _lock_fd(lock_fd)
+        rotating = f"{path}.rotating"
         try:
-            if os.path.isfile(path) and os.path.getsize(path) >= AUDIT_ROTATE_BYTES:
-                os.replace(path, f"{path}.1")
-        except OSError:
-            pass
+            if os.path.exists(rotating) or (os.path.isfile(path) and os.path.getsize(path) >= AUDIT_ROTATE_BYTES):
+                if not os.path.exists(rotating):
+                    os.replace(path, rotating)
+                gap = next((n for n in range(1, AUDIT_KEEP_ARCHIVES) if not os.path.exists(f"{path}.{n}")), AUDIT_KEEP_ARCHIVES)
+                for n in range(gap - 1, 0, -1):
+                    os.replace(f"{path}.{n}", f"{path}.{n + 1}")
+                os.replace(rotating, f"{path}.1")
+        except OSError as exc:
+            rotate_error = f"audit rotation failed: {type(exc).__name__}: {exc}"
         line = json.dumps(entry, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
             _write_all(fd, line.encode("utf-8"))
         finally:
             os.close(fd)
-    except (OSError, TypeError, ValueError):
-        pass
+    except (OSError, TypeError, ValueError) as exc:
+        return f"{type(exc).__name__}: {exc}"
     finally:
         if lock_fd is not None:
             try:
@@ -367,6 +376,7 @@ def _append_audit_log(entry: Dict[str, Any]) -> None:
                 os.close(lock_fd)
             except OSError:
                 pass
+    return rotate_error
 
 
 def _safe(fn: Callable[[], Any], default: Any = None) -> Any:
@@ -600,8 +610,9 @@ def _resolve_target_items(tl: Any, target: Any) -> List[Any]:
     if "ids" in target:
         wants = {str(x) for x in target["ids"]}
         matched = [it for it in items if _safe(it.GetUniqueId) in wants]
-        if not matched:
-            raise OpError(f"No timeline items matched ids={sorted(wants)}", code="TARGET_NOT_FOUND")
+        missing = wants - {_safe(it.GetUniqueId) for it in matched}
+        if not matched or missing:
+            raise OpError(f"No timeline items matched ids={sorted(missing)}", code="TARGET_NOT_FOUND")
         return matched
 
     if "name" in target:
@@ -1211,6 +1222,42 @@ def _validate_standard_op_params(op: str, spec: Dict[str, Any]) -> None:
         _require(spec, "code", non_empty_str=True)
 
 
+_NUMERIC_PARAMS: Dict[str, Dict[str, Callable[[Any], Any]]] = {
+    "delete_track": {"trackIndex": int},
+    "trim": {"start": float, "end": float, "duration": float, "leftOffset": float, "rightOffset": float},
+    "move": {"trackIndex": int, "startFrame": float},
+    "move_items": {"trackIndex": int, "startFrame": float},
+    "set_speed": {"percentage": float},
+    "set_fades": {"fadeIn": int, "fadeOut": int},
+    "add_transition": {"duration": int},
+    "add_marker": {"frame": int, "duration": int},
+    "delete_marker": {"frame": int},
+    "set_lut": {"node": int},
+    "set_cdl": {"node": int},
+    "apply_drx": {"gradeMode": int},
+    "set_node_enabled": {"node": int},
+    "set_node_label": {"node": int},
+    "export_frame": {"offset": int, "max_dim": int, "quality": int},
+    "export_thumbnails": {"max_dim": int, "quality": int},
+    "exec": {"timeout": float},
+}
+
+
+def _validate_numeric_params(op: str, spec: Dict[str, Any]) -> None:
+    for key, kind in _NUMERIC_PARAMS.get(op, {}).items():
+        val = spec.get(key)
+        if val is None:
+            continue
+        try:
+            if not math.isfinite(kind(val)):
+                raise ValueError(val)
+        except (TypeError, ValueError, OverflowError):
+            raise OpError(
+                f"Parameter {key!r} must be {'an integer' if kind is int else 'a number'}, got {val!r}",
+                code="INVALID_PARAMS",
+            ) from None
+
+
 def _exec_single_op(resolve: Any, spec: Dict[str, Any], *, dry_run: bool = False) -> Any:
     op = spec.get("op")
     if not isinstance(op, str) or not op:
@@ -1249,6 +1296,7 @@ def _exec_single_op_inner(resolve: Any, op: str, spec: Dict[str, Any], *, eff_dr
         return workflow_op(resolve, spec, eff_dry)
 
     _validate_standard_op_params(op, spec)
+    _validate_numeric_params(op, spec)
 
     if eff_dry:
         if op == "validate_dctl":
@@ -1967,14 +2015,17 @@ def _next_snapshot_name(base_name: Optional[str]) -> str:
 
 def _collect_snapshot_timelines(resolve: Any, ops_list: List[Any]) -> List[Any]:
     explicit_names: List[str] = []
+    switch_names = set()
     uses_current = False
     for spec in ops_list:
         if not isinstance(spec, dict):
             continue
-        tl_name = spec.get("timeline")
+        tl_name = spec.get("name") if spec.get("op") == "set_timeline" else spec.get("timeline")
         if isinstance(tl_name, str) and tl_name.strip():
             if tl_name not in explicit_names:
                 explicit_names.append(tl_name)
+            if spec.get("op") == "set_timeline":
+                switch_names.add(tl_name)
         else:
             uses_current = True
 
@@ -1986,7 +2037,12 @@ def _collect_snapshot_timelines(resolve: Any, ops_list: List[Any]) -> List[Any]:
         seen_keys.add(k)
         targets.append(cur)
     for name in explicit_names:
-        tl = _get_timeline(resolve, name)
+        try:
+            tl = _get_timeline(resolve, name)
+        except OpError as exc:
+            if exc.code == "TIMELINE_NOT_FOUND" and name in switch_names:
+                continue
+            raise
         k = _obj_key(tl)
         if k not in seen_keys:
             seen_keys.add(k)
@@ -2004,30 +2060,62 @@ def cmd_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     dry_run = bool(args.get("dry_run", False))
     stop_on_error = bool(args.get("stop_on_error", True))
     snapshot_names: List[str] = []
+    t_batch0 = time.perf_counter()
+    results: List[Dict[str, Any]] = []
+    failed = 0
+
+    def _audit_batch(attempted: List[Any], aborted: Optional[str]) -> Optional[str]:
+        if dry_run:
+            return None
+        pm = _safe(resolve.GetProjectManager)
+        proj = _safe(pm.GetCurrentProject) if pm else None
+        tl_now = _safe(proj.GetCurrentTimeline) if proj else None
+        entry: Dict[str, Any] = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "cmd": "do",
+            "project": _safe(proj.GetName) if proj else None,
+            "timeline": _safe(tl_now.GetName) if tl_now else None,
+            "snapshot": snapshot_names[0] if snapshot_names else None,
+            "ops": attempted,
+            "total": len(ops),
+            "executed": len(results),
+            "failed": failed,
+            "ms": round((time.perf_counter() - t_batch0) * 1000, 2),
+        }
+        if aborted:
+            entry["aborted"] = aborted
+        return _append_audit_log(entry)
+
     if args.get("snapshot"):
         proj = _get_project(resolve)
         orig_cur = _safe(proj.GetCurrentTimeline)
         snap_tls = _collect_snapshot_timelines(resolve, ops)
-        for tl in snap_tls:
-            base = _safe(tl.GetName) or "timeline"
-            snap_name = _next_snapshot_name(base)
-            snapshot_names.append(snap_name)
-            if not dry_run:
-                dup = tl.DuplicateTimeline(snap_name)
-                if dup is None:
-                    raise OpError(f"Failed to create pre-batch snapshot {snap_name!r}", code="SNAPSHOT_FAILED")
-        if not dry_run and orig_cur is not None:
-            # Resolve's DuplicateTimeline automatically switches the active timeline
-            # to the newly created duplicate; restore `orig_cur` so the snapshot stays untouched.
-            if not proj.SetCurrentTimeline(orig_cur):
-                raise OpError(
-                    f"Created snapshot {snapshot_names!r} but failed to restore active timeline {_safe(orig_cur.GetName) or 'timeline'!r}",
-                    code="TIMELINE_SWITCH_FAILED",
-                )
+        created: List[str] = []
+        try:
+            for tl in snap_tls:
+                base = _safe(tl.GetName) or "timeline"
+                snap_name = _next_snapshot_name(base)
+                if not dry_run:
+                    dup = tl.DuplicateTimeline(snap_name)
+                    if dup is None:
+                        raise OpError(f"Failed to create pre-batch snapshot {snap_name!r}", code="SNAPSHOT_FAILED")
+                    created.append(snap_name)
+                snapshot_names.append(snap_name)
+            if not dry_run and orig_cur is not None:
+                # Resolve's DuplicateTimeline automatically switches the active timeline
+                # to the newly created duplicate; restore `orig_cur` so the snapshot stays untouched.
+                if not proj.SetCurrentTimeline(orig_cur):
+                    raise OpError(
+                        f"Created snapshot {snapshot_names!r} but failed to restore active timeline {_safe(orig_cur.GetName) or 'timeline'!r}",
+                        code="TIMELINE_SWITCH_FAILED",
+                    )
+        except OpError as exc:
+            if created:
+                audit_error = _audit_batch([], exc.code)
+                if audit_error:
+                    exc.details = {**(exc.details or {}), "auditError": audit_error}
+            raise
 
-    t_batch0 = time.perf_counter()
-    results: List[Dict[str, Any]] = []
-    failed = 0
     for idx, spec in enumerate(ops):
         t0 = time.perf_counter()
         try:
@@ -2044,13 +2132,14 @@ def cmd_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
                 "ms": round((time.perf_counter() - t0) * 1000, 2),
                 "result": res,
             })
-        except ExecTimeoutError as exc:
-            exc.details = {**(exc.details or {}), "failedOpIndex": idx, "partialResults": results}
-            raise
-        except (StaleHandleError, workflows.StaleHandleError):
-            raise
         except Exception as exc:
-            if getattr(exc, "code", None) == "CONNECTION_LOST":
+            code = getattr(exc, "code", None)
+            if isinstance(exc, ExecTimeoutError) or code == "CONNECTION_LOST":
+                details: Dict[str, Any] = {**(getattr(exc, "details", None) or {}), "failedOpIndex": idx, "partialResults": results}
+                audit_error = _audit_batch([r.get("op") for r in results] + [spec.get("op")], code)
+                if audit_error:
+                    details["auditError"] = audit_error
+                exc.details = details
                 raise
             failed += 1
             err_entry: Dict[str, Any] = {
@@ -2059,9 +2148,12 @@ def cmd_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
                 "ok": False,
                 "ms": round((time.perf_counter() - t0) * 1000, 2),
                 "error": str(exc),
+                "errorDetail": exc.to_dict() if hasattr(exc, "to_dict") else {
+                    "code": "OP_ERROR",
+                    "message": f"{type(exc).__name__}: {exc}",
+                    "retryable": False,
+                },
             }
-            if hasattr(exc, "to_dict"):
-                err_entry["errorDetail"] = exc.to_dict()
             results.append(err_entry)
             if stop_on_error:
                 break
@@ -2078,22 +2170,9 @@ def cmd_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         if len(snapshot_names) > 1:
             out["snapshots"] = snapshot_names if not dry_run else [f"(dry-run: would create {n})" for n in snapshot_names]
 
-    if not dry_run:
-        pm = _safe(resolve.GetProjectManager)
-        proj = _safe(pm.GetCurrentProject) if pm else None
-        tl_now = _safe(proj.GetCurrentTimeline) if proj else None
-        _append_audit_log({
-            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "cmd": "do",
-            "project": _safe(proj.GetName) if proj else None,
-            "timeline": _safe(tl_now.GetName) if tl_now else None,
-            "snapshot": snapshot_names[0] if snapshot_names else None,
-            "ops": [r.get("op") for r in results],
-            "total": len(ops),
-            "executed": len(results),
-            "failed": failed,
-            "ms": round((time.perf_counter() - t_batch0) * 1000, 2),
-        })
+    audit_error = _audit_batch([r.get("op") for r in results], None)
+    if audit_error:
+        out["auditError"] = audit_error
     return out
 
 
@@ -2103,16 +2182,15 @@ def run_in_daemon_thread(fn: Callable[[], Any]) -> "concurrent.futures.Future[An
     def _run() -> None:
         try:
             future.set_result(fn())
-        except Exception as exc:
+        except BaseException as exc:
             future.set_exception(exc)
 
     threading.Thread(target=_run, daemon=True).start()
     return future
 
 
-class _ThreadLocalStream(io.TextIOBase):
+class _ThreadLocalStream:
     def __init__(self, fallback: Any) -> None:
-        super().__init__()
         self._fallback = fallback
         self._local = threading.local()
 
@@ -2125,20 +2203,8 @@ class _ThreadLocalStream(io.TextIOBase):
         t = getattr(self._local, "target", None)
         return t if t is not None else self._fallback
 
-    @property
-    def encoding(self) -> Any:
-        return getattr(self._get(), "encoding", None)
-
-    @property
-    def errors(self) -> Any:
-        return getattr(self._get(), "errors", None)
-
-    def writable(self) -> bool:
-        return True
-
     def write(self, s: str) -> int:
-        self._get().write(s)
-        return len(s)
+        return self._get().write(s)
 
     def writelines(self, lines: Any) -> None:
         self._get().writelines(lines)
@@ -2146,11 +2212,8 @@ class _ThreadLocalStream(io.TextIOBase):
     def flush(self) -> None:
         self._get().flush()
 
-    def isatty(self) -> bool:
-        return bool(self._get().isatty())
-
-    def fileno(self) -> int:
-        return self._get().fileno()
+    def close(self) -> None:
+        pass
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._get(), name)
@@ -2213,7 +2276,7 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> ExecResult:
         prev_err = stderr_proxy.set_target(stderr_buf)
         try:
             exec(compile(code, "<serval>", "exec"), namespace)
-        except (SystemExit, Exception) as exc:
+        except BaseException as exc:
             tb = exc.__traceback__
             while tb and tb.tb_frame.f_code.co_filename != "<serval>":
                 tb = tb.tb_next
@@ -2228,7 +2291,7 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> ExecResult:
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
 
     if not script.done():
-        _append_audit_log({
+        audit_error = _append_audit_log({
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "cmd": "exec",
             "project": _safe(proj.GetName) if proj else None,
@@ -2239,16 +2302,16 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> ExecResult:
             "timedOut": True,
             "ms": elapsed_ms,
         })
-        return ExecResult(
-            {"error": f"Script timed out after {timeout:.1f}s (daemon will recycle on next call)"},
-            timed_out=True,
-        )
+        timeout_payload: Dict[str, Any] = {"error": f"Script timed out after {timeout:.1f}s (daemon will recycle on next call)"}
+        if audit_error:
+            timeout_payload["auditError"] = audit_error
+        return ExecResult(timeout_payload, timed_out=True)
 
     output = stdout_buf.getvalue()
     err_output = stderr_buf.getvalue()
     error = script.result()
     if error is not None:
-        _append_audit_log({
+        audit_error = _append_audit_log({
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "cmd": "exec",
             "project": _safe(proj.GetName) if proj else None,
@@ -2260,7 +2323,7 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> ExecResult:
             "ms": elapsed_ms,
         })
         parts = [p for p in (output, err_output, error) if p]
-        raise OpError("\n".join(parts).strip(), code="EXEC_ERROR")
+        raise OpError("\n".join(parts).strip(), code="EXEC_ERROR", details={"auditError": audit_error} if audit_error else None)
 
     payload: Dict[str, Any] = {}
     if output:
@@ -2275,7 +2338,7 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> ExecResult:
         except (TypeError, ValueError):
             payload["result"] = repr(val)
 
-    _append_audit_log({
+    audit_error = _append_audit_log({
         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "cmd": "exec",
         "project": _safe(proj.GetName) if proj else None,
@@ -2286,4 +2349,6 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> ExecResult:
         "timedOut": False,
         "ms": elapsed_ms,
     })
+    if audit_error:
+        payload["auditError"] = audit_error
     return ExecResult(payload, timed_out=False)

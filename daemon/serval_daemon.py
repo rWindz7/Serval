@@ -33,6 +33,11 @@ import workflows  # noqa: E402
 
 MAX_LINE_BYTES = 8 * 1024 * 1024
 MAX_LAN_PROBE_IPS = 4
+UNKNOWN_WRITE_STATE_FIX = "Write state is unknown: run `serval inspect` to verify timeline state before retrying; the daemon recycles automatically on the next call."
+
+
+def _reject_json_constant(name: str) -> Any:
+    raise ValueError(f"non-finite number {name} is not valid JSON")
 
 
 def _call_with_timeout(fn: Callable[[], Any], timeout: float) -> "concurrent.futures.Future[Any]":
@@ -340,21 +345,24 @@ class ServalDaemon:
             result, timed_out = self._dispatch_resolve(cmd, args)
             if timed_out:
                 self.should_stop = True
-                return self._err(
-                    req_id,
-                    result.get("error", "Timed out"),
-                    t0,
-                    detail={
-                        "code": "TIMEOUT",
-                        "message": result.get("error", "Timed out"),
-                        "fix": "Daemon will recycle automatically on next call; check Resolve for modal dialogs.",
-                        "retryable": True,
-                    },
-                )
+                detail = {
+                    "code": "TIMEOUT",
+                    "message": result.get("error", "Timed out"),
+                    "fix": "Daemon will recycle automatically on next call; check Resolve for modal dialogs.",
+                    "retryable": True,
+                }
+                if not self._is_read_only(cmd, args):
+                    detail.update(fix=UNKNOWN_WRITE_STATE_FIX, retryable=False)
+                if result.get("auditError"):
+                    detail["details"] = {"auditError": result["auditError"]}
+                return self._err(req_id, result.get("error", "Timed out"), t0, detail=detail)
             return self._ok(req_id, result, t0)
 
         except ops.ExecTimeoutError as exc:
             self.should_stop = True
+            if not self._is_read_only(cmd, args):
+                exc.fix = UNKNOWN_WRITE_STATE_FIX
+                exc.retryable = False
             return self._err(req_id, str(exc), t0, detail=exc.to_dict())
         except Exception as exc:
             detail = exc.to_dict() if hasattr(exc, "to_dict") else None
@@ -413,6 +421,7 @@ class ServalDaemon:
                             code="CONNECTION_LOST",
                             fix="Do not blindly replay writes; run `serval inspect` to verify timeline state first.",
                             retryable=False,
+                            details=exc.details,
                         ) from exc
                 raise
             except Exception as exc:
@@ -645,13 +654,29 @@ class ServalDaemon:
 
     def _handle_conn(self, conn: socket.socket) -> None:
         conn_timeout = max(0.05, float(os.environ.get("SERVAL_CONN_TIMEOUT", "30.0")))
-        with conn:
+
+        def drain() -> None:
             try:
-                conn.settimeout(conn_timeout)
-                buf = bytearray()
+                conn.shutdown(socket.SHUT_WR)
+                end = time.monotonic() + 1.0
+                while (left := end - time.monotonic()) > 0:
+                    conn.settimeout(left)
+                    if not conn.recv(65536):
+                        break
+            except OSError:
+                pass
+
+        with conn:
+            deadline = time.monotonic() + conn_timeout
+            buf = bytearray()
+            try:
                 found_nl = False
                 oversize = False
                 while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise socket.timeout()
+                    conn.settimeout(remaining)
                     chunk = conn.recv(65536)
                     if not chunk:
                         break
@@ -667,8 +692,25 @@ class ServalDaemon:
                         oversize = True
                         break
                     buf.extend(chunk)
-            except (socket.timeout, OSError):
+            except socket.timeout:
+                msg = f"Request not received within {conn_timeout:g}s (SERVAL_CONN_TIMEOUT)"
+                wire = json.dumps({
+                    "id": None,
+                    "ok": False,
+                    "ms": round(conn_timeout * 1000, 2),
+                    "error": msg,
+                    "errorDetail": {"code": "REQUEST_TIMEOUT", "message": msg, "retryable": True},
+                }, separators=(",", ":")) + "\n"
+                try:
+                    conn.settimeout(conn_timeout)
+                    conn.sendall(wire.encode("utf-8"))
+                except OSError:
+                    pass
+                drain()
                 return
+            except OSError:
+                return
+            conn.settimeout(conn_timeout)
 
             if not oversize and not buf:
                 return
@@ -689,7 +731,7 @@ class ServalDaemon:
                 }
             else:
                 try:
-                    req = json.loads(buf.decode("utf-8"))
+                    req = json.loads(buf.decode("utf-8"), parse_constant=_reject_json_constant)
                     if not isinstance(req, dict):
                         raise ValueError("Request must be a JSON object")
                     expected_tok = getattr(self, "_auth_token", None)
@@ -751,6 +793,8 @@ class ServalDaemon:
                 conn.sendall(wire)
             except OSError:
                 pass
+            if oversize:
+                drain()
 
 
 def main() -> int:

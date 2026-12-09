@@ -27,6 +27,8 @@ const DEFAULT_RESOLVE_PYTHONS: &[&str] = &[
     "/opt/resolve/bin/ResolvePython",
 ];
 
+const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+
 #[cfg(unix)]
 const LOCK_EX: i32 = 2;
 #[cfg(unix)]
@@ -1006,7 +1008,7 @@ fn run_doctor(no_probe: bool, pretty: bool) -> Result<(String, bool), String> {
             }
             Err(e) => {
                 issues.push(format!("Live probe failed: {e}"));
-                format!("{{\"ok\":false,\"error\":{}}}", json_escape(&e))
+                e.to_json()
             }
         }
     };
@@ -1450,8 +1452,12 @@ fn wait_for_exit(pid: i32, max_wait: Duration) -> bool {
     !process_alive(pid)
 }
 
-fn spawn_daemon(sock: &Path, pid: &Path, log: &Path) -> Result<ClientConn, String> {
-    let script = find_daemon_script()?;
+fn spawn_failed(message: String) -> CliError {
+    CliError::new("DAEMON_SPAWN_FAILED", message, false, None)
+}
+
+fn spawn_daemon(sock: &Path, pid: &Path, log: &Path) -> Result<ClientConn, CliError> {
+    let script = find_daemon_script().map_err(spawn_failed)?;
     let python = find_python();
     if let Some(parent) = log.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1466,10 +1472,10 @@ fn spawn_daemon(sock: &Path, pid: &Path, log: &Path) -> Result<ClientConn, Strin
     }
     let log_file = log_opts
         .open(log)
-        .map_err(|e| format!("Failed to open log {}: {e}", log.display()))?;
+        .map_err(|e| spawn_failed(format!("Failed to open log {}: {e}", log.display())))?;
     let log_err = log_file
         .try_clone()
-        .map_err(|e| format!("Failed to clone log fd: {e}"))?;
+        .map_err(|e| spawn_failed(format!("Failed to clone log fd: {e}")))?;
 
     let mut cmd = Command::new(&python);
     cmd.arg("-u")
@@ -1495,7 +1501,7 @@ fn spawn_daemon(sock: &Path, pid: &Path, log: &Path) -> Result<ClientConn, Strin
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("Failed to spawn daemon with '{python}': {e}"))?;
+        .map_err(|e| spawn_failed(format!("Failed to spawn daemon with '{python}': {e}")))?;
 
     let deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < deadline {
@@ -1503,34 +1509,44 @@ fn spawn_daemon(sock: &Path, pid: &Path, log: &Path) -> Result<ClientConn, Strin
             return Ok(conn);
         }
         if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!(
+            return Err(spawn_failed(format!(
                 "Serval daemon exited prematurely ({status}) before binding {} (see {})",
                 sock.display(),
                 log.display()
-            ));
+            )));
         }
         thread::sleep(Duration::from_millis(15));
     }
 
     let _ = child.kill();
     let _ = child.wait();
-    Err(format!(
-        "Serval daemon did not become ready at {} within 8s (see {})",
-        sock.display(),
-        log.display()
+    Err(CliError::new(
+        "DAEMON_NOT_RUNNING",
+        format!(
+            "Serval daemon did not become ready at {} within 8s (see {})",
+            sock.display(),
+            log.display()
+        ),
+        true,
+        None,
     ))
 }
 
-fn connect_or_spawn(auto_spawn: bool) -> Result<ClientConn, String> {
+fn connect_or_spawn(auto_spawn: bool) -> Result<ClientConn, CliError> {
     let sock = socket_path();
     if let Ok(conn) = connect_endpoint(&sock) {
         return Ok(conn);
     }
     if !auto_spawn {
-        return Err(format!("Serval daemon is not running at {}", sock.display()));
+        return Err(CliError::new(
+            "DAEMON_NOT_RUNNING",
+            format!("Serval daemon is not running at {}", sock.display()),
+            true,
+            None,
+        ));
     }
 
-    let _guard = FlockGuard::acquire(&sock)?;
+    let _guard = FlockGuard::acquire(&sock).map_err(spawn_failed)?;
     if let Ok(conn) = connect_endpoint(&sock) {
         return Ok(conn);
     }
@@ -1598,7 +1614,7 @@ fn cleanup_stopped_daemon_files(sock: &Path, pid_file: &Path, expected_pid: i32)
     }
 }
 
-fn stop_daemon(pretty: bool) -> Result<(String, bool), String> {
+fn stop_daemon(pretty: bool) -> Result<(String, bool), CliError> {
     let sock = socket_path();
     let pid_file = pid_path();
     let pid_from_file = read_pid_file(&pid_file);
@@ -1615,7 +1631,8 @@ fn stop_daemon(pretty: bool) -> Result<(String, bool), String> {
                     if !wait_for_exit(p, Duration::from_secs(2)) && is_serval_daemon_process(p) {
                         return Err(format!(
                             "Serval daemon (pid {p}) did not exit after shutdown and terminate"
-                        ));
+                        )
+                        .into());
                     }
                 }
                 cleanup_stopped_daemon_files(&sock, &pid_file, p);
@@ -1640,7 +1657,8 @@ fn stop_daemon(pretty: bool) -> Result<(String, bool), String> {
                     }
                     return Err(format!(
                         "Serval daemon (pid {p}) did not exit after terminate (RPC error: {rpc_err})"
-                    ));
+                    )
+                    .into());
                 }
                 cleanup_stopped_daemon_files(&sock, &pid_file, p);
             }
@@ -1649,7 +1667,7 @@ fn stop_daemon(pretty: bool) -> Result<(String, bool), String> {
     }
 }
 
-fn restart_daemon(pretty: bool) -> Result<(String, bool), String> {
+fn restart_daemon(pretty: bool) -> Result<(String, bool), CliError> {
     let sock = socket_path();
     let pid_file = pid_path();
     let pid_from_file = read_pid_file(&pid_file);
@@ -1675,8 +1693,8 @@ fn rpc_call(
     pretty: bool,
     auto_spawn: bool,
     timeout_secs: u64,
-) -> Result<(String, bool), String> {
-    let ClientConn { mut stream, token } = connect_or_spawn(auto_spawn)?;
+) -> Result<(String, bool), CliError> {
+    let ClientConn { stream, token } = connect_or_spawn(auto_spawn)?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout_secs)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
@@ -1691,39 +1709,128 @@ fn rpc_call(
         args_json,
         token_field
     );
-    stream
-        .write_all(line.as_bytes())
-        .map_err(|e| format!("Socket write failed: {e}"))?;
+    exchange(stream, &line, pretty)
+}
+
+fn exchange<S: Read + Write>(
+    mut stream: S,
+    line: &str,
+    pretty: bool,
+) -> Result<(String, bool), CliError> {
+    if line.trim_end_matches('\n').len() > MAX_LINE_BYTES {
+        return Err(CliError::new(
+            "PAYLOAD_TOO_LARGE",
+            format!("Request exceeds maximum line size ({MAX_LINE_BYTES} bytes)"),
+            false,
+            None,
+        ));
+    }
+    if let Err(e) = stream.write_all(line.as_bytes()) {
+        let mut resp = String::new();
+        let _ = BufReader::new(stream).read_line(&mut resp);
+        if let Ok(summary) = json_codec::inspect_rpc_response(&resp) {
+            return Ok((resp, summary.ok == Some(true)));
+        }
+        return Err(CliError::new(
+            "DAEMON_CONNECTION_FAILED",
+            format!("Socket write failed: {e}"),
+            false,
+            None,
+        ));
+    }
     let _ = stream.flush();
 
+    let sent = |code: &'static str, msg: String| CliError::new(code, msg, false, Some(SENT_REQUEST_FIX));
+    let read_failed = |e: io::Error| {
+        let code = match e.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => "DAEMON_TIMEOUT",
+            _ => "DAEMON_DISCONNECTED",
+        };
+        sent(code, format!("Socket read failed: {e}"))
+    };
+    let closed = || sent("DAEMON_DISCONNECTED", "Daemon closed connection without replying".into());
     let mut reader = BufReader::new(stream);
     let mut resp = String::new();
     if pretty {
-        reader
-            .read_to_string(&mut resp)
-            .map_err(|e| format!("Socket read failed: {e}"))?;
+        reader.read_to_string(&mut resp).map_err(read_failed)?;
     } else {
-        reader
-            .read_line(&mut resp)
-            .map_err(|e| format!("Socket read failed: {e}"))?;
+        reader.read_line(&mut resp).map_err(read_failed)?;
         if resp.is_empty() {
-            return Err("Daemon closed connection without replying".into());
+            return Err(closed());
         }
         if !resp.ends_with('\n') {
-            return Err("Truncated response from daemon (missing trailing newline)".into());
+            return Err(sent(
+                "DAEMON_DISCONNECTED",
+                "Truncated response from daemon (missing trailing newline)".into(),
+            ));
         }
     }
     if resp.trim().is_empty() {
-        return Err("Daemon closed connection without replying".into());
+        return Err(closed());
     }
-    let summary = json_codec::inspect_rpc_response(&resp)
-        .map_err(|e| format!("Invalid or truncated JSON response from daemon: {e}"))?;
+    let summary = json_codec::inspect_rpc_response(&resp).map_err(|e| {
+        sent(
+            "DAEMON_BAD_RESPONSE",
+            format!("Invalid or truncated JSON response from daemon: {e}"),
+        )
+    })?;
     let ok = summary.ok == Some(true);
     Ok((resp, ok))
 }
 
-fn print_err_json(msg: &str, pretty: bool) {
-    let compact = format!("{{\"ok\":false,\"error\":{}}}", json_escape(msg));
+const SENT_REQUEST_FIX: &str = "The daemon may still be executing this request; for write commands run `serval inspect` to verify state before deciding whether to retry.";
+
+struct CliError {
+    code: &'static str,
+    message: String,
+    retryable: bool,
+    fix: Option<&'static str>,
+}
+
+impl CliError {
+    fn new(code: &'static str, message: String, retryable: bool, fix: Option<&'static str>) -> Self {
+        Self {
+            code,
+            message,
+            retryable,
+            fix,
+        }
+    }
+
+    fn to_json(&self) -> String {
+        let msg = json_escape(&self.message);
+        let fix = self
+            .fix
+            .map(|f| format!(",\"fix\":{}", json_escape(f)))
+            .unwrap_or_default();
+        format!(
+            "{{\"ok\":false,\"error\":{msg},\"errorDetail\":{{\"code\":{},\"message\":{msg},\"retryable\":{}{fix}}}}}",
+            json_escape(self.code),
+            self.retryable
+        )
+    }
+}
+
+impl From<String> for CliError {
+    fn from(message: String) -> Self {
+        Self::new("CLI_ERROR", message, false, None)
+    }
+}
+
+impl From<&str> for CliError {
+    fn from(message: &str) -> Self {
+        Self::from(message.to_string())
+    }
+}
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+fn print_err_json(err: &CliError, pretty: bool) {
+    let compact = err.to_json();
     if pretty {
         if let Ok(p) = json_codec::pretty_format(&compact) {
             println!("{p}");
@@ -1794,24 +1901,24 @@ fn parse_number(raw: &str, flag: &str) -> Result<String, String> {
         .parse()
         .map_err(|_| format!("Invalid number for {flag}: {raw}"))?;
     if !v.is_finite() {
-        return Err(format!("Non-finite number for {flag}: {raw}"));
+        return Err(format!("Non-finite number for {flag}: {raw}").into());
     }
     let normalized = if v == 0.0 { 0.0 } else { v };
     Ok(format!("{normalized}"))
 }
 
-fn cmd_doctor(args: &[String], pretty: bool) -> Result<(String, bool), String> {
+fn cmd_doctor(args: &[String], pretty: bool) -> Result<(String, bool), CliError> {
     let mut no_probe = false;
     for a in args {
         match a.as_str() {
             "--no-probe" => no_probe = true,
-            other => return Err(format!("Unknown doctor flag: {other}")),
+            other => return Err(format!("Unknown doctor flag: {other}").into()),
         }
     }
-    run_doctor(no_probe, pretty)
+    Ok(run_doctor(no_probe, pretty)?)
 }
 
-fn cmd_inspect(args: &[String], pretty: bool) -> Result<(String, bool), String> {
+fn cmd_inspect(args: &[String], pretty: bool) -> Result<(String, bool), CliError> {
     let mut fields: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -1841,14 +1948,14 @@ fn cmd_inspect(args: &[String], pretty: bool) -> Result<(String, bool), String> 
                 fields.push("\"render\":true".into());
                 fields.push("\"all_clips\":true".into());
             }
-            other => return Err(format!("Unknown inspect flag: {other}")),
+            other => return Err(format!("Unknown inspect flag: {other}").into()),
         }
         i += 1;
     }
     rpc_call("inspect", &format!("{{{}}}", fields.join(",")), pretty, true, 60)
 }
 
-fn cmd_audit(args: &[String], pretty: bool) -> Result<(String, bool), String> {
+fn cmd_audit(args: &[String], pretty: bool) -> Result<(String, bool), CliError> {
     let mut fields: Vec<String> = Vec::new();
     let mut has_timeline = false;
     let mut history_limit: Option<usize> = None;
@@ -1875,7 +1982,7 @@ fn cmd_audit(args: &[String], pretty: bool) -> Result<(String, bool), String> {
                     history_limit = Some(20);
                 }
             }
-            other => return Err(format!("Unknown audit flag: {other}")),
+            other => return Err(format!("Unknown audit flag: {other}").into()),
         }
         i += 1;
     }
@@ -1883,13 +1990,13 @@ fn cmd_audit(args: &[String], pretty: bool) -> Result<(String, bool), String> {
         return Err("--timeline cannot be combined with --history".into());
     }
     if let Some(n) = history_limit {
-        read_audit_history(n, pretty)
+        Ok(read_audit_history(n, pretty)?)
     } else {
         rpc_call("audit", &format!("{{{}}}", fields.join(",")), pretty, true, 60)
     }
 }
 
-fn cmd_do(args: &[String], pretty: bool) -> Result<(String, bool), String> {
+fn cmd_do(args: &[String], pretty: bool) -> Result<(String, bool), CliError> {
     let mut ops_raw: Option<String> = None;
     let mut snapshot = false;
     let mut dry_run = false;
@@ -1909,7 +2016,7 @@ fn cmd_do(args: &[String], pretty: bool) -> Result<(String, bool), String> {
             other if !other.starts_with('-') && ops_raw.is_none() => {
                 ops_raw = Some(other.to_string());
             }
-            other => return Err(format!("Unknown do flag: {other}")),
+            other => return Err(format!("Unknown do flag: {other}").into()),
         }
         i += 1;
     }
@@ -1929,7 +2036,7 @@ fn cmd_do(args: &[String], pretty: bool) -> Result<(String, bool), String> {
     rpc_call("do", &payload, pretty, true, 300)
 }
 
-fn cmd_frame(args: &[String], pretty: bool) -> Result<(String, bool), String> {
+fn cmd_frame(args: &[String], pretty: bool) -> Result<(String, bool), CliError> {
     let mut fields: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -1980,14 +2087,14 @@ fn cmd_frame(args: &[String], pretty: bool) -> Result<(String, bool), String> {
                 let v = next_val(args, &mut i, "--timeline")?;
                 fields.push(format!("\"timeline\":{}", json_escape(v)));
             }
-            other => return Err(format!("Unknown frame flag: {other}")),
+            other => return Err(format!("Unknown frame flag: {other}").into()),
         }
         i += 1;
     }
     rpc_call("frame", &format!("{{{}}}", fields.join(",")), pretty, true, 120)
 }
 
-fn cmd_thumbs(args: &[String], pretty: bool) -> Result<(String, bool), String> {
+fn cmd_thumbs(args: &[String], pretty: bool) -> Result<(String, bool), CliError> {
     let mut fields: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -2025,14 +2132,14 @@ fn cmd_thumbs(args: &[String], pretty: bool) -> Result<(String, bool), String> {
                 let v = next_val(args, &mut i, "--timeline")?;
                 fields.push(format!("\"timeline\":{}", json_escape(v)));
             }
-            other => return Err(format!("Unknown thumbs flag: {other}")),
+            other => return Err(format!("Unknown thumbs flag: {other}").into()),
         }
         i += 1;
     }
     rpc_call("thumbs", &format!("{{{}}}", fields.join(",")), pretty, true, 120)
 }
 
-fn cmd_diff(args: &[String], pretty: bool) -> Result<(String, bool), String> {
+fn cmd_diff(args: &[String], pretty: bool) -> Result<(String, bool), CliError> {
     let mut fields: Vec<String> = Vec::new();
     let mut has_a = false;
     let mut has_frames = false;
@@ -2082,7 +2189,7 @@ fn cmd_diff(args: &[String], pretty: bool) -> Result<(String, bool), String> {
                 let v = next_val(args, &mut i, "--out-dir")?;
                 fields.push(format!("\"out_dir\":{}", json_escape(v)));
             }
-            other => return Err(format!("Unknown diff flag: {other}")),
+            other => return Err(format!("Unknown diff flag: {other}").into()),
         }
         i += 1;
     }
@@ -2095,7 +2202,7 @@ fn cmd_diff(args: &[String], pretty: bool) -> Result<(String, bool), String> {
     rpc_call("diff", &format!("{{{}}}", fields.join(",")), pretty, true, 180)
 }
 
-fn cmd_exec(args: &[String], pretty: bool) -> Result<(String, bool), String> {
+fn cmd_exec(args: &[String], pretty: bool) -> Result<(String, bool), CliError> {
     let mut code: Option<String> = None;
     let mut timeout: u64 = 30;
     let mut i = 0;
@@ -2115,7 +2222,7 @@ fn cmd_exec(args: &[String], pretty: bool) -> Result<(String, bool), String> {
             other if !other.starts_with('-') && code.is_none() => {
                 code = Some(other.to_string());
             }
-            other => return Err(format!("Unknown exec flag: {other}")),
+            other => return Err(format!("Unknown exec flag: {other}").into()),
         }
         i += 1;
     }
@@ -2127,7 +2234,7 @@ fn cmd_exec(args: &[String], pretty: bool) -> Result<(String, bool), String> {
     rpc_call("exec", &payload, pretty, true, timeout.saturating_add(10))
 }
 
-fn cmd_api(args: &[String]) -> Result<(String, bool), String> {
+fn cmd_api(args: &[String]) -> Result<(String, bool), CliError> {
     let mut query_parts: Vec<String> = Vec::new();
     let mut class_filter: Option<String> = None;
     let mut stub_filter = "all".to_string();
@@ -2156,7 +2263,7 @@ fn cmd_api(args: &[String]) -> Result<(String, bool), String> {
                 limit = Some(n);
             }
             other if other.starts_with('-') => {
-                return Err(format!("Unknown api flag: {other}"));
+                return Err(format!("Unknown api flag: {other}").into());
             }
             other => query_parts.push(other.to_string()),
         }
@@ -2171,9 +2278,9 @@ fn cmd_api(args: &[String]) -> Result<(String, bool), String> {
     Ok((format!("{out}\n"), true))
 }
 
-fn cmd_daemon(args: &[String], pretty: bool) -> Result<(String, bool), String> {
+fn cmd_daemon(args: &[String], pretty: bool) -> Result<(String, bool), CliError> {
     if args.len() > 1 {
-        return Err(format!("Unknown daemon argument: {}", args[1]));
+        return Err(format!("Unknown daemon argument: {}", args[1]).into());
     }
     let action = args.first().map(|s| s.as_str()).unwrap_or("status");
     match action {
@@ -2189,7 +2296,8 @@ fn cmd_daemon(args: &[String], pretty: bool) -> Result<(String, bool), String> {
         }
         other => Err(format!(
             "Unknown daemon action: {other} (use status|start|stop|restart|log)"
-        )),
+        )
+        .into()),
     }
 }
 
@@ -2218,10 +2326,10 @@ fn main() -> ExitCode {
     let sub = rest[0].as_str();
     let args = &rest[1..];
 
-    let result: Result<(String, bool), String> = match sub {
+    let result: Result<(String, bool), CliError> = match sub {
         "status" => {
             if let Some(extra) = args.first() {
-                Err(format!("Unknown status flag: {extra}"))
+                Err(format!("Unknown status flag: {extra}").into())
             } else {
                 rpc_call("status", "{}", pretty, true, 30)
             }
@@ -2236,7 +2344,7 @@ fn main() -> ExitCode {
         "exec" => cmd_exec(args, pretty),
         "api" => cmd_api(args),
         "daemon" => cmd_daemon(args, pretty),
-        other => Err(format!("Unknown command: {other} (run `serval --help`)")),
+        other => Err(format!("Unknown command: {other} (run `serval --help`)").into()),
     };
 
     match result {
@@ -2248,8 +2356,8 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
-        Err(msg) => {
-            print_err_json(&msg, pretty);
+        Err(err) => {
+            print_err_json(&err, pretty);
             ExitCode::FAILURE
         }
     }
@@ -2257,6 +2365,111 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, Read, Write};
+
+    fn tcp_pair() -> (std::net::TcpStream, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+
+    fn request_line() -> String {
+        "{\"id\":1,\"cmd\":\"do\",\"pretty\":false,\"args\":{}}\n".to_string()
+    }
+
+    fn assert_error(err: &super::CliError, code: &str, retryable: bool, fix: bool) {
+        assert_eq!(err.code, code, "{}", err.message);
+        assert_eq!(err.retryable, retryable);
+        assert_eq!(err.fix.is_some_and(|f| f.contains("serval inspect")), fix);
+    }
+
+    #[test]
+    fn client_error_json_carries_error_detail() {
+        assert_eq!(
+            super::CliError::from("bad flag").to_json(),
+            r#"{"ok":false,"error":"bad flag","errorDetail":{"code":"CLI_ERROR","message":"bad flag","retryable":false}}"#
+        );
+        let sent = super::CliError::new("DAEMON_TIMEOUT", "t".into(), false, Some("f"));
+        assert_eq!(
+            sent.to_json(),
+            r#"{"ok":false,"error":"t","errorDetail":{"code":"DAEMON_TIMEOUT","message":"t","retryable":false,"fix":"f"}}"#
+        );
+    }
+
+    #[test]
+    fn max_line_bytes_matches_daemon() {
+        let daemon = include_str!("../daemon/serval_daemon.py");
+        let expr = daemon
+            .lines()
+            .find_map(|l| l.strip_prefix("MAX_LINE_BYTES = "))
+            .expect("MAX_LINE_BYTES in daemon");
+        let value: usize = expr.split('*').map(|n| n.trim().parse::<usize>().unwrap()).product();
+        assert_eq!(value, super::MAX_LINE_BYTES);
+    }
+
+    #[test]
+    fn missing_daemon_is_daemon_not_running() {
+        std::env::set_var("SERVAL_SOCKET", std::env::temp_dir().join("serval-test-missing.sock"));
+        let err = super::rpc_call("ping", "{}", false, false, 1).unwrap_err();
+        assert_error(&err, "DAEMON_NOT_RUNNING", true, false);
+    }
+
+    #[test]
+    fn oversize_request_is_rejected_before_sending() {
+        let (client, mut server) = tcp_pair();
+        client.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+        let peer = std::thread::spawn(move || {
+            let mut received = Vec::new();
+            let _ = server.read_to_end(&mut received);
+            received.len()
+        });
+        let line = format!("{}\n", "x".repeat(super::MAX_LINE_BYTES + 1));
+        let err = super::exchange(client, &line, false).unwrap_err();
+        assert_eq!(peer.join().unwrap(), 0);
+        assert_error(&err, "PAYLOAD_TOO_LARGE", false, false);
+    }
+
+    #[test]
+    fn read_timeout_after_send_is_daemon_timeout() {
+        let (client, _server) = tcp_pair();
+        client.set_read_timeout(Some(std::time::Duration::from_millis(100))).unwrap();
+        let err = super::exchange(client, &request_line(), false).unwrap_err();
+        assert_error(&err, "DAEMON_TIMEOUT", false, true);
+    }
+
+    #[test]
+    fn close_after_send_is_daemon_disconnected() {
+        let (client, server) = tcp_pair();
+        let peer = std::thread::spawn(move || {
+            let mut line = String::new();
+            std::io::BufReader::new(server).read_line(&mut line).unwrap();
+        });
+        let err = super::exchange(client, &request_line(), false).unwrap_err();
+        peer.join().unwrap();
+        assert_error(&err, "DAEMON_DISCONNECTED", false, true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_failure_returns_daemon_reply_when_one_arrived() {
+        let (client, mut server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let reply = "{\"id\":null,\"ok\":false,\"error\":\"too big\",\"errorDetail\":{\"code\":\"PAYLOAD_TOO_LARGE\",\"message\":\"too big\",\"retryable\":false}}\n";
+        server.write_all(reply.as_bytes()).unwrap();
+        drop(server);
+        let (resp, ok) = super::exchange(client, &request_line(), false).map_err(|e| e.message).unwrap();
+        assert_eq!(resp, reply);
+        assert!(!ok);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_failure_without_reply_is_connection_failed() {
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(server);
+        let err = super::exchange(client, &request_line(), false).unwrap_err();
+        assert_error(&err, "DAEMON_CONNECTION_FAILED", false, false);
+    }
     #[test]
     fn global_flags_stop_at_subcommand() {
         let args: Vec<String> = ["-p", "exec", "--code", "-p"].iter().map(|s| s.to_string()).collect();
