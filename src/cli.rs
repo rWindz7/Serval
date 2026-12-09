@@ -41,7 +41,7 @@ fn parse_number(raw: &str, flag: &str) -> Result<String, String> {
         .parse()
         .map_err(|_| format!("Invalid number for {flag}: {raw}"))?;
     if !v.is_finite() {
-        return Err(format!("Non-finite number for {flag}: {raw}").into());
+        return Err(format!("Non-finite number for {flag}: {raw}"));
     }
     let normalized = if v == 0.0 { 0.0 } else { v };
     Ok(format!("{normalized}"))
@@ -67,7 +67,6 @@ const MAX_DIM: Flag = Flag(&["--max-dim"], Field::U32("max_dim"));
 const QUALITY: Flag = Flag(&["--quality"], Field::U32("quality"));
 const FRAMES: Flag = Flag(&["--frames"], Field::Frames);
 
-const DOCTOR: &[Flag] = &[Flag(&["--no-probe"], Field::True(&["no_probe"]))];
 const INSPECT: &[Flag] = &[
     Flag(&["--window"], Field::Num("window")),
     Flag(&["--max-clips"], Field::Usize("max_clips")),
@@ -162,15 +161,6 @@ pub fn rpc(cmd: &str, args_json: &str, timeout_secs: u64) -> Result<Output, CliE
     rpc_call(cmd, args_json, true, timeout_secs).map(Output::Json)
 }
 
-fn cmd_doctor(args: &[String]) -> Result<Output, CliError> {
-    let flags = parse_flags("doctor", args, DOCTOR)?;
-    Ok(run_doctor(flags.has("no_probe")))
-}
-
-fn cmd_inspect(args: &[String]) -> Result<Output, CliError> {
-    rpc("inspect", &parse_flags("inspect", args, INSPECT)?.build(), 60)
-}
-
 fn cmd_audit(args: &[String]) -> Result<Output, CliError> {
     let fields = parse_flags("audit", args, AUDIT)?;
     let history = fields.get("history").and_then(|n| n.parse::<usize>().ok());
@@ -222,14 +212,6 @@ fn cmd_do(args: &[String]) -> Result<Output, CliError> {
         "{{\"ops\":{single_line},\"dry_run\":{dry_run},\"snapshot\":{snapshot},\"stop_on_error\":{stop_on_error}}}"
     );
     rpc("do", &payload, 300)
-}
-
-fn cmd_frame(args: &[String]) -> Result<Output, CliError> {
-    rpc("frame", &parse_flags("frame", args, FRAME)?.build(), 120)
-}
-
-fn cmd_thumbs(args: &[String]) -> Result<Output, CliError> {
-    rpc("thumbs", &parse_flags("thumbs", args, THUMBS)?.build(), 120)
 }
 
 fn cmd_diff(args: &[String]) -> Result<Output, CliError> {
@@ -344,15 +326,19 @@ fn cmd_daemon(args: &[String]) -> Result<Output, CliError> {
 
 pub fn run(sub: &str, args: &[String]) -> Result<Output, CliError> {
     match sub {
-        "status" => parse_flags("status", args, &[])
-            .map_err(CliError::from)
-            .and_then(|_| rpc("status", "{}", 30)),
-        "doctor" => cmd_doctor(args),
-        "inspect" => cmd_inspect(args),
+        "status" => {
+            parse_flags("status", args, &[])?;
+            rpc("status", "{}", 30)
+        }
+        "doctor" => {
+            let flags = parse_flags("doctor", args, &[Flag(&["--no-probe"], Field::True(&["no_probe"]))])?;
+            Ok(run_doctor(flags.has("no_probe")))
+        }
+        "inspect" => rpc("inspect", &parse_flags("inspect", args, INSPECT)?.build(), 60),
         "audit" => cmd_audit(args),
         "do" => cmd_do(args),
-        "frame" => cmd_frame(args),
-        "thumbs" => cmd_thumbs(args),
+        "frame" => rpc("frame", &parse_flags("frame", args, FRAME)?.build(), 120),
+        "thumbs" => rpc("thumbs", &parse_flags("thumbs", args, THUMBS)?.build(), 120),
         "diff" => cmd_diff(args),
         "exec" => cmd_exec(args),
         "api" => cmd_api(args),

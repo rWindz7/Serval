@@ -141,10 +141,9 @@ pub fn run_doctor(no_probe: bool) -> Output {
     let t0 = Instant::now();
     let python = find_python();
     let python_exists = command_exists(&python);
-    let daemon_res = find_daemon_script();
-    let (daemon_path, daemon_exists) = match &daemon_res {
+    let (daemon_path, daemon_exists) = match find_daemon_script() {
         Ok(p) => (p.display().to_string(), true),
-        Err(e) => (e.clone(), false),
+        Err(e) => (e, false),
     };
 
     let api_stub = api_search::stub_sources(Some(api_search::Stub::Resolve))
