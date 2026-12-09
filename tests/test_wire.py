@@ -4,6 +4,7 @@ import json
 import os
 import select
 import subprocess
+import sys
 import time
 
 from serval_harness import BIN, run_cli, open_raw_conn, raw_socket_send, Serval
@@ -14,6 +15,20 @@ def expect_error(s, args, code, retryable, fix_has="", stdin=None):
     ed = res["errorDetail"]
     assert res["ok"] is False and ed["code"] == code and ed["retryable"] is retryable, (args[:2], res)
     assert ed["message"] == res["error"] and fix_has in ed.get("fix", ""), (args[:2], res)
+
+
+def raw_request(s, req):
+    if sys.platform == "win32":
+        with open(s.env["SERVAL_SOCKET"], "r", encoding="utf-8") as fh:
+            req = {**req, "token": json.load(fh)["token"]}
+    return json.loads(raw_socket_send(s.env["SERVAL_SOCKET"], (json.dumps(req) + "\n").encode("utf-8")).decode("utf-8"))
+
+
+def test_unknown_command_rejected_without_resolve():
+    with Serval("mock_baseexc.py", SERVAL_HANDSHAKE_TIMEOUT="2") as s:
+        assert s.call("status")["errorDetail"]["code"] == "RESOLVE_NOT_RUNNING"
+        resp = raw_request(s, {"id": 1, "cmd": "nope"})
+        assert resp["id"] == 1 and resp["ok"] is False and resp["errorDetail"]["code"] == "UNKNOWN_COMMAND", resp
 
 
 def test_param_and_wire_validation():

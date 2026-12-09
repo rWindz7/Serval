@@ -406,12 +406,12 @@ class ServalDaemon:
 
     def _dispatch_resolve(self, cmd: Any, args: Dict[str, Any]) -> Any:
         command = _COMMANDS.get(cmd) if isinstance(cmd, str) else None
-        read_only = command is not None and command.read_only(args)
+        if command is None:
+            raise ServalError(f"Unknown command: {cmd!r}", code="UNKNOWN_COMMAND")
+        read_only = command.read_only(args)
         for attempt in range(2 if read_only else 1):
             resolve = self.session.get()
             try:
-                if command is None:
-                    raise ServalError(f"Unknown command: {cmd!r}", code="UNKNOWN_COMMAND")
                 return command.run(resolve, args)
             except Exception as exc:
                 lost = isinstance(exc, ServalError)
