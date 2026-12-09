@@ -897,7 +897,7 @@ fn command_exists(cmd: &str) -> bool {
     false
 }
 
-fn run_doctor(no_probe: bool, pretty: bool) -> Result<(String, bool), String> {
+fn run_doctor(no_probe: bool) -> Output {
     let t0 = Instant::now();
     let python = find_python();
     let python_exists = command_exists(&python);
@@ -984,8 +984,8 @@ fn run_doctor(no_probe: bool, pretty: bool) -> Result<(String, bool), String> {
     } else {
         let tp = Instant::now();
         let spawn_daemon_if_missing = true;
-        match rpc_call("status", "{}", false, spawn_daemon_if_missing, 10) {
-            Ok((resp, ok)) => {
+        match rpc_call("status", "{}", spawn_daemon_if_missing, 10) {
+            Ok(Reply { body, ok }) => {
                 let ms = tp.elapsed().as_secs_f64() * 1000.0;
                 if !ok {
                     issues.push(
@@ -996,7 +996,7 @@ fn run_doctor(no_probe: bool, pretty: bool) -> Result<(String, bool), String> {
                     "{{\"ok\":{},\"latencyMs\":{:.2},\"response\":{}}}",
                     ok,
                     ms,
-                    resp.trim_end()
+                    body
                 )
             }
             Err(e) => {
@@ -1051,40 +1051,25 @@ fn run_doctor(no_probe: bool, pretty: bool) -> Result<(String, bool), String> {
         probe_json,
         issues_json,
     );
-    let rendered = if pretty {
-        json_codec::pretty_format(&out)?
-    } else {
-        out
-    };
-    Ok((format!("{rendered}\n"), true))
+    Output::json(out)
 }
 
-fn read_audit_history(limit: usize, pretty: bool) -> Result<(String, bool), String> {
+fn read_audit_history(limit: usize) -> Result<Output, String> {
     let path = match audit_log_path() {
         Some(p) => p,
         None => {
-            let out = "{\"ok\":true,\"data\":{\"enabled\":false,\"count\":0,\"entries\":[]}}";
-            let rendered = if pretty {
-                json_codec::pretty_format(out)?
-            } else {
-                out.to_string()
-            };
-            return Ok((format!("{rendered}\n"), true));
+            return Ok(Output::json(
+                "{\"ok\":true,\"data\":{\"enabled\":false,\"count\":0,\"entries\":[]}}".into(),
+            ));
         }
     };
     let text = match fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let out = format!(
+            return Ok(Output::json(format!(
                 "{{\"ok\":true,\"data\":{{\"enabled\":true,\"path\":{},\"count\":0,\"entries\":[]}}}}",
                 json_escape(&path.display().to_string())
-            );
-            let rendered = if pretty {
-                json_codec::pretty_format(&out)?
-            } else {
-                out
-            };
-            return Ok((format!("{rendered}\n"), true));
+            )));
         }
         Err(e) => {
             return Err(format!("Failed to read audit log {}: {e}", path.display()));
@@ -1118,12 +1103,7 @@ fn read_audit_history(limit: usize, pretty: bool) -> Result<(String, bool), Stri
         skipped_field,
         tail.join(",")
     );
-    let rendered = if pretty {
-        json_codec::pretty_format(&out)?
-    } else {
-        out
-    };
-    Ok((format!("{rendered}\n"), true))
+    Ok(Output::json(out))
 }
 
 fn find_daemon_script() -> Result<PathBuf, String> {
@@ -1611,14 +1591,14 @@ fn cleanup_stopped_daemon_files(sock: &Path, pid_file: &Path, expected_pid: i32)
     }
 }
 
-fn stop_daemon(pretty: bool) -> Result<(String, bool), CliError> {
+fn stop_daemon() -> Result<Output, CliError> {
     let sock = socket_path();
     let pid_file = pid_path();
     let pid_from_file = read_pid_file(&pid_file);
 
-    match rpc_call("shutdown", "{}", pretty, false, 5) {
-        Ok((resp, ok)) => {
-            let pid = json_codec::inspect_rpc_response(&resp)
+    match rpc_call("shutdown", "{}", false, 5) {
+        Ok(reply) => {
+            let pid = json_codec::inspect_rpc_response(&reply.body)
                 .ok()
                 .and_then(|s| s.data_pid)
                 .or(pid_from_file);
@@ -1634,7 +1614,7 @@ fn stop_daemon(pretty: bool) -> Result<(String, bool), CliError> {
                 }
                 cleanup_stopped_daemon_files(&sock, &pid_file, p);
             }
-            Ok((resp, ok))
+            Ok(Output::Json(reply))
         }
         Err(rpc_err) => {
             if let Some(p) = pid_from_file {
@@ -1642,15 +1622,9 @@ fn stop_daemon(pretty: bool) -> Result<(String, bool), CliError> {
                     terminate_process(p);
                     if wait_for_exit(p, Duration::from_secs(3)) || !is_serval_daemon_process(p) {
                         cleanup_stopped_daemon_files(&sock, &pid_file, p);
-                        let out = format!(
+                        return Ok(Output::json(format!(
                             "{{\"ok\":true,\"data\":{{\"stopping\":true,\"pid\":{p},\"escalated\":\"SIGTERM\",\"exited\":true}}}}"
-                        );
-                        let rendered = if pretty {
-                            json_codec::pretty_format(&out)?
-                        } else {
-                            out
-                        };
-                        return Ok((format!("{rendered}\n"), true));
+                        )));
                     }
                     return Err(format!(
                         "Serval daemon (pid {p}) did not exit after terminate (RPC error: {rpc_err})"
@@ -1664,14 +1638,14 @@ fn stop_daemon(pretty: bool) -> Result<(String, bool), CliError> {
     }
 }
 
-fn restart_daemon(pretty: bool) -> Result<(String, bool), CliError> {
+fn restart_daemon() -> Result<Output, CliError> {
     let sock = socket_path();
     let pid_file = pid_path();
     let pid_from_file = read_pid_file(&pid_file);
     let has_running =
         connect_endpoint(&sock).is_ok() || pid_from_file.is_some_and(is_serval_daemon_process);
     if has_running {
-        if let Err(e) = stop_daemon(false) {
+        if let Err(e) = stop_daemon() {
             if connect_endpoint(&sock).is_ok()
                 || read_pid_file(&pid_file).is_some_and(is_serval_daemon_process)
             {
@@ -1681,16 +1655,15 @@ fn restart_daemon(pretty: bool) -> Result<(String, bool), CliError> {
     } else if let Some(stale_pid) = pid_from_file {
         cleanup_stopped_daemon_files(&sock, &pid_file, stale_pid);
     }
-    rpc_call("ping", "{}", pretty, true, 10)
+    rpc_call("ping", "{}", true, 10).map(Output::Json)
 }
 
 fn rpc_call(
     cmd: &str,
     args_json: &str,
-    pretty: bool,
     auto_spawn: bool,
     timeout_secs: u64,
-) -> Result<(String, bool), CliError> {
+) -> Result<Reply, CliError> {
     let ClientConn { stream, token } = connect_or_spawn(auto_spawn)?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout_secs)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -1700,20 +1673,15 @@ fn rpc_call(
         None => String::new(),
     };
     let line = format!(
-        "{{\"id\":1,\"cmd\":{},\"pretty\":{},\"args\":{}{}}}\n",
+        "{{\"id\":1,\"cmd\":{},\"args\":{}{}}}\n",
         json_escape(cmd),
-        if pretty { "true" } else { "false" },
         args_json,
         token_field
     );
-    exchange(stream, &line, pretty)
+    exchange(stream, &line)
 }
 
-fn exchange<S: Read + Write>(
-    mut stream: S,
-    line: &str,
-    pretty: bool,
-) -> Result<(String, bool), CliError> {
+fn exchange<S: Read + Write>(mut stream: S, line: &str) -> Result<Reply, CliError> {
     if line.trim_end_matches('\n').len() > MAX_LINE_BYTES {
         return Err(CliError::new(
             "PAYLOAD_TOO_LARGE",
@@ -1726,7 +1694,7 @@ fn exchange<S: Read + Write>(
         let mut resp = String::new();
         let _ = BufReader::new(stream).read_line(&mut resp);
         if let Ok(summary) = json_codec::inspect_rpc_response(&resp) {
-            return Ok((resp, summary.ok == Some(true)));
+            return Ok(Reply::new(resp, summary.ok == Some(true)));
         }
         return Err(CliError::new(
             "DAEMON_CONNECTION_FAILED",
@@ -1746,21 +1714,16 @@ fn exchange<S: Read + Write>(
         sent(code, format!("Socket read failed: {e}"))
     };
     let closed = || sent("DAEMON_DISCONNECTED", "Daemon closed connection without replying".into());
-    let mut reader = BufReader::new(stream);
     let mut resp = String::new();
-    if pretty {
-        reader.read_to_string(&mut resp).map_err(read_failed)?;
-    } else {
-        reader.read_line(&mut resp).map_err(read_failed)?;
-        if resp.is_empty() {
-            return Err(closed());
-        }
-        if !resp.ends_with('\n') {
-            return Err(sent(
-                "DAEMON_DISCONNECTED",
-                "Truncated response from daemon (missing trailing newline)".into(),
-            ));
-        }
+    BufReader::new(stream).read_line(&mut resp).map_err(read_failed)?;
+    if resp.is_empty() {
+        return Err(closed());
+    }
+    if !resp.ends_with('\n') {
+        return Err(sent(
+            "DAEMON_DISCONNECTED",
+            "Truncated response from daemon (missing trailing newline)".into(),
+        ));
     }
     if resp.trim().is_empty() {
         return Err(closed());
@@ -1772,7 +1735,33 @@ fn exchange<S: Read + Write>(
         )
     })?;
     let ok = summary.ok == Some(true);
-    Ok((resp, ok))
+    Ok(Reply::new(resp, ok))
+}
+
+#[derive(Debug)]
+struct Reply {
+    body: String,
+    ok: bool,
+}
+
+impl Reply {
+    fn new(mut line: String, ok: bool) -> Self {
+        if line.ends_with('\n') {
+            line.pop();
+        }
+        Self { body: line, ok }
+    }
+}
+
+enum Output {
+    Json(Reply),
+    Text(String),
+}
+
+impl Output {
+    fn json(body: String) -> Self {
+        Self::Json(Reply { body, ok: true })
+    }
 }
 
 const SENT_REQUEST_FIX: &str = "The daemon may still be executing this request; for write commands run `serval inspect` to verify state before deciding whether to retry.";
@@ -1826,15 +1815,13 @@ impl std::fmt::Display for CliError {
     }
 }
 
-fn print_err_json(err: &CliError, pretty: bool) {
-    let compact = err.to_json();
-    if pretty {
-        if let Ok(p) = json_codec::pretty_format(&compact) {
-            println!("{p}");
-            return;
-        }
-    }
-    println!("{compact}");
+fn print_json(body: String, pretty: bool) {
+    let body = if pretty {
+        json_codec::pretty_format(&body).unwrap_or(body)
+    } else {
+        body
+    };
+    println!("{body}");
 }
 
 fn print_help() {
@@ -1904,7 +1891,7 @@ fn parse_number(raw: &str, flag: &str) -> Result<String, String> {
     Ok(format!("{normalized}"))
 }
 
-fn cmd_doctor(args: &[String], pretty: bool) -> Result<(String, bool), CliError> {
+fn cmd_doctor(args: &[String]) -> Result<Output, CliError> {
     let mut no_probe = false;
     for a in args {
         match a.as_str() {
@@ -1912,10 +1899,10 @@ fn cmd_doctor(args: &[String], pretty: bool) -> Result<(String, bool), CliError>
             other => return Err(format!("Unknown doctor flag: {other}").into()),
         }
     }
-    Ok(run_doctor(no_probe, pretty)?)
+    Ok(run_doctor(no_probe))
 }
 
-fn cmd_inspect(args: &[String], pretty: bool) -> Result<(String, bool), CliError> {
+fn cmd_inspect(args: &[String]) -> Result<Output, CliError> {
     let mut fields: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -1949,10 +1936,10 @@ fn cmd_inspect(args: &[String], pretty: bool) -> Result<(String, bool), CliError
         }
         i += 1;
     }
-    rpc_call("inspect", &format!("{{{}}}", fields.join(",")), pretty, true, 60)
+    rpc_call("inspect", &format!("{{{}}}", fields.join(",")), true, 60).map(Output::Json)
 }
 
-fn cmd_audit(args: &[String], pretty: bool) -> Result<(String, bool), CliError> {
+fn cmd_audit(args: &[String]) -> Result<Output, CliError> {
     let mut fields: Vec<String> = Vec::new();
     let mut has_timeline = false;
     let mut history_limit: Option<usize> = None;
@@ -1987,13 +1974,13 @@ fn cmd_audit(args: &[String], pretty: bool) -> Result<(String, bool), CliError> 
         return Err("--timeline cannot be combined with --history".into());
     }
     if let Some(n) = history_limit {
-        Ok(read_audit_history(n, pretty)?)
+        Ok(read_audit_history(n)?)
     } else {
-        rpc_call("audit", &format!("{{{}}}", fields.join(",")), pretty, true, 60)
+        rpc_call("audit", &format!("{{{}}}", fields.join(",")), true, 60).map(Output::Json)
     }
 }
 
-fn cmd_do(args: &[String], pretty: bool) -> Result<(String, bool), CliError> {
+fn cmd_do(args: &[String]) -> Result<Output, CliError> {
     let mut ops_raw: Option<String> = None;
     let mut snapshot = false;
     let mut dry_run = false;
@@ -2030,10 +2017,10 @@ fn cmd_do(args: &[String], pretty: bool) -> Result<(String, bool), CliError> {
     let payload = format!(
         "{{\"ops\":{single_line},\"dry_run\":{dry_run},\"snapshot\":{snapshot},\"stop_on_error\":{stop_on_error}}}"
     );
-    rpc_call("do", &payload, pretty, true, 300)
+    rpc_call("do", &payload, true, 300).map(Output::Json)
 }
 
-fn cmd_frame(args: &[String], pretty: bool) -> Result<(String, bool), CliError> {
+fn cmd_frame(args: &[String]) -> Result<Output, CliError> {
     let mut fields: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -2088,10 +2075,10 @@ fn cmd_frame(args: &[String], pretty: bool) -> Result<(String, bool), CliError> 
         }
         i += 1;
     }
-    rpc_call("frame", &format!("{{{}}}", fields.join(",")), pretty, true, 120)
+    rpc_call("frame", &format!("{{{}}}", fields.join(",")), true, 120).map(Output::Json)
 }
 
-fn cmd_thumbs(args: &[String], pretty: bool) -> Result<(String, bool), CliError> {
+fn cmd_thumbs(args: &[String]) -> Result<Output, CliError> {
     let mut fields: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -2133,10 +2120,10 @@ fn cmd_thumbs(args: &[String], pretty: bool) -> Result<(String, bool), CliError>
         }
         i += 1;
     }
-    rpc_call("thumbs", &format!("{{{}}}", fields.join(",")), pretty, true, 120)
+    rpc_call("thumbs", &format!("{{{}}}", fields.join(",")), true, 120).map(Output::Json)
 }
 
-fn cmd_diff(args: &[String], pretty: bool) -> Result<(String, bool), CliError> {
+fn cmd_diff(args: &[String]) -> Result<Output, CliError> {
     let mut fields: Vec<String> = Vec::new();
     let mut has_a = false;
     let mut has_frames = false;
@@ -2193,10 +2180,10 @@ fn cmd_diff(args: &[String], pretty: bool) -> Result<(String, bool), CliError> {
     if !has_frames {
         return Err("diff requires --frames <f1,f2,...>".into());
     }
-    rpc_call("diff", &format!("{{{}}}", fields.join(",")), pretty, true, 180)
+    rpc_call("diff", &format!("{{{}}}", fields.join(",")), true, 180).map(Output::Json)
 }
 
-fn cmd_exec(args: &[String], pretty: bool) -> Result<(String, bool), CliError> {
+fn cmd_exec(args: &[String]) -> Result<Output, CliError> {
     let mut code: Option<String> = None;
     let mut timeout: u64 = 30;
     let mut i = 0;
@@ -2225,10 +2212,10 @@ fn cmd_exec(args: &[String], pretty: bool) -> Result<(String, bool), CliError> {
         None => read_stdin_all()?,
     };
     let payload = format!("{{\"code\":{},\"timeout\":{timeout}}}", json_escape(&src));
-    rpc_call("exec", &payload, pretty, true, timeout.saturating_add(10))
+    rpc_call("exec", &payload, true, timeout.saturating_add(10)).map(Output::Json)
 }
 
-fn cmd_api(args: &[String]) -> Result<(String, bool), CliError> {
+fn cmd_api(args: &[String]) -> Result<Output, CliError> {
     let mut query_parts: Vec<String> = Vec::new();
     let mut class_filter: Option<String> = None;
     let mut stub_filter = "all".to_string();
@@ -2269,24 +2256,24 @@ fn cmd_api(args: &[String]) -> Result<(String, bool), CliError> {
         &stub_filter,
         limit,
     )?;
-    Ok((format!("{out}\n"), true))
+    Ok(Output::Text(format!("{out}\n")))
 }
 
-fn cmd_daemon(args: &[String], pretty: bool) -> Result<(String, bool), CliError> {
+fn cmd_daemon(args: &[String]) -> Result<Output, CliError> {
     if args.len() > 1 {
         return Err(format!("Unknown daemon argument: {}", args[1]).into());
     }
     let action = args.first().map(|s| s.as_str()).unwrap_or("status");
     match action {
-        "status" => rpc_call("ping", "{}", pretty, false, 5),
-        "start" => rpc_call("ping", "{}", pretty, true, 10),
-        "stop" => stop_daemon(pretty),
-        "restart" => restart_daemon(pretty),
+        "status" => rpc_call("ping", "{}", false, 5).map(Output::Json),
+        "start" => rpc_call("ping", "{}", true, 10).map(Output::Json),
+        "stop" => stop_daemon(),
+        "restart" => restart_daemon(),
         "log" => {
             let lp = log_path();
             let content = fs::read_to_string(&lp)
                 .unwrap_or_else(|_| format!("(no log yet at {})\n", lp.display()));
-            Ok((content, true))
+            Ok(Output::Text(content))
         }
         other => Err(format!(
             "Unknown daemon action: {other} (use status|start|stop|restart|log)"
@@ -2320,40 +2307,45 @@ fn main() -> ExitCode {
     let sub = rest[0].as_str();
     let args = &rest[1..];
 
-    let result: Result<(String, bool), CliError> = match sub {
+    let result: Result<Output, CliError> = match sub {
         "status" => {
             if let Some(extra) = args.first() {
                 Err(format!("Unknown status flag: {extra}").into())
             } else {
-                rpc_call("status", "{}", pretty, true, 30)
+                rpc_call("status", "{}", true, 30).map(Output::Json)
             }
         }
-        "doctor" => cmd_doctor(args, pretty),
-        "inspect" => cmd_inspect(args, pretty),
-        "audit" => cmd_audit(args, pretty),
-        "do" => cmd_do(args, pretty),
-        "frame" => cmd_frame(args, pretty),
-        "thumbs" => cmd_thumbs(args, pretty),
-        "diff" => cmd_diff(args, pretty),
-        "exec" => cmd_exec(args, pretty),
+        "doctor" => cmd_doctor(args),
+        "inspect" => cmd_inspect(args),
+        "audit" => cmd_audit(args),
+        "do" => cmd_do(args),
+        "frame" => cmd_frame(args),
+        "thumbs" => cmd_thumbs(args),
+        "diff" => cmd_diff(args),
+        "exec" => cmd_exec(args),
         "api" => cmd_api(args),
-        "daemon" => cmd_daemon(args, pretty),
+        "daemon" => cmd_daemon(args),
         other => Err(format!("Unknown command: {other} (run `serval --help`)").into()),
     };
 
-    match result {
-        Ok((text, ok)) => {
+    let ok = match result {
+        Ok(Output::Text(text)) => {
             print!("{text}");
-            if ok {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            }
+            true
+        }
+        Ok(Output::Json(reply)) => {
+            print_json(reply.body, pretty);
+            reply.ok
         }
         Err(err) => {
-            print_err_json(&err, pretty);
-            ExitCode::FAILURE
+            print_json(err.to_json(), pretty);
+            false
         }
+    };
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 
@@ -2369,7 +2361,7 @@ mod tests {
     }
 
     fn request_line() -> String {
-        "{\"id\":1,\"cmd\":\"do\",\"pretty\":false,\"args\":{}}\n".to_string()
+        "{\"id\":1,\"cmd\":\"do\",\"args\":{}}\n".to_string()
     }
 
     fn assert_error(err: &super::CliError, code: &str, retryable: bool, fix: bool) {
@@ -2405,7 +2397,7 @@ mod tests {
     #[test]
     fn missing_daemon_is_daemon_not_running() {
         std::env::set_var("SERVAL_SOCKET", std::env::temp_dir().join("serval-test-missing.sock"));
-        let err = super::rpc_call("ping", "{}", false, false, 1).unwrap_err();
+        let err = super::rpc_call("ping", "{}", false, 1).unwrap_err();
         assert_error(&err, "DAEMON_NOT_RUNNING", true, false);
     }
 
@@ -2419,7 +2411,7 @@ mod tests {
             received.len()
         });
         let line = format!("{}\n", "x".repeat(super::MAX_LINE_BYTES + 1));
-        let err = super::exchange(client, &line, false).unwrap_err();
+        let err = super::exchange(client, &line).unwrap_err();
         assert_eq!(peer.join().unwrap(), 0);
         assert_error(&err, "PAYLOAD_TOO_LARGE", false, false);
     }
@@ -2428,7 +2420,7 @@ mod tests {
     fn read_timeout_after_send_is_daemon_timeout() {
         let (client, _server) = tcp_pair();
         client.set_read_timeout(Some(std::time::Duration::from_millis(100))).unwrap();
-        let err = super::exchange(client, &request_line(), false).unwrap_err();
+        let err = super::exchange(client, &request_line()).unwrap_err();
         assert_error(&err, "DAEMON_TIMEOUT", false, true);
     }
 
@@ -2439,7 +2431,7 @@ mod tests {
             let mut line = String::new();
             std::io::BufReader::new(server).read_line(&mut line).unwrap();
         });
-        let err = super::exchange(client, &request_line(), false).unwrap_err();
+        let err = super::exchange(client, &request_line()).unwrap_err();
         peer.join().unwrap();
         assert_error(&err, "DAEMON_DISCONNECTED", false, true);
     }
@@ -2451,9 +2443,9 @@ mod tests {
         let reply = "{\"id\":null,\"ok\":false,\"error\":\"too big\",\"errorDetail\":{\"code\":\"PAYLOAD_TOO_LARGE\",\"message\":\"too big\",\"retryable\":false}}\n";
         server.write_all(reply.as_bytes()).unwrap();
         drop(server);
-        let (resp, ok) = super::exchange(client, &request_line(), false).map_err(|e| e.message).unwrap();
-        assert_eq!(resp, reply);
-        assert!(!ok);
+        let reply_out = super::exchange(client, &request_line()).map_err(|e| e.message).unwrap();
+        assert_eq!(reply_out.body, reply.trim_end());
+        assert!(!reply_out.ok);
     }
 
     #[cfg(unix)]
@@ -2461,7 +2453,7 @@ mod tests {
     fn write_failure_without_reply_is_connection_failed() {
         let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
         drop(server);
-        let err = super::exchange(client, &request_line(), false).unwrap_err();
+        let err = super::exchange(client, &request_line()).unwrap_err();
         assert_error(&err, "DAEMON_CONNECTION_FAILED", false, false);
     }
     #[test]
