@@ -19,7 +19,7 @@ from resolve_core import (
     track_label,
     iter_tracks,
 )
-from media_pool import is_still_clip, is_compound_clip, clip_prop, MediaPoolIndex, mpi_frames, mpi_duration_frames
+from media_pool import append_info, is_still_clip, is_compound_clip, clip_prop, MediaPoolIndex, mpi_frames, mpi_duration_frames
 
 
 def _estimate_append_duration_tl(entry: Dict[str, Any], mpi: Any, tl_fps: float) -> float:
@@ -156,11 +156,7 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
                 existing_starts.setdefault((chk_tt, chk_ti), set()).add(int(round(rec_f)))
             plan_cursors[track_key] = rec_end
 
-        info: Dict[str, Any] = {"mediaPoolItem": mpi}
-        for k in ("startFrame", "endFrame", "mediaType", "trackIndex", "recordFrame"):
-            if k in entry and entry[k] is not None:
-                info[k] = entry[k]
-        resolved_infos.append((info, track_key))
+        resolved_infos.append((append_info(mpi, entry), track_key))
         plan.append({
             "index": idx,
             "mediaName": safe(mpi.GetName),

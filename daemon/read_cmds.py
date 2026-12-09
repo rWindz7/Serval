@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import os
 import re
 import shutil
@@ -8,7 +9,7 @@ import subprocess
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
-from media_pool import clip_prop
+from media_pool import clip_prop, iter_folders
 from resolve_core import (
     ALL_TRACK_TYPES,
     ServalError,
@@ -19,7 +20,6 @@ from resolve_core import (
     obj_key,
     resolve_target_items,
     safe,
-    subfolders,
     tc_to_frames,
     tc_to_frames_or_none,
     timeline_fps,
@@ -174,10 +174,7 @@ def _inspect_timeline(tl: Any, proj: Any, *, window_seconds: Any, max_clips: int
 
 def _media_pool_folders(mp: Any) -> List[Dict[str, Any]]:
     folders: List[Dict[str, Any]] = []
-
-    def walk(folder: Any, path: str) -> None:
-        if folder is None or len(folders) >= 40:
-            return
+    for path, folder in itertools.islice(iter_folders(safe(mp.GetRootFolder)), 40):
         fclips = iter_values(safe(folder.GetClipList))
         folders.append({
             "path": path,
@@ -193,10 +190,6 @@ def _media_pool_folders(mp: Any) -> List[Dict[str, Any]]:
                 for c in fclips[:40]
             ],
         })
-        for sub in subfolders(folder):
-            walk(sub, f"{path}/{safe(sub.GetName, '?')}")
-
-    walk(safe(mp.GetRootFolder), "Master")
     return folders
 
 

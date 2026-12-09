@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import collections
-import concurrent.futures
 import hashlib
 import io
 import json
@@ -9,23 +8,11 @@ import sys
 import threading
 import time
 import traceback
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from resolve_core import ServalError, StaleHandleError, safe
 from audit_log import append_audit_log
-
-
-def run_in_daemon_thread(fn: Callable[[], Any]) -> "concurrent.futures.Future[Any]":
-    future: "concurrent.futures.Future[Any]" = concurrent.futures.Future()
-
-    def _run() -> None:
-        try:
-            future.set_result(fn())
-        except BaseException as exc:
-            future.set_exception(exc)
-
-    threading.Thread(target=_run, daemon=True).start()
-    return future
+from timed_call import call_with_timeout
 
 
 class _ThreadLocalStream:
@@ -120,8 +107,7 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
             stderr_proxy.set_target(prev_err)
         return None
 
-    script = run_in_daemon_thread(_run)
-    concurrent.futures.wait([script], timeout=timeout)
+    script = call_with_timeout(_run, timeout)
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
 
     def audit(ok: bool, timed_out: bool) -> Optional[str]:

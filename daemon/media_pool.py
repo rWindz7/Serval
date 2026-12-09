@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from resolve_core import ServalError, iter_values, safe, subfolders, tc_to_frames_or_none
 
@@ -106,19 +106,25 @@ def clip_prop(mpi: Any, key: str) -> Any:
     return safe(lambda: mpi.GetClipProperty(key))
 
 
-def _walk_media_pool(mp: Any) -> List[Tuple[str, Any, Any]]:
-    out: List[Tuple[str, Any, Any]] = []
+def iter_folders(folder: Any, path: str = "Master") -> Iterator[Tuple[str, Any]]:
+    if folder is None:
+        return
+    yield path, folder
+    for sub in subfolders(folder):
+        yield from iter_folders(sub, f"{path}/{safe(sub.GetName, '?')}")
 
-    def walk(folder: Any, path: str) -> None:
-        if folder is None:
-            return
-        for clip in iter_values(safe(folder.GetClipList)):
-            out.append((path, folder, clip))
-        for sub in subfolders(folder):
-            walk(sub, f"{path}/{safe(sub.GetName, '?')}")
 
-    walk(safe(mp.GetRootFolder), "Master")
-    return out
+def iter_clips(root: Any) -> Iterator[Any]:
+    for _, folder in iter_folders(root):
+        yield from iter_values(safe(folder.GetClipList))
+
+
+def append_info(mpi: Any, entry: Dict[str, Any]) -> Dict[str, Any]:
+    info: Dict[str, Any] = {"mediaPoolItem": mpi}
+    for k in ("startFrame", "endFrame", "mediaType", "trackIndex", "recordFrame"):
+        if entry.get(k) is not None:
+            info[k] = entry[k]
+    return info
 
 
 class MediaPoolIndex:
@@ -126,7 +132,7 @@ class MediaPoolIndex:
         self.by_id: Dict[str, Any] = {}
         self.by_name: Dict[str, List[Any]] = {}
         self.by_path: Dict[str, Any] = {}
-        for _fpath, _folder, clip in _walk_media_pool(mp):
+        for clip in iter_clips(safe(mp.GetRootFolder)):
             uid = safe(clip.GetUniqueId)
             name = safe(clip.GetName)
             fpath = clip_prop(clip, "File Path")

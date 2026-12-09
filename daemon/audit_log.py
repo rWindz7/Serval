@@ -5,12 +5,7 @@ import os
 import sys
 from typing import Any, Dict, Optional
 
-if sys.platform == "win32":
-    import msvcrt
-    fcntl = None
-else:
-    import fcntl
-    msvcrt = None
+from file_lock import acquire_lock, release_lock
 
 
 AUDIT_ROTATE_BYTES = 10 * 1024 * 1024
@@ -29,22 +24,6 @@ def _audit_log_path() -> Optional[str]:
         return os.path.join(state_home, "serval", "audit.jsonl")
     state_home = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
     return os.path.join(state_home, "serval", "audit.jsonl")
-
-
-def _lock_fd(fd: int) -> None:
-    if fcntl is not None:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-    elif msvcrt is not None:
-        os.lseek(fd, 0, os.SEEK_SET)
-        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-
-
-def _unlock_fd(fd: int) -> None:
-    if fcntl is not None:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-    elif msvcrt is not None:
-        os.lseek(fd, 0, os.SEEK_SET)
-        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -73,9 +52,7 @@ def append_audit_log(entry: Dict[str, Any]) -> Optional[str]:
                     os.chmod(parent, 0o700)
                 except OSError:
                     pass
-        lock_path = f"{path}.lock"
-        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-        _lock_fd(lock_fd)
+        lock_fd = acquire_lock(f"{path}.lock")
         rotating = f"{path}.rotating"
         try:
             if os.path.exists(rotating) or (os.path.isfile(path) and os.path.getsize(path) >= AUDIT_ROTATE_BYTES):
@@ -96,13 +73,5 @@ def append_audit_log(entry: Dict[str, Any]) -> Optional[str]:
     except (OSError, TypeError, ValueError) as exc:
         return f"{type(exc).__name__}: {exc}"
     finally:
-        if lock_fd is not None:
-            try:
-                _unlock_fd(lock_fd)
-            except OSError:
-                pass
-            try:
-                os.close(lock_fd)
-            except OSError:
-                pass
+        release_lock(lock_fd)
     return rotate_error

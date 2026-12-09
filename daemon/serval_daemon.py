@@ -16,13 +16,6 @@ import tempfile
 import time
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
-if sys.platform == "win32":
-    import msvcrt
-    fcntl = None
-else:
-    import fcntl
-    msvcrt = None
-
 _DAEMON_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DAEMON_DIR not in sys.path:
     sys.path.insert(0, _DAEMON_DIR)
@@ -31,7 +24,9 @@ import do_cmd  # noqa: E402
 import exec_sandbox  # noqa: E402
 import read_cmds  # noqa: E402
 import wf_conform  # noqa: E402
+from file_lock import acquire_lock, release_lock  # noqa: E402
 from resolve_core import ServalError  # noqa: E402
+from timed_call import call_with_timeout  # noqa: E402
 
 
 MAX_LINE_BYTES = 8 * 1024 * 1024
@@ -40,12 +35,6 @@ MAX_LAN_PROBE_IPS = 4
 
 def _reject_json_constant(name: str) -> Any:
     raise ValueError(f"non-finite number {name} is not valid JSON")
-
-
-def _call_with_timeout(fn: Callable[[], Any], timeout: float) -> "concurrent.futures.Future[Any]":
-    call = exec_sandbox.run_in_daemon_thread(fn)
-    concurrent.futures.wait([call], timeout=timeout)
-    return call
 
 
 _IFACE_HEADER_RE = re.compile(r"^([A-Za-z0-9_.:-]+):\s+flags=\d+<([^>]*)>")
@@ -193,7 +182,7 @@ class ResolveSession:
 
     @classmethod
     def _check_liveness(cls, handle: Any, *, timeout: float = 5.0) -> bool:
-        probe = _call_with_timeout(lambda: cls._probe_liveness_sync(handle), timeout=timeout)
+        probe = call_with_timeout(lambda: cls._probe_liveness_sync(handle), timeout=timeout)
         if not probe.done():
             raise ServalError(
                 "Timed out checking DaVinci Resolve liveness (ProjectManager RPC hung; instance may have a modal dialog).",
@@ -216,7 +205,7 @@ class ResolveSession:
                 return None
             return call.result()
 
-        local_call = _call_with_timeout(lambda: dvr.scriptapp("Resolve"), timeout=handshake_timeout)
+        local_call = call_with_timeout(lambda: dvr.scriptapp("Resolve"), timeout=handshake_timeout)
         if not local_call.done():
             raise ServalError(
                 "Timed out connecting to DaVinci Resolve (scriptapp hung).",
@@ -232,12 +221,12 @@ class ResolveSession:
         if not self._mock_module and sys.platform == "darwin":
             lan_timeout = min(2.0, handshake_timeout)
             for ip in _parse_local_ipv4s(primary_only=True):
-                h = _settled_value(_call_with_timeout(lambda addr=ip: dvr.scriptapp("Resolve", addr), timeout=lan_timeout))
+                h = _settled_value(call_with_timeout(lambda addr=ip: dvr.scriptapp("Resolve", addr), timeout=lan_timeout))
                 if h is not None:
                     return h
             pinghosts = getattr(dvr, "pinghosts", None)
             if callable(pinghosts):
-                hosts = _settled_value(_call_with_timeout(lambda: pinghosts(""), timeout=lan_timeout))
+                hosts = _settled_value(call_with_timeout(lambda: pinghosts(""), timeout=lan_timeout))
                 if isinstance(hosts, dict):
                     local_ips, local_names = _local_host_identities()
                     for key, info in hosts.items():
@@ -253,7 +242,7 @@ class ResolveSession:
                         if host_label and host_label not in local_names and host_label != ip and not ip.startswith("127."):
                             if host_label.split(".")[0] not in local_names:
                                 continue
-                        h = _settled_value(_call_with_timeout(lambda addr=ip: dvr.scriptapp("Resolve", addr), timeout=lan_timeout))
+                        h = _settled_value(call_with_timeout(lambda addr=ip: dvr.scriptapp("Resolve", addr), timeout=lan_timeout))
                         if h is not None:
                             return h
 
@@ -484,30 +473,7 @@ class ServalDaemon:
         parent = os.path.dirname(self.lock_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-        if fcntl is not None:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        elif msvcrt is not None:
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-        return fd
-
-    @staticmethod
-    def _release_lock(fd: Optional[int]) -> None:
-        if fd is None:
-            return
-        try:
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            elif msvcrt is not None:
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        except OSError:
-            pass
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        return acquire_lock(self.lock_path)
 
     def _bind(self) -> socket.socket:
         family = socket.AF_INET if sys.platform == "win32" else socket.AF_UNIX
@@ -588,7 +554,7 @@ class ServalDaemon:
                     pass
             srv = self._bind()
         finally:
-            self._release_lock(lock_fd)
+            release_lock(lock_fd)
 
         def _on_signal(_signum: int, _frame: Any) -> None:
             self.should_stop = True
@@ -623,7 +589,7 @@ class ServalDaemon:
                 cleanup_lock = self._acquire_lock()
                 self._remove_owned_endpoint()
             finally:
-                self._release_lock(cleanup_lock)
+                release_lock(cleanup_lock)
 
     def _handle_conn(self, conn: socket.socket) -> None:
         conn_timeout = max(0.05, float(os.environ.get("SERVAL_CONN_TIMEOUT", "30.0")))

@@ -20,10 +20,10 @@ from resolve_core import (
     require_list,
     resolve_target_items,
     safe,
-    subfolders,
     as_current_timeline,
     timeline_items,
 )
+from media_pool import append_info, iter_clips
 from read_cmds import cmd_frame, cmd_thumbs
 from exec_sandbox import cmd_exec
 
@@ -56,21 +56,11 @@ def _page_guard(resolve: Any, required_page: Optional[str]) -> Iterator[bool]:
 def _find_media_pool_items(mp: Any, names: Optional[List[str]] = None, ids: Optional[List[str]] = None) -> List[Any]:
     wanted_names = set(names or [])
     wanted_ids = set(ids or [])
-    found: List[Any] = []
-
-    def walk(folder: Any) -> None:
-        if folder is None:
-            return
-        for clip in iter_values(safe(folder.GetClipList)):
-            cname = safe(clip.GetName)
-            cid = safe(clip.GetUniqueId)
-            if (wanted_names and cname in wanted_names) or (wanted_ids and cid in wanted_ids):
-                found.append(clip)
-        for sub in subfolders(folder):
-            walk(sub)
-
-    walk(mp.GetRootFolder())
-    return found
+    return [
+        clip
+        for clip in iter_clips(mp.GetRootFolder())
+        if (wanted_names and safe(clip.GetName) in wanted_names) or (wanted_ids and safe(clip.GetUniqueId) in wanted_ids)
+    ]
 
 
 def _apply_to_items(
@@ -437,11 +427,7 @@ def _op_append_clips(resolve: Any, spec: Dict[str, Any]) -> Any:
         )
         if not matches:
             raise ServalError(f"MediaPoolItem not found: {entry!r}", code="TARGET_NOT_FOUND")
-        info: Dict[str, Any] = {"mediaPoolItem": matches[0]}
-        for k in ("startFrame", "endFrame", "mediaType", "trackIndex", "recordFrame"):
-            if k in entry and entry[k] is not None:
-                info[k] = entry[k]
-        clip_infos.append(info)
+        clip_infos.append(append_info(matches[0], entry))
 
     target_tl_name = spec.get("timeline")
     if target_tl_name:
