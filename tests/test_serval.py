@@ -131,19 +131,6 @@ class Serval:
             return [e for e in map(json.loads, filter(str.strip, fh)) if e["cmd"] == "do"]
 
 
-def test_op_dispatch_table():
-    import ops
-
-    workflow_ops = set(ops._WORKFLOW_HANDLERS)
-    standard_ops = set(ops._STANDARD_HANDLERS)
-    assert not workflow_ops & standard_ops, f"ops dispatched twice: {sorted(workflow_ops & standard_ops)}"
-    known = set(ops.KNOWN_OPS)
-    assert len(known) == len(ops.KNOWN_OPS), "KNOWN_OPS has duplicates"
-    dispatched = workflow_ops | standard_ops
-    assert known - dispatched == set(), f"KNOWN_OPS without handler: {sorted(known - dispatched)}"
-    assert dispatched - known == set(), f"handlers missing from KNOWN_OPS: {sorted(dispatched - known)}"
-
-
 def test_skill_sync_and_tc_math():
     root_skill = os.path.join(ROOT, "SKILL.md")
     pkg_skill = os.path.join(ROOT, "skills", "serval", "SKILL.md")
