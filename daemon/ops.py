@@ -38,6 +38,8 @@ from resolve_core import (
     _iter_values,
     _obj_key,
     _require,
+    _require_list,
+    _require_object,
     _resolve_target_items,
     _safe,
     _subfolders,
@@ -794,12 +796,6 @@ def _check_import_media(op: str, spec: Dict[str, Any]) -> None:
         raise ServalError("import_media requires non-empty 'paths'", code="INVALID_PARAMS")
 
 
-def _check_append_clips(op: str, spec: Dict[str, Any]) -> None:
-    clips = spec.get("clips")
-    if not isinstance(clips, list) or not clips:
-        raise ServalError("append_clips requires non-empty 'clips' list", code="INVALID_PARAMS")
-
-
 def _check_trim(op: str, spec: Dict[str, Any]) -> None:
     if spec.get("end") is not None and spec.get("duration") is not None:
         raise ServalError(
@@ -1532,12 +1528,7 @@ def cmd_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     for idx, spec in enumerate(ops):
         t0 = time.perf_counter()
         try:
-            if not isinstance(spec, dict):
-                raise ServalError(
-                    f"Operation #{idx} must be a JSON object",
-                    code="INVALID_PARAMS",
-                )
-            res = _exec_single_op(resolve, spec, dry_run=dry_run)
+            res = _exec_single_op(resolve, _require_object(spec, f"Operation #{idx}"), dry_run=dry_run)
             results.append({
                 "index": idx,
                 "op": spec.get("op"),
@@ -1774,7 +1765,7 @@ OPS: Dict[str, Op] = {
     "import_timeline": Op(_op_import_timeline, required=_PATH),
     "import_media": Op(_op_import_media, check=_check_import_media),
     "create_bin": Op(_op_create_bin, required=_NAME),
-    "append_clips": Op(_op_append_clips, check=_check_append_clips),
+    "append_clips": Op(_op_append_clips, check=lambda op, spec: _require_list(spec, "clips", op)),
     "add_track": Op(_op_add_track),
     "delete_track": Op(_op_delete_track, required=_TRACK_ID, numeric={"trackIndex": int}),
     "set_track_name": Op(

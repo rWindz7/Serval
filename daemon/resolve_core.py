@@ -78,6 +78,19 @@ def _require(
     return val
 
 
+def _require_list(spec: Dict[str, Any], key: str, op: str) -> List[Any]:
+    val = spec.get(key)
+    if not isinstance(val, list) or not val:
+        raise ServalError(f"{op} requires non-empty {key!r} list", code="INVALID_PARAMS")
+    return val
+
+
+def _require_object(val: Any, label: str) -> Dict[str, Any]:
+    if not isinstance(val, dict):
+        raise ServalError(f"{label} must be a JSON object", code="INVALID_PARAMS")
+    return val
+
+
 def _safe(fn: Callable[[], Any], default: Any = None) -> Any:
     try:
         return fn()

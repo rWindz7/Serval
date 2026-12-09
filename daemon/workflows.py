@@ -16,6 +16,8 @@ from resolve_core import (
     _iter_values,
     _parse_fps,
     _require,
+    _require_list,
+    _require_object,
     _resolve_target_items,
     _safe,
     _subfolders,
@@ -121,6 +123,10 @@ def _is_transition_item(it: Any) -> bool:
     return _safe(it.GetMediaPoolItem) is None
 
 
+def _clip_prop(mpi: Any, key: str) -> Any:
+    return _safe(lambda: mpi.GetClipProperty(key))
+
+
 def _walk_media_pool(mp: Any) -> List[Tuple[str, Any, Any]]:
     out: List[Tuple[str, Any, Any]] = []
 
@@ -136,60 +142,76 @@ def _walk_media_pool(mp: Any) -> List[Tuple[str, Any, Any]]:
     return out
 
 
-def _index_media_pool(mp: Any) -> Tuple[Dict[str, Any], Dict[str, List[Any]], Dict[str, Any]]:
-    by_id: Dict[str, Any] = {}
-    by_name: Dict[str, List[Any]] = {}
-    by_path: Dict[str, Any] = {}
-    for _fpath, _folder, clip in _walk_media_pool(mp):
-        uid = _safe(clip.GetUniqueId)
-        name = _safe(clip.GetName)
-        fpath = _safe(lambda c=clip: c.GetClipProperty("File Path"))
-        if uid:
-            by_id[str(uid)] = clip
-        if name:
-            by_name.setdefault(str(name), []).append(clip)
-        if isinstance(fpath, str) and fpath:
-            by_path[os.path.realpath(fpath)] = clip
-            by_path[fpath] = clip
-    return by_id, by_name, by_path
+class MediaPoolIndex:
+    def __init__(self, mp: Any) -> None:
+        self.by_id: Dict[str, Any] = {}
+        self.by_name: Dict[str, List[Any]] = {}
+        self.by_path: Dict[str, Any] = {}
+        for _fpath, _folder, clip in _walk_media_pool(mp):
+            uid = _safe(clip.GetUniqueId)
+            name = _safe(clip.GetName)
+            fpath = _clip_prop(clip, "File Path")
+            if uid:
+                self.by_id[str(uid)] = clip
+            if name:
+                self.by_name.setdefault(str(name), []).append(clip)
+            if isinstance(fpath, str) and fpath:
+                self.by_path[os.path.realpath(fpath)] = clip
+                self.by_path[fpath] = clip
+
+    def find(
+        self,
+        *,
+        media_id: Optional[str] = None,
+        media_name: Optional[str] = None,
+        media_path: Optional[str] = None,
+    ) -> Any:
+        if media_id:
+            if media_id in self.by_id:
+                return self.by_id[media_id]
+            if len(media_id) >= 6:
+                pref = [c for uid, c in self.by_id.items() if uid.startswith(media_id)]
+                if len(pref) == 1:
+                    return pref[0]
+                if len(pref) > 1:
+                    raise ServalError(f"Ambiguous mediaId prefix {media_id!r} ({len(pref)} matches)", code="AMBIGUOUS_TARGET")
+            raise ServalError(f"MediaPoolItem not found by id={media_id!r}", code="TARGET_NOT_FOUND")
+        if media_path:
+            abs_p = os.path.abspath(os.path.expanduser(media_path))
+            real_p = os.path.realpath(abs_p)
+            for key in (media_path, abs_p, real_p):
+                if key in self.by_path:
+                    return self.by_path[key]
+            raise ServalError(f"MediaPoolItem not found by path={media_path!r}", code="TARGET_NOT_FOUND")
+        if media_name:
+            matches = self.by_name.get(media_name, [])
+            if len(matches) == 1:
+                return matches[0]
+            if len(matches) > 1:
+                raise ServalError(
+                    f"Ambiguous MediaPoolItem name={media_name!r} ({len(matches)} matches); use mediaId or mediaPath",
+                    code="AMBIGUOUS_TARGET",
+                )
+            raise ServalError(f"MediaPoolItem not found by name={media_name!r}", code="TARGET_NOT_FOUND")
+        raise ServalError("Specify mediaId, mediaPath, or mediaName", code="INVALID_PARAMS")
+
+    def find_entry(self, entry: Dict[str, Any]) -> Any:
+        return self.find(
+            media_id=entry.get("mediaId") or entry.get("id"),
+            media_name=entry.get("mediaName") or entry.get("name"),
+            media_path=entry.get("mediaPath"),
+        )
 
 
-def _find_single_mpi(
-    index: Tuple[Dict[str, Any], Dict[str, List[Any]], Dict[str, Any]],
-    *,
-    media_id: Optional[str] = None,
-    media_name: Optional[str] = None,
-    media_path: Optional[str] = None,
-) -> Any:
-    by_id, by_name, by_path = index
-    if media_id:
-        if media_id in by_id:
-            return by_id[media_id]
-        if len(media_id) >= 6:
-            pref = [c for uid, c in by_id.items() if uid.startswith(media_id)]
-            if len(pref) == 1:
-                return pref[0]
-            if len(pref) > 1:
-                raise ServalError(f"Ambiguous mediaId prefix {media_id!r} ({len(pref)} matches)", code="AMBIGUOUS_TARGET")
-        raise ServalError(f"MediaPoolItem not found by id={media_id!r}", code="TARGET_NOT_FOUND")
-    if media_path:
-        abs_p = os.path.abspath(os.path.expanduser(media_path))
-        real_p = os.path.realpath(abs_p)
-        for key in (media_path, abs_p, real_p):
-            if key in by_path:
-                return by_path[key]
-        raise ServalError(f"MediaPoolItem not found by path={media_path!r}", code="TARGET_NOT_FOUND")
-    if media_name:
-        matches = by_name.get(media_name, [])
-        if len(matches) == 1:
-            return matches[0]
-        if len(matches) > 1:
-            raise ServalError(
-                f"Ambiguous MediaPoolItem name={media_name!r} ({len(matches)} matches); use mediaId or mediaPath",
-                code="AMBIGUOUS_TARGET",
-            )
-        raise ServalError(f"MediaPoolItem not found by name={media_name!r}", code="TARGET_NOT_FOUND")
-    raise ServalError("Specify mediaId, mediaPath, or mediaName", code="INVALID_PARAMS")
+def _mpi_frames(mpi: Any) -> Optional[int]:
+    raw = str(_clip_prop(mpi, "Frames")).strip()
+    return int(raw) if raw.isdigit() else None
+
+
+def _mpi_duration_frames(mpi: Any, fps: float) -> Optional[int]:
+    raw = _clip_prop(mpi, "Duration")
+    frames = _tc_to_frames_or_none(str(raw), fps) if raw else None
+    return frames if frames and frames > 0 else None
 
 
 def _count_transitions(tl: Any) -> Dict[str, int]:
@@ -334,13 +356,13 @@ def op_conform_audit(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Di
                 "end": _safe(it.GetEnd),
             }
 
-            clip_type = _safe(lambda m=mpi: m.GetClipProperty("Type"))
+            clip_type = _clip_prop(mpi, "Type")
             if _is_compound_clip(clip_type):
                 compounds.append(entry)
 
-            fpath = _safe(lambda m=mpi: m.GetClipProperty("File Path")) or ""
+            fpath = _clip_prop(mpi, "File Path") or ""
             if not _is_virtual_clip(clip_type):
-                online_status = _safe(lambda m=mpi: m.GetClipProperty("Online Status"))
+                online_status = _clip_prop(mpi, "Online Status")
                 status_lc = str(online_status or "").strip().lower()
                 if status_lc in ("offline", "离线", "オフライン"):
                     offline.append({**entry, "filePath": fpath})
@@ -355,7 +377,7 @@ def op_conform_audit(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Di
                             offline.append({**entry, "filePath": fpath})
 
             if tt == "video":
-                clip_frames = _safe(lambda m=mpi: m.GetClipProperty("Frames"))
+                clip_frames = _clip_prop(mpi, "Frames")
                 is_still_item = _is_still_clip(clip_type, fpath if isinstance(fpath, str) else "", clip_frames)
                 spd = _safe(it.GetSpeed)
                 pct = spd.get("Percentage") if isinstance(spd, dict) else None
@@ -367,11 +389,11 @@ def op_conform_audit(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Di
                 if src_s is not None and src_e is not None and src_s > src_e:
                     reversed_clips.append({**entry, "sourceStart": src_s, "sourceEnd": src_e})
 
-                c_res = _safe(lambda m=mpi: m.GetClipProperty("Resolution"))
+                c_res = _clip_prop(mpi, "Resolution")
                 if tl_res and c_res and str(c_res) != tl_res:
                     res_mismatch.append({**entry, "clipRes": c_res, "timelineRes": tl_res})
 
-                c_fps = _safe(lambda m=mpi: m.GetClipProperty("FPS"))
+                c_fps = _clip_prop(mpi, "FPS")
                 if c_fps is not None:
                     cf = _parse_fps(c_fps, tl_fps)
                     if abs(cf - tl_fps) > 0.05:
@@ -416,9 +438,7 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
     tl = _get_timeline(resolve, spec.get("timeline"))
     tl_fps = _timeline_fps(tl, proj)
 
-    mappings = spec.get("mappings")
-    if not isinstance(mappings, list) or not mappings:
-        raise ServalError("add_take_conform requires non-empty 'mappings' list", code="INVALID_PARAMS")
+    mappings = _require_list(spec, "mappings", "add_take_conform")
 
     unlink_audio = bool(spec.get("unlinkAudio", True))
     select_new = bool(spec.get("selectNewTake", True))
@@ -428,7 +448,7 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
     color_after = spec.get("colorAfter")
     limit = spec.get("limit")
 
-    mp_index = _index_media_pool(mp)
+    mp_index = MediaPoolIndex(mp)
     transitions_before = _count_transitions(tl)
 
     planned: List[Dict[str, Any]] = []
@@ -473,8 +493,7 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
             continue
 
         try:
-            new_mpi = _find_single_mpi(
-                mp_index,
+            new_mpi = mp_index.find(
                 media_id=entry.get("newMediaId"),
                 media_name=entry.get("newMediaName"),
                 media_path=entry.get("newMediaPath"),
@@ -484,10 +503,10 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
             continue
 
         new_uid = _safe(new_mpi.GetUniqueId)
-        new_path = _safe(lambda m=new_mpi: m.GetClipProperty("File Path")) or ""
-        new_type = _safe(lambda m=new_mpi: m.GetClipProperty("Type")) or ""
-        new_fps = _parse_fps(_safe(lambda m=new_mpi: m.GetClipProperty("FPS")), tl_fps)
-        new_start_tc = _safe(lambda m=new_mpi: m.GetClipProperty("Start TC"))
+        new_path = _clip_prop(new_mpi, "File Path") or ""
+        new_type = _clip_prop(new_mpi, "Type") or ""
+        new_fps = _parse_fps(_clip_prop(new_mpi, "FPS"), tl_fps)
+        new_start_tc = _clip_prop(new_mpi, "Start TC")
 
         for it in items:
             if _take_limit_reached():
@@ -497,7 +516,7 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
             name = _safe(it.GetName)
             cur_mpi = _safe(it.GetMediaPoolItem)
             cur_uid = _safe(cur_mpi.GetUniqueId) if cur_mpi else None
-            cur_path = (_safe(lambda m=cur_mpi: m.GetClipProperty("File Path")) if cur_mpi else "") or ""
+            cur_path = (_clip_prop(cur_mpi, "File Path") if cur_mpi else "") or ""
 
             already_conformed = cur_uid == new_uid or bool(
                 new_path and cur_path and os.path.realpath(cur_path) == os.path.realpath(new_path)
@@ -515,7 +534,7 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
 
             sf = entry.get("startFrame")
             ef = entry.get("endFrame")
-            new_frames = _safe(lambda m=new_mpi: m.GetClipProperty("Frames"))
+            new_frames = _clip_prop(new_mpi, "Frames")
             is_still = _is_still_clip(new_type, new_path, new_frames)
 
             # Warn on retimed clips (AddTake returns False when RetimeProcess != 0 or speed != 100%)
@@ -536,8 +555,8 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
                 if ef is None:
                     ef = int(sf) + int(round(dur_before))
             elif sf is None and ef is None:
-                cur_start_tc = _safe(lambda m=cur_mpi: m.GetClipProperty("Start TC")) if cur_mpi else None
-                cur_fps = _parse_fps(_safe(lambda m=cur_mpi: m.GetClipProperty("FPS")) if cur_mpi else None, tl_fps)
+                cur_start_tc = _clip_prop(cur_mpi, "Start TC") if cur_mpi else None
+                cur_fps = _parse_fps(_clip_prop(cur_mpi, "FPS") if cur_mpi else None, tl_fps)
                 p_tc_f = _tc_to_frames_or_none(cur_start_tc, cur_fps)
                 n_tc_f = _tc_to_frames_or_none(new_start_tc, new_fps)
                 if p_tc_f is not None and n_tc_f is not None and abs(cur_fps - new_fps) < 0.05:
@@ -782,21 +801,14 @@ def op_finalize_takes(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> D
 
 
 def _resolve_mpi_probe_fallback(mpi: Any, tl_fps: float = 24.0) -> Optional[Dict[str, Any]]:
-    raw_fps = _safe(lambda m=mpi: m.GetClipProperty("FPS"))
-    raw_frames = _safe(lambda m=mpi: m.GetClipProperty("Frames"))
-    raw_res = _safe(lambda m=mpi: m.GetClipProperty("Resolution"))
+    raw_fps = _clip_prop(mpi, "FPS")
+    raw_res = _clip_prop(mpi, "Resolution")
     fps = _parse_fps(raw_fps, 0.0) if raw_fps not in (None, "") else None
     if fps == 0.0:
         fps = None
-    nb_frames: Optional[int] = None
-    if raw_frames is not None and str(raw_frames).strip().isdigit():
-        nb_frames = int(str(raw_frames).strip())
-    else:
-        raw_dur = _safe(lambda m=mpi: m.GetClipProperty("Duration"))
-        if raw_dur and fps:
-            f_est = _tc_to_frames_or_none(str(raw_dur), fps)
-            if f_est and f_est > 0:
-                nb_frames = f_est
+    nb_frames = _mpi_frames(mpi)
+    if nb_frames is None and fps:
+        nb_frames = _mpi_duration_frames(mpi, fps)
     width = height = None
     if isinstance(raw_res, str) and "x" in raw_res:
         parts = raw_res.lower().split("x", 1)
@@ -821,13 +833,11 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
     cur_tl = _safe(proj.GetCurrentTimeline)
     tl_fps = _timeline_fps(cur_tl, proj) if cur_tl is not None else 24.0
 
-    replacements = spec.get("replacements")
-    if not isinstance(replacements, list) or not replacements:
-        raise ServalError("replace_clip_safe requires non-empty 'replacements' list", code="INVALID_PARAMS")
+    replacements = _require_list(spec, "replacements", "replace_clip_safe")
 
     check_ffprobe = bool(spec.get("checkFfprobe", True))
     allow_mismatch = bool(spec.get("allowMismatch", False))
-    mp_index = _index_media_pool(mp)
+    mp_index = MediaPoolIndex(mp)
 
     usage_by_mpi_id: Dict[str, List[Dict[str, Any]]] = {}
     reversed_by_mpi_id: Dict[str, List[Dict[str, Any]]] = {}
@@ -860,21 +870,19 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
 
     validated: List[Tuple[Any, str, bool, Dict[str, Any]]] = []
     for idx, r in enumerate(replacements):
-        if not isinstance(r, dict):
-            raise ServalError(f"Replacement #{idx} must be a JSON object", code="INVALID_PARAMS")
+        _require_object(r, f"Replacement #{idx}")
         raw_new = _require(r, "newPath", non_empty_str=True, fix="Provide 'newPath' pointing to an existing media file.")
         new_path = os.path.abspath(os.path.expanduser(raw_new))
         if not os.path.isfile(new_path):
             raise ServalError(f"Replacement file does not exist: {new_path}", code="FILE_NOT_FOUND")
 
-        mpi = _find_single_mpi(
-            mp_index,
+        mpi = mp_index.find(
             media_id=r.get("mediaId"),
             media_name=r.get("mediaName"),
             media_path=r.get("oldPath"),
         )
         mid = str(_safe(mpi.GetUniqueId) or "")
-        old_path = _safe(lambda m=mpi: m.GetClipProperty("File Path")) or ""
+        old_path = _clip_prop(mpi, "File Path") or ""
         preserve = bool(r.get("preserveSubClip", True))
 
         warnings: List[str] = []
@@ -900,7 +908,7 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
                     )
 
         cur_usage = len(usage_by_mpi_id.get(mid, []))
-        raw_usage = _safe(lambda m=mpi: m.GetClipProperty("Usage"))
+        raw_usage = _clip_prop(mpi, "Usage")
         global_usage: Optional[int] = None
         if raw_usage is not None and str(raw_usage).strip().isdigit():
             global_usage = int(str(raw_usage).strip())
@@ -949,7 +957,7 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
     results: List[Dict[str, Any]] = []
     for mpi, new_path, preserve, item_report in validated:
         ok = bool(mpi.ReplaceClipPreserveSubClip(new_path) if preserve else mpi.ReplaceClip(new_path))
-        results.append({**item_report, "ok": ok, "pathAfter": _safe(lambda m=mpi: m.GetClipProperty("File Path"))})
+        results.append({**item_report, "ok": ok, "pathAfter": _clip_prop(mpi, "File Path")})
 
     snap_after = _video_track_snapshot(cur_tl) if cur_tl is not None else {}
     drifts = []
@@ -976,22 +984,13 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
 
 
 def _estimate_append_duration_tl(entry: Dict[str, Any], mpi: Any, tl_fps: float) -> float:
-    clip_fps = _parse_fps(_safe(lambda m=mpi: m.GetClipProperty("FPS")), tl_fps)
+    clip_fps = _parse_fps(_clip_prop(mpi, "FPS"), tl_fps)
     scale = (tl_fps / clip_fps) if clip_fps > 0 else 1.0
     if entry.get("startFrame") is not None and entry.get("endFrame") is not None:
         src_dur = max(1.0, float(entry["endFrame"]) - float(entry["startFrame"]))
         return max(1.0, src_dur * scale)
-    raw_frames = _safe(lambda m=mpi: m.GetClipProperty("Frames"))
-    if raw_frames is not None and str(raw_frames).strip().isdigit():
-        f_cnt = int(str(raw_frames).strip())
-        if f_cnt > 0:
-            return max(1.0, float(f_cnt) * scale)
-    raw_dur = _safe(lambda m=mpi: m.GetClipProperty("Duration"))
-    if raw_dur:
-        f_est = _tc_to_frames_or_none(str(raw_dur), clip_fps)
-        if f_est and f_est > 0:
-            return max(1.0, float(f_est) * scale)
-    return 1.0
+    frames = _mpi_frames(mpi) or _mpi_duration_frames(mpi, clip_fps)
+    return max(1.0, float(frames) * scale) if frames else 1.0
 
 
 def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
@@ -999,16 +998,14 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
     mp = proj.GetMediaPool()
     tl = _get_timeline(resolve, spec.get("timeline"))
     tl_fps = _timeline_fps(tl, proj)
-    entries = spec.get("clips")
-    if not isinstance(entries, list) or not entries:
-        raise ServalError("batch_append requires non-empty 'clips' list", code="INVALID_PARAMS")
+    entries = _require_list(spec, "clips", "batch_append")
 
     check_collisions = bool(spec.get("checkCollisions", True))
     chain_from_end = bool(spec.get("chainFromEnd", False))
     skip_existing_starts = bool(spec.get("skipExistingStarts", False))
     chunk_size = max(1, min(int(spec.get("chunkSize", 200)), 250))
 
-    mp_index = _index_media_pool(mp)
+    mp_index = MediaPoolIndex(mp)
 
     occupied: Dict[Tuple[str, int], List[Tuple[float, float]]] = {}
     existing_starts: Dict[Tuple[str, int], set] = {}
@@ -1037,17 +1034,12 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
             entry = {"mediaName": entry}
         if not isinstance(entry, dict):
             raise ServalError(f"Clip entry #{idx} must be a JSON object or string", code="INVALID_PARAMS")
-        mpi = _find_single_mpi(
-            mp_index,
-            media_id=entry.get("mediaId") or entry.get("id"),
-            media_name=entry.get("mediaName") or entry.get("name"),
-            media_path=entry.get("mediaPath"),
-        )
+        mpi = mp_index.find_entry(entry)
         ti = int(entry.get("trackIndex", 1))
         raw_mtype = entry.get("mediaType")
-        clip_type = str(_safe(lambda m=mpi: m.GetClipProperty("Type")) or "").strip().lower()
-        clip_path = str(_safe(lambda m=mpi: m.GetClipProperty("File Path")) or "")
-        clip_frames = _safe(lambda m=mpi: m.GetClipProperty("Frames"))
+        clip_type = str(_clip_prop(mpi, "Type") or "").strip().lower()
+        clip_path = str(_clip_prop(mpi, "File Path") or "")
+        clip_frames = _clip_prop(mpi, "Frames")
 
         if raw_mtype is not None:
             mtype = int(raw_mtype)
@@ -1178,24 +1170,21 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
 def op_batch_move_clips(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
     proj = _get_project(resolve)
     mp = proj.GetMediaPool()
-    moves = spec.get("moves")
-    if not isinstance(moves, list) or not moves:
-        raise ServalError("batch_move_clips requires non-empty 'moves' list", code="INVALID_PARAMS")
+    moves = _require_list(spec, "moves", "batch_move_clips")
 
     chunk_size = max(1, min(int(spec.get("chunkSize", 60)), 60))
-    mp_index = _index_media_pool(mp)
+    mp_index = MediaPoolIndex(mp)
 
     validated: List[Tuple[str, bool, bool, List[Any], Set[str], int]] = []
     for idx, m in enumerate(moves):
-        if not isinstance(m, dict):
-            raise ServalError(f"Move entry #{idx} must be a JSON object", code="INVALID_PARAMS")
+        _require_object(m, f"Move entry #{idx}")
         target_path = _require(m, "targetFolder", non_empty_str=True, where="")
         create_folder = bool(m.get("createFolder", True))
         clip_objs = []
         for cid in m.get("clipIds") or []:
-            clip_objs.append(_find_single_mpi(mp_index, media_id=str(cid)))
+            clip_objs.append(mp_index.find(media_id=str(cid)))
         for cname in m.get("clipNames") or []:
-            clip_objs.append(_find_single_mpi(mp_index, media_name=str(cname)))
+            clip_objs.append(mp_index.find(media_name=str(cname)))
         if not clip_objs:
             raise ServalError(f"No clips specified for move to {target_path!r}", code="INVALID_PARAMS")
 
@@ -1313,6 +1302,21 @@ def op_export_timeline(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> 
     }
 
 
+def _strip_replace_in_place(settings: Dict[str, Any], warnings: List[str], where: str) -> None:
+    if "ReplaceExistingFilesInPlace" in settings:
+        settings.pop("ReplaceExistingFilesInPlace")
+        warnings.append(f"stripped_ReplaceExistingFilesInPlace{where}_to_prevent_Resolve_SetRenderSettings_False")
+
+
+def _mark_frame(job_idx: int, key: str, value: Any) -> Optional[int]:
+    if value is None:
+        return None
+    frame = int(value)
+    if frame < 0:
+        raise ServalError(f"Render job #{job_idx}: {key} must be >= 0 (got {frame})", code="INVALID_PARAMS")
+    return frame
+
+
 def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
     proj = _get_project(resolve)
     tl = _get_timeline(resolve, spec.get("timeline"))
@@ -1323,9 +1327,7 @@ def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool)
 
     base_settings = dict(spec.get("settings") or {})
     warnings: List[str] = []
-    if "ReplaceExistingFilesInPlace" in base_settings:
-        base_settings.pop("ReplaceExistingFilesInPlace")
-        warnings.append("stripped_ReplaceExistingFilesInPlace_to_prevent_Resolve_SetRenderSettings_False")
+    _strip_replace_in_place(base_settings, warnings, "")
 
     fmt_w = spec.get("formatWidth")
     fmt_h = spec.get("formatHeight")
@@ -1352,16 +1354,13 @@ def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool)
     start_render = bool(spec.get("startRender", False))
     export_spec = spec.get("exportTimeline")
     if export_spec is not None:
-        if not isinstance(export_spec, dict):
-            raise ServalError("'exportTimeline' must be a JSON object", code="INVALID_PARAMS")
-        export_spec = dict(export_spec)
+        export_spec = dict(_require_object(export_spec, "'exportTimeline'"))
         if "timeline" not in export_spec and spec.get("timeline") is not None:
             export_spec["timeline"] = spec.get("timeline")
 
     normalized_jobs: List[Dict[str, Any]] = []
     for idx, j in enumerate(jobs):
-        if not isinstance(j, dict):
-            raise ServalError(f"Render job #{idx} must be a JSON object", code="INVALID_PARAMS")
+        _require_object(j, f"Render job #{idx}")
         s = dict(base_settings)
         if j.get("name"):
             s["CustomName"] = str(j["name"])
@@ -1377,16 +1376,8 @@ def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool)
                 )
             if mark_out is None:
                 mark_out = ef_int - 1  # Resolve MarkOut is inclusive while GetEnd() is exclusive
-        if mark_in is not None:
-            mi_int = int(mark_in)
-            if mi_int < 0:
-                raise ServalError(f"Render job #{idx}: markIn must be >= 0 (got {mi_int})", code="INVALID_PARAMS")
-            mark_in = mi_int
-        if mark_out is not None:
-            mo_int = int(mark_out)
-            if mo_int < 0:
-                raise ServalError(f"Render job #{idx}: markOut must be >= 0 (got {mo_int})", code="INVALID_PARAMS")
-            mark_out = mo_int
+        mark_in = _mark_frame(idx, "markIn", mark_in)
+        mark_out = _mark_frame(idx, "markOut", mark_out)
         if mark_in is not None and mark_out is not None and mark_in > mark_out:
             raise ServalError(
                 f"Render job #{idx}: markIn ({mark_in}) > markOut ({mark_out})",
@@ -1402,9 +1393,7 @@ def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool)
             s.setdefault("SelectAllFrames", True)
         if j.get("settings"):
             extra = dict(j["settings"])
-            if "ReplaceExistingFilesInPlace" in extra:
-                extra.pop("ReplaceExistingFilesInPlace", None)
-                warnings.append(f"stripped_ReplaceExistingFilesInPlace_from_job_{idx}_to_prevent_Resolve_SetRenderSettings_False")
+            _strip_replace_in_place(extra, warnings, f"_from_job_{idx}")
             s.update(extra)
         normalized_jobs.append(s)
 
@@ -1486,24 +1475,16 @@ def op_set_color_space_batch(resolve: Any, spec: Dict[str, Any], *, dry_run: boo
     if prop not in ("Input Color Space", "IDT"):
         raise ServalError("property must be 'Input Color Space' or 'IDT'", code="INVALID_PARAMS")
 
-    items = spec.get("items")
-    if not isinstance(items, list) or not items:
-        raise ServalError("set_color_space_batch requires non-empty 'items' list", code="INVALID_PARAMS")
+    items = _require_list(spec, "items", "set_color_space_batch")
 
-    mp_index = _index_media_pool(mp)
+    mp_index = MediaPoolIndex(mp)
 
     validated: List[Tuple[Any, str, Dict[str, Any]]] = []
     for idx, entry in enumerate(items):
-        if not isinstance(entry, dict):
-            raise ServalError(f"Item #{idx} must be a JSON object", code="INVALID_PARAMS")
+        _require_object(entry, f"Item #{idx}")
         want = _require(entry, "value", str, where="")
-        mpi = _find_single_mpi(
-            mp_index,
-            media_id=entry.get("mediaId") or entry.get("id"),
-            media_name=entry.get("mediaName") or entry.get("name"),
-            media_path=entry.get("mediaPath"),
-        )
-        before = _safe(lambda m=mpi: m.GetClipProperty(prop))
+        mpi = mp_index.find_entry(entry)
+        before = _clip_prop(mpi, prop)
         row = {
             "mediaId": _safe(mpi.GetUniqueId),
             "name": _safe(mpi.GetName),
@@ -1520,7 +1501,7 @@ def op_set_color_space_batch(resolve: Any, spec: Dict[str, Any], *, dry_run: boo
     mismatches = 0
     for mpi, want, row in validated:
         ok = bool(mpi.SetClipProperty(prop, want))
-        after = _safe(lambda m=mpi: m.GetClipProperty(prop))
+        after = _clip_prop(mpi, prop)
         verified = ok and (after == want)
         if not verified:
             mismatches += 1
@@ -1577,7 +1558,7 @@ def op_decompose_compound(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) 
         uid = _safe(it.GetUniqueId)
         name = _safe(it.GetName)
         mpi = _safe(it.GetMediaPoolItem)
-        clip_type = _safe(lambda m=mpi: m.GetClipProperty("Type")) if mpi is not None else None
+        clip_type = _clip_prop(mpi, "Type") if mpi is not None else None
         if mpi is None or not _is_compound_clip(clip_type):
             skipped_non_compounds.append({
                 "id": uid,
