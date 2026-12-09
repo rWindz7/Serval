@@ -29,6 +29,7 @@ if _DAEMON_DIR not in sys.path:
 
 import ops  # noqa: E402
 import workflows  # noqa: E402
+from resolve_core import ExecTimeoutError, ServalError  # noqa: E402
 
 
 MAX_LINE_BYTES = 8 * 1024 * 1024
@@ -121,7 +122,7 @@ class ResolveSession:
 
             spec = importlib.util.spec_from_file_location("_serval_mock_dvr", self._mock_module)
             if spec is None or spec.loader is None:
-                raise ops.OpError(f"Cannot load mock module: {self._mock_module}", code="INVALID_PARAMS")
+                raise ServalError(f"Cannot load mock module: {self._mock_module}", code="INVALID_PARAMS")
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
             self._dvr = mod
@@ -197,7 +198,7 @@ class ResolveSession:
     def _check_liveness(cls, handle: Any, *, timeout: float = 5.0) -> bool:
         probe = _call_with_timeout(lambda: cls._probe_liveness_sync(handle), timeout=timeout)
         if not probe.done():
-            raise ops.OpError(
+            raise ServalError(
                 "Timed out checking DaVinci Resolve liveness (ProjectManager RPC hung; instance may have a modal dialog).",
                 code="TIMEOUT",
                 fix="Dismiss any modal dialog in DaVinci Resolve (or restart Resolve), then run `serval daemon restart`.",
@@ -220,7 +221,7 @@ class ResolveSession:
 
         local_call = _call_with_timeout(lambda: dvr.scriptapp("Resolve"), timeout=handshake_timeout)
         if not local_call.done():
-            raise ops.OpError(
+            raise ServalError(
                 "Timed out connecting to DaVinci Resolve (scriptapp hung).",
                 code="TIMEOUT",
                 fix="Check if DaVinci Resolve has an open modal dialog, or restart Resolve and run `serval daemon restart`.",
@@ -264,7 +265,7 @@ class ResolveSession:
         if last_exc is not None:
             msg = f"{msg} (last error: {type(last_exc).__name__}: {last_exc})"
             details = {"lastError": f"{type(last_exc).__name__}: {last_exc}"}
-        raise ops.OpError(
+        raise ServalError(
             msg,
             code="RESOLVE_NOT_RUNNING",
             fix="Open DaVinci Resolve Studio, set Preferences > System > General > External scripting using = Local, then run `serval doctor`.",
@@ -278,7 +279,7 @@ class ResolveSession:
         handshake_timeout = max(0.2, float(os.environ.get("SERVAL_HANDSHAKE_TIMEOUT", "5.0")))
         handle = self._connect_handle(self._load_dvr(), handshake_timeout)
         if not self._check_liveness(handle, timeout=handshake_timeout):
-            raise ops.OpError(
+            raise ServalError(
                 "Connected to DaVinci Resolve, but ProjectManager/database is unresponsive (instance may be stuck or in a modal dialog).",
                 code="INSTANCE_STUCK",
                 fix="Dismiss any modal dialog in DaVinci Resolve (or restart Resolve), then run `serval daemon restart`.",
@@ -348,7 +349,7 @@ class ServalDaemon:
                 return self._err(req_id, result.get("error", "Timed out"), t0, detail=detail)
             return self._ok(req_id, result, t0)
 
-        except ops.ExecTimeoutError as exc:
+        except ExecTimeoutError as exc:
             self.should_stop = True
             if not self._is_read_only(cmd, args):
                 exc.fix = UNKNOWN_WRITE_STATE_FIX
@@ -390,14 +391,14 @@ class ServalDaemon:
                     return ops.cmd_diff(resolve, args), False
                 if cmd == "exec":
                     return ops.cmd_exec(resolve, args)
-                raise ops.OpError(f"Unknown command: {cmd!r}", code="UNKNOWN_COMMAND")
-            except (ops.OpError, workflows.WorkflowError) as exc:
+                raise ServalError(f"Unknown command: {cmd!r}", code="UNKNOWN_COMMAND")
+            except ServalError as exc:
                 if exc.code == "CONNECTION_LOST":
                     self.session.invalidate()
                     if attempt + 1 < max_attempts:
                         continue
                     if not allow_retry:
-                        raise ops.OpError(
+                        raise ServalError(
                             f"Resolve connection lost during mutating command {cmd!r}: {exc}",
                             code="CONNECTION_LOST",
                             fix="Do not blindly replay writes; run `serval inspect` to verify timeline state first.",
@@ -410,7 +411,7 @@ class ServalDaemon:
                 if attempt + 1 < max_attempts:
                     continue
                 if not allow_retry:
-                    raise ops.OpError(
+                    raise ServalError(
                         f"Resolve connection error during mutating command {cmd!r}: {exc}",
                         code="CONNECTION_LOST",
                         fix="Do not blindly replay writes; run `serval inspect` to verify timeline state first.",

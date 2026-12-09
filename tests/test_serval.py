@@ -152,16 +152,15 @@ def test_skill_sync_and_tc_math():
     with open(root_skill, "rb") as f1, open(pkg_skill, "rb") as f2:
         assert f1.read() == f2.read(), "SKILL.md and skills/serval/SKILL.md must be byte-identical"
 
-    # Drop-frame `;` TC math in both ops.py and workflows.py
-    import ops as ops_mod
-    import workflows as wf_mod
+    # Drop-frame `;` TC math in both the strict and the lenient parser
+    import resolve_core as core
 
-    assert ops_mod._tc_to_frames("01:00:00;00", 29.97) == 107892
-    assert wf_mod._tc_to_frames("01:00:00;00", 29.97) == 107892
-    assert ops_mod._tc_to_frames("00:01:00;02", 29.97) == 1800
-    assert wf_mod._tc_to_frames("00:10:00;00", 29.97) == 17982
-    assert wf_mod._tc_to_frames("01:00:00;00", 59.94) == 215784
-    assert ops_mod._tc_to_frames("01:00:00:00", 29.97) == 108000
+    assert core._tc_to_frames("01:00:00;00", 29.97) == 107892
+    assert core._tc_to_frames_or_none("01:00:00;00", 29.97) == 107892
+    assert core._tc_to_frames("00:01:00;02", 29.97) == 1800
+    assert core._tc_to_frames_or_none("00:10:00;00", 29.97) == 17982
+    assert core._tc_to_frames_or_none("01:00:00;00", 59.94) == 215784
+    assert core._tc_to_frames("01:00:00:00", 29.97) == 108000
 
 
 def test_daemon_stdlib_only():
