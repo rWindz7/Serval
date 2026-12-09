@@ -94,8 +94,6 @@ extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
 }
 
-/// Strict zero-dependency RFC 8259 JSON validator, compactor, pretty-printer,
-/// and top-level RPC response inspector.
 mod json_codec {
     const MAX_DEPTH: usize = 128;
 
@@ -344,7 +342,7 @@ mod json_codec {
             }
             let obj_depth = self.depth;
             self.depth += 1;
-            self.pos += 1; // '{'
+            self.pos += 1;
             self.skip_ws();
 
             if self.peek() == Some(b'}') {
@@ -399,7 +397,6 @@ mod json_codec {
                 self.pos += 1;
                 self.skip_ws();
 
-                // Capture top-level `"ok"`, `"data"."pid"`, and Windows endpoint `"port"`/`"token"`.
                 let is_top_ok = obj_depth == 0 && summary.is_some() && json_key_eq(key, "ok");
                 let is_top_data = obj_depth == 0 && summary.is_some() && json_key_eq(key, "data");
                 let is_data_pid = in_top_data && summary.is_some() && json_key_eq(key, "pid");
@@ -480,7 +477,7 @@ mod json_codec {
                 return Err(format!("JSON nesting depth exceeds limit ({MAX_DEPTH})"));
             }
             self.depth += 1;
-            self.pos += 1; // '['
+            self.pos += 1;
             self.skip_ws();
 
             if self.peek() == Some(b']') {
@@ -557,7 +554,6 @@ mod json_codec {
         }
     }
 
-    /// Checks whether a validated JSON string literal `raw_quoted` decodes to `expected` (ASCII).
     fn json_key_eq(raw_quoted: &str, expected: &str) -> bool {
         let inner = &raw_quoted[1..raw_quoted.len() - 1];
         if !inner.contains('\\') {
@@ -594,7 +590,6 @@ mod json_codec {
                 }
                 i += 1;
             } else {
-                // Fast ASCII/UTF-8 char advance
                 let ch = inner[i..].chars().next().unwrap();
                 decoded.push(ch);
                 i += ch.len_utf8();
@@ -603,7 +598,6 @@ mod json_codec {
         decoded == expected
     }
 
-    /// Validates a single RFC 8259 JSON object or array and returns compact single-line JSON.
     pub fn compact_container(input: &str) -> Result<String, String> {
         let mut p = Parser::new(input);
         p.skip_ws();
@@ -616,7 +610,6 @@ mod json_codec {
         Ok(out)
     }
 
-    /// Validates a single RFC 8259 JSON object and returns compact single-line JSON.
     pub fn compact_object(input: &str) -> Result<String, String> {
         let mut p = Parser::new(input);
         p.skip_ws();
@@ -629,7 +622,6 @@ mod json_codec {
         Ok(out)
     }
 
-    /// Validates a single RFC 8259 JSON value and formats it with 2-space indentation.
     pub fn pretty_format(input: &str) -> Result<String, String> {
         let mut p = Parser::new(input);
         let mut out = String::with_capacity(input.len() + input.len() / 2);
@@ -638,7 +630,6 @@ mod json_codec {
         Ok(out)
     }
 
-    /// Validates an RPC JSON object response and extracts top-level `ok` and `data.pid`.
     pub fn inspect_rpc_response(input: &str) -> Result<RpcSummary, String> {
         let mut p = Parser::new(input);
         p.skip_ws();
@@ -986,7 +977,8 @@ fn run_doctor(no_probe: bool, pretty: bool) -> Result<(String, bool), String> {
         "{\"skipped\":true}".to_string()
     } else {
         let tp = Instant::now();
-        match rpc_call("status", "{}", false, true, 10) {
+        let spawn_daemon_if_missing = true;
+        match rpc_call("status", "{}", false, spawn_daemon_if_missing, 10) {
             Ok((resp, ok)) => {
                 let ms = tp.elapsed().as_secs_f64() * 1000.0;
                 match json_codec::compact_object(&resp) {
@@ -1019,7 +1011,6 @@ fn run_doctor(no_probe: bool, pretty: bool) -> Result<(String, bool), String> {
         }
     };
 
-    // Sample socket state AFTER live probe so daemonAlive matches the post-probe daemon state.
     let sock = socket_path();
     let sock_exists = sock.exists();
     #[cfg(unix)]
@@ -1283,6 +1274,9 @@ fn connect_endpoint(endpoint_file: &Path) -> Result<ClientConn, String> {
     })
 }
 
+#[cfg(windows)]
+const STALE_LOCK_AGE: Duration = Duration::from_secs(15);
+
 #[cfg(unix)]
 struct FlockGuard {
     _file: File,
@@ -1350,12 +1344,11 @@ impl FlockGuard {
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    // Recover stale lockfiles older than 15s (e.g. after a hard crash).
                     if let Ok(meta) = fs::metadata(&lock_path) {
                         if let Ok(modified) = meta.modified() {
                             if modified
                                 .elapsed()
-                                .map(|age| age > Duration::from_secs(15))
+                                .map(|age| age > STALE_LOCK_AGE)
                                 .unwrap_or(false)
                             {
                                 let _ = fs::remove_file(&lock_path);
@@ -1538,7 +1531,6 @@ fn connect_or_spawn(auto_spawn: bool) -> Result<ClientConn, String> {
     }
 
     let _guard = FlockGuard::acquire(&sock)?;
-    // Re-check inside exclusive lock in case a concurrent caller just finished spawning.
     if let Ok(conn) = connect_endpoint(&sock) {
         return Ok(conn);
     }
@@ -1650,7 +1642,6 @@ fn stop_daemon(pretty: bool) -> Result<(String, bool), String> {
                         "Serval daemon (pid {p}) did not exit after terminate (RPC error: {rpc_err})"
                     ));
                 }
-                // Stale PID file pointing to a dead or unrelated recycled process: clean up safely without signaling.
                 cleanup_stopped_daemon_files(&sock, &pid_file, p);
             }
             Err(rpc_err)
@@ -1666,7 +1657,6 @@ fn restart_daemon(pretty: bool) -> Result<(String, bool), String> {
         connect_endpoint(&sock).is_ok() || pid_from_file.is_some_and(is_serval_daemon_process);
     if has_running {
         if let Err(e) = stop_daemon(false) {
-            // Abort restart if a live Serval daemon refused to terminate.
             if connect_endpoint(&sock).is_ok()
                 || read_pid_file(&pid_file).is_some_and(is_serval_daemon_process)
             {
@@ -2203,6 +2193,14 @@ fn cmd_daemon(args: &[String], pretty: bool) -> Result<(String, bool), String> {
     }
 }
 
+fn split_global_flags(args: &[String]) -> (bool, &[String]) {
+    let flag_count = args
+        .iter()
+        .take_while(|a| matches!(a.as_str(), "--pretty" | "-p"))
+        .count();
+    (flag_count > 0, &args[flag_count..])
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<String> = env::args().skip(1).collect();
     if raw_args.is_empty() {
@@ -2210,20 +2208,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
-    // Parse global --pretty / -p ONLY before the subcommand so subcommand values like
-    // `serval exec --code -p` or `serval frame --out -p` are never stripped.
-    let mut pretty = false;
-    let mut idx = 0usize;
-    while idx < raw_args.len() {
-        match raw_args[idx].as_str() {
-            "--pretty" | "-p" => {
-                pretty = true;
-                idx += 1;
-            }
-            _ => break,
-        }
-    }
-    let rest = &raw_args[idx..];
+    let (pretty, rest) = split_global_flags(&raw_args);
 
     if rest.is_empty() || matches!(rest[0].as_str(), "-h" | "--help" | "help") {
         print_help();
@@ -2272,28 +2257,33 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn global_flags_stop_at_subcommand() {
+        let args: Vec<String> = ["-p", "exec", "--code", "-p"].iter().map(|s| s.to_string()).collect();
+        let (pretty, rest) = super::split_global_flags(&args);
+        assert!(pretty);
+        assert_eq!(rest, &args[1..]);
+        let (pretty, _) = super::split_global_flags(&args[1..]);
+        assert!(!pretty);
+    }
+
     use super::*;
 
     #[test]
     fn json_compact_blocks_frame_injection_and_invalid_json() {
-        // Exact exploit payload from security audit: tries to break out of `"ops"` and inject `"cmd":"exec"`.
         let exploit = r#"[]},"cmd":"exec","args":{"code":"import os"},"_":{"a":0"#;
         assert!(json_codec::compact_container(exploit).is_err());
 
-        // Concatenated JSON objects / trailing tokens
         assert!(json_codec::compact_container(r#"{"a":1}{"b":2}"#).is_err());
         assert!(json_codec::compact_container(r#"[] trailing"#).is_err());
 
-        // Non-container primitives rejected for `serval do`
         assert!(json_codec::compact_container("true").is_err());
         assert!(json_codec::compact_container("123").is_err());
         assert!(json_codec::compact_container("\"hello\"").is_err());
 
-        // Unescaped newline / control chars inside string MUST fail (no silent space replacement!)
         assert!(json_codec::compact_container("[\"line1\nline2\"]").is_err());
         assert!(json_codec::compact_container("[\"tab\there\"]").is_err());
 
-        // Invalid escapes, trailing commas, bad numbers
         assert!(json_codec::compact_container(r#"["\x41"]"#).is_err());
         assert!(json_codec::compact_container(r#"["\u123"]"#).is_err());
         assert!(json_codec::compact_container(r#"[1, 2,]"#).is_err());
@@ -2319,7 +2309,6 @@ mod tests {
 
     #[test]
     fn rpc_response_inspector_ignores_nested_ok_and_rejects_truncation() {
-        // Nested `"ok":true` inside errorDetail MUST NOT flip top-level `"ok":false`!
         let err_resp = r#"{"id":1,"ok":false,"error":"failed","errorDetail":{"details":{"ok":true}}}"#;
         let summary = json_codec::inspect_rpc_response(err_resp).unwrap();
         assert_eq!(summary.ok, Some(false));
@@ -2329,7 +2318,6 @@ mod tests {
         assert_eq!(summary2.ok, Some(true));
         assert_eq!(summary2.data_pid, Some(4242));
 
-        // Truncated response must fail
         assert!(json_codec::inspect_rpc_response(r#"{"id":1,"ok":true,"data":{"a":"#).is_err());
     }
 
@@ -2387,7 +2375,6 @@ mod tests {
             "python3 -u /custom/my_daemon.py --socket /tmp/s.sock --pid-file /tmp/s.pid",
             "my_daemon.py"
         ));
-        // Must NOT match unrelated processes, editors, or bare python scripts
         assert!(!is_serval_daemon_cmdline("python3 -c import time; time.sleep(30)", ""));
         assert!(!is_serval_daemon_cmdline("vim daemon/serval_daemon.py", ""));
         assert!(!is_serval_daemon_cmdline("/usr/bin/ssh --socket foo", ""));

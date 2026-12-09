@@ -97,7 +97,6 @@ fn search_api_with_dir(
         .collect();
     let class_lower = class_filter.map(|c| c.to_lowercase());
 
-    // Exact class dump when query is empty and --class is specified.
     if tokens.is_empty() {
         if let Some(want_class) = &class_lower {
             for (src_name, path) in &sources {
@@ -112,7 +111,6 @@ fn search_api_with_dir(
             return Err(format!("Class not found: {}", class_filter.unwrap_or("")));
         }
 
-        // If only fusion stub is requested, list markdown section headings.
         if stub_filter == "fusion" {
             let mut sections = Vec::new();
             for (src_name, path) in &sources {
@@ -143,7 +141,6 @@ fn search_api_with_dir(
             return Ok(format!("Sections ({total}): {}", sections.join(", ")));
         }
 
-        // List all top-level classes and TypedDict declarations in resolve stub.
         let mut classes = Vec::new();
         for (src_name, path) in &sources {
             if *src_name != "resolve" {
@@ -151,7 +148,7 @@ fn search_api_with_dir(
             }
             let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
             for line in text.lines() {
-                if let Some((cname, _)) = parse_toplevel_type_name(line) {
+                if let Some(TopLevelType { name: cname, .. }) = parse_toplevel_type_name(line) {
                     classes.push(cname.to_string());
                 }
             }
@@ -180,7 +177,7 @@ fn search_api_with_dir(
 
         for (i, line) in lines.iter().enumerate() {
             if *src_name == "resolve" {
-                if let Some((cname, _)) = parse_toplevel_type_name(line) {
+                if let Some(TopLevelType { name: cname, .. }) = parse_toplevel_type_name(line) {
                     current_class = cname.to_string();
                 } else if !line.is_empty()
                     && !line.starts_with([' ', '\t'])
@@ -210,10 +207,8 @@ fn search_api_with_dir(
                 || (*src_name == "resolve" && parse_toplevel_type_name(line).is_some());
             let class_lc = current_class.to_lowercase();
 
-            // Multi-token queries can span class name + def line, but must match at least one token on the def line.
             let matched = if is_def && tokens.len() > 1 {
-                tokens.iter().all(|tok| lower.contains(tok) || class_lc.contains(tok))
-                    && tokens.iter().any(|tok| lower.contains(tok))
+                def_line_matches(&tokens, &lower, &class_lc)
             } else {
                 tokens.iter().all(|tok| lower.contains(tok))
             };
@@ -263,16 +258,30 @@ fn search_api_with_dir(
     Ok(out)
 }
 
-/// Parses a top-level Python `class Name...:` or functional `Name = TypedDict(...)` declaration.
-/// Returns `(name, is_functional_typeddict)`.
-fn parse_toplevel_type_name(line: &str) -> Option<(&str, bool)> {
+fn def_line_matches(tokens: &[String], def_line_lower: &str, class_lower: &str) -> bool {
+    tokens.iter().all(|tok| def_line_lower.contains(tok.as_str()) || class_lower.contains(tok.as_str()))
+        && tokens.iter().any(|tok| def_line_lower.contains(tok.as_str()))
+}
+
+#[derive(Clone, Copy)]
+enum TypeDeclKind {
+    Class,
+    FunctionalTypedDict,
+}
+
+struct TopLevelType<'a> {
+    name: &'a str,
+    kind: TypeDeclKind,
+}
+
+fn parse_toplevel_type_name(line: &str) -> Option<TopLevelType<'_>> {
     if line.is_empty() || line.starts_with([' ', '\t']) {
         return None;
     }
     if let Some(rest) = line.strip_prefix("class ") {
         let name = rest.split(['(', ':']).next().unwrap_or(rest).trim();
         if !name.is_empty() && is_ident(name) {
-            return Some((name, false));
+            return Some(TopLevelType { name, kind: TypeDeclKind::Class });
         }
         return None;
     }
@@ -280,7 +289,7 @@ fn parse_toplevel_type_name(line: &str) -> Option<(&str, bool)> {
         let name = lhs.trim();
         let rhs = rhs.trim_start();
         if is_ident(name) && rhs.starts_with("TypedDict(") {
-            return Some((name, true));
+            return Some(TopLevelType { name, kind: TypeDeclKind::FunctionalTypedDict });
         }
     }
     None
@@ -298,9 +307,9 @@ fn is_ident(s: &str) -> bool {
 fn extract_class_outline(text: &str, want_class_lower: &str, limit: Option<usize>) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
     let (start, is_functional_td) = lines.iter().enumerate().find_map(|(idx, line)| {
-        parse_toplevel_type_name(line).and_then(|(name, is_td)| {
-            if name.to_lowercase() == want_class_lower {
-                Some((idx, is_td))
+        parse_toplevel_type_name(line).and_then(|ty| {
+            if ty.name.to_lowercase() == want_class_lower {
+                Some((idx, matches!(ty.kind, TypeDeclKind::FunctionalTypedDict)))
             } else {
                 None
             }
@@ -311,7 +320,6 @@ fn extract_class_outline(text: &str, want_class_lower: &str, limit: Option<usize
     let mut in_docstring: Option<&str> = None;
 
     for line in &lines[start + 1..] {
-        // Stop at any non-empty unindented line (next class, TypedDict, assignment, closing `})`, etc.)
         if !line.is_empty() && !line.starts_with([' ', '\t']) {
             break;
         }
@@ -483,18 +491,15 @@ class TimelineItem:
     fn multi_token_query_requires_def_line_match_and_ignores_pyi_comments() {
         let dir = make_temp_stub_dir(SAMPLE_PYI, None);
 
-        // "timeline item" matches class name TimelineItem, but NONE of GetStart/SetStart/GetEnd/ExportFrame contain "timeline" or "item"!
         let res = search_api_with_dir("timeline item", None, "resolve", None, Some(&dir)).unwrap();
         assert!(res.contains("class TimelineItem:"), "{res}");
         assert!(!res.contains("def GetStart"), "false-positive def hit: {res}");
         assert!(!res.contains("def ExportFrame"), "false-positive def hit: {res}");
 
-        // "timeline exportframe" spans class TimelineItem + def ExportFrame -> should match ExportFrame!
         let res2 = search_api_with_dir("timeline exportframe", None, "resolve", None, Some(&dir)).unwrap();
         assert!(res2.contains("def ExportFrame"), "{res2}");
         assert!(!res2.contains("def GetStart"), "{res2}");
 
-        // Top-level `#` comment in .pyi must NOT corrupt current_class
         let res3 = search_api_with_dir("NodeIndex", Some("CDL"), "resolve", None, Some(&dir)).unwrap();
         assert!(res3.contains("[resolve:CDL:"), "{res3}");
 

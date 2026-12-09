@@ -741,6 +741,20 @@ def raw_socket_send(sock_path: str, payload: bytes, *, expect_reply: bool = True
         s.close()
 
 
+def test_op_dispatch_table():
+    import ops
+
+    workflow_ops = set(ops._WORKFLOW_HANDLERS)
+    standard_ops = set(ops._STANDARD_HANDLERS)
+    assert not workflow_ops & standard_ops, f"ops dispatched twice: {sorted(workflow_ops & standard_ops)}"
+    known = set(ops.KNOWN_OPS)
+    assert len(known) == len(ops.KNOWN_OPS), "KNOWN_OPS has duplicates"
+    dispatched = workflow_ops | standard_ops
+    assert known - dispatched == set(), f"KNOWN_OPS without handler: {sorted(known - dispatched)}"
+    assert dispatched - known == set(), f"handlers missing from KNOWN_OPS: {sorted(dispatched - known)}"
+    print(f"[PASS] op dispatch table covers KNOWN_OPS ({len(workflow_ops)} workflow + {len(standard_ops)} standard)")
+
+
 def test_skill_sync_and_tc_math():
     root_skill = os.path.join(ROOT, "SKILL.md")
     pkg_skill = os.path.join(ROOT, "skills", "serval", "SKILL.md")
@@ -815,6 +829,7 @@ def test_wedged_and_stale_handles():
 
 def main():
     assert os.path.isfile(BIN), f"Binary not built: {BIN}"
+    test_op_dispatch_table()
     test_skill_sync_and_tc_math()
     test_wedged_and_stale_handles()
 

@@ -1,13 +1,8 @@
 #!/usr/bin/env python3
-"""Serval resident Unix Domain Socket daemon for DaVinci Resolve 21.2+.
-
-Holds a single persistent DaVinciResolveScript handle across calls, eliminating
-per-call Python cold start, fusionscript re-handshake, and heavy middleware.
-"""
-
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hmac
 import json
 import os
@@ -18,19 +13,15 @@ import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-try:
-    import fcntl
-except ImportError:
-    fcntl = None  # type: ignore[assignment]
-
-try:
+if sys.platform == "win32":
     import msvcrt
-except ImportError:
-    msvcrt = None  # type: ignore[assignment]
+    fcntl = None
+else:
+    import fcntl
+    msvcrt = None
 
 _DAEMON_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DAEMON_DIR not in sys.path:
@@ -40,42 +31,20 @@ import ops  # noqa: E402
 import workflows  # noqa: E402
 
 
-MAX_LINE_BYTES = 8 * 1024 * 1024  # 8 MiB
+MAX_LINE_BYTES = 8 * 1024 * 1024
 MAX_LAN_PROBE_IPS = 4
 
 
-def _call_with_timeout(fn: Callable[[], Any], timeout: float) -> Tuple[Any, bool, Optional[BaseException]]:
-    """Run a blocking Resolve handshake/liveness call on a daemon thread with timeout.
-
-    Returns (result, timed_out, exception).
-    """
-    box: List[Any] = [None, None]
-
-    def _run() -> None:
-        try:
-            box[0] = fn()
-        except BaseException as exc:  # noqa: BLE001
-            box[1] = exc
-
-    t = threading.Thread(target=_run, daemon=True)
-    t.start()
-    t.join(timeout=timeout)
-    if t.is_alive():
-        return None, True, None
-    if box[1] is not None:
-        return None, False, box[1]
-    return box[0], False, None
+def _call_with_timeout(fn: Callable[[], Any], timeout: float) -> "concurrent.futures.Future[Any]":
+    call = ops.run_in_daemon_thread(fn)
+    concurrent.futures.wait([call], timeout=timeout)
+    return call
 
 
 _IFACE_HEADER_RE = re.compile(r"^([A-Za-z0-9_.:-]+):\s+flags=\d+<([^>]*)>")
 
 
 def _parse_local_ipv4s(*, primary_only: bool = True) -> List[str]:
-    """Return IPv4 addresses on UP,RUNNING non-loopback interfaces.
-
-    When `primary_only=True`, restricts to primary LAN interfaces (`en*` on macOS)
-    and caps results to avoid probing VPN/tunnel/bridge interfaces.
-    """
     try:
         proc = subprocess.run(
             ["ifconfig"],
@@ -115,12 +84,10 @@ def _parse_local_ipv4s(*, primary_only: bool = True) -> List[str]:
 
 
 def _lan_ipv4s() -> List[str]:
-    """Return primary UP,RUNNING non-loopback, non-link-local IPv4 addresses."""
     return _parse_local_ipv4s(primary_only=True)
 
 
 def _local_host_identities() -> Tuple[Set[str], Set[str]]:
-    """Return (allowed_local_ips, allowed_local_hostnames) for safe pinghosts filtering."""
     local_ips: Set[str] = {"127.0.0.1", "::1"}
     local_ips.update(_parse_local_ipv4s(primary_only=False))
     names: Set[str] = {"localhost"}
@@ -136,8 +103,6 @@ def _local_host_identities() -> Tuple[Set[str], Set[str]]:
 
 
 class ResolveSession:
-    """Lazy persistent connection to DaVinci Resolve (no per-call GetVersion probe)."""
-
     def __init__(self, mock_module: Optional[str] = None) -> None:
         self._dvr: Any = None
         self._resolve: Any = None
@@ -227,32 +192,38 @@ class ResolveSession:
 
     @classmethod
     def _check_liveness(cls, handle: Any, *, timeout: float = 5.0) -> bool:
-        """Detect wedged Resolve instances on connect under a strict timeout."""
-        alive, timed_out, _exc = _call_with_timeout(lambda: cls._probe_liveness_sync(handle), timeout=timeout)
-        if timed_out:
+        probe = _call_with_timeout(lambda: cls._probe_liveness_sync(handle), timeout=timeout)
+        if not probe.done():
             raise ops.OpError(
                 "Timed out checking DaVinci Resolve liveness (ProjectManager RPC hung; instance may have a modal dialog).",
                 code="TIMEOUT",
                 fix="Dismiss any modal dialog in DaVinci Resolve (or restart Resolve), then run `serval daemon restart`.",
                 retryable=True,
             )
-        return bool(alive)
+        return probe.exception() is None and bool(probe.result())
 
     def _connect_handle(self, dvr: Any) -> Tuple[Any, str]:
         handshake_timeout = max(0.2, float(os.environ.get("SERVAL_HANDSHAKE_TIMEOUT", "5.0")))
         last_exc: Optional[BaseException] = None
 
-        # 1. Fast path: local scriptapp("Resolve")
-        handle, timed_out, exc = _call_with_timeout(lambda: dvr.scriptapp("Resolve"), timeout=handshake_timeout)
-        if timed_out:
+        def _settled_value(call: "concurrent.futures.Future[Any]") -> Any:
+            nonlocal last_exc
+            if not call.done():
+                return None
+            if call.exception() is not None:
+                last_exc = call.exception()
+                return None
+            return call.result()
+
+        local_call = _call_with_timeout(lambda: dvr.scriptapp("Resolve"), timeout=handshake_timeout)
+        if not local_call.done():
             raise ops.OpError(
                 "Timed out connecting to DaVinci Resolve (scriptapp hung).",
                 code="TIMEOUT",
                 fix="Check if DaVinci Resolve has an open modal dialog, or restart Resolve and run `serval daemon restart`.",
                 retryable=True,
             )
-        if exc is not None:
-            last_exc = exc
+        handle = _settled_value(local_call)
         if handle is not None:
             return handle, "local"
 
@@ -260,17 +231,12 @@ class ResolveSession:
         if not self._mock_module and sys.platform == "darwin":
             lan_timeout = min(2.0, handshake_timeout)
             for ip in _lan_ipv4s():
-                h, h_to, h_exc = _call_with_timeout(lambda addr=ip: dvr.scriptapp("Resolve", addr), timeout=lan_timeout)
-                if h_exc is not None:
-                    last_exc = h_exc
+                h = _settled_value(_call_with_timeout(lambda addr=ip: dvr.scriptapp("Resolve", addr), timeout=lan_timeout))
                 if h is not None:
                     return h, f"lan:{ip}"
-            # 3. pinghosts("") fallback — strictly restricted to local host IPs/hostnames
             pinghosts = getattr(dvr, "pinghosts", None)
             if callable(pinghosts):
-                hosts, _, p_exc = _call_with_timeout(lambda: pinghosts(""), timeout=lan_timeout)
-                if p_exc is not None:
-                    last_exc = p_exc
+                hosts = _settled_value(_call_with_timeout(lambda: pinghosts(""), timeout=lan_timeout))
                 if isinstance(hosts, dict):
                     local_ips, local_names = _local_host_identities()
                     for key, info in hosts.items():
@@ -284,12 +250,9 @@ class ResolveSession:
                         if not is_local_ip:
                             continue
                         if host_label and host_label not in local_names and host_label != ip and not ip.startswith("127."):
-                            # If pinghosts reports a hostname that doesn't match local host, skip conservatively
                             if host_label.split(".")[0] not in local_names:
                                 continue
-                        h, _, h_exc = _call_with_timeout(lambda addr=ip: dvr.scriptapp("Resolve", addr), timeout=lan_timeout)
-                        if h_exc is not None:
-                            last_exc = h_exc
+                        h = _settled_value(_call_with_timeout(lambda addr=ip: dvr.scriptapp("Resolve", addr), timeout=lan_timeout))
                         if h is not None:
                             return h, f"pinghosts:{ip}"
 
@@ -577,7 +540,6 @@ class ServalDaemon:
         self._auth_token: Optional[str] = None
         lock_fd = self._acquire_lock()
         try:
-            # If another daemon already owns a live listening socket, exit cleanly without clobbering it.
             if self._is_socket_live():
                 return
             if os.path.exists(self.socket_path):

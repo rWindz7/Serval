@@ -1,20 +1,3 @@
-"""Production conform, clip replacement, batch edit, and roundtrip workflows for Serval.
-
-Encodes battle-tested DaVinci Resolve 21.2 guardrails:
-  - Every mutating workflow supports `dry_run=True` (zero Resolve writes, full impact preview).
-  - Never calls SaveProject() automatically.
-  - Filters transitions (`GetType() != "video"` or `GetMediaPoolItem() is None`) before AddTake.
-  - Unlinks full audio link groups (`[clip] + clip.GetLinkedItems()`) before AddTake and returns
-    link groups so `finalize_takes` can restore them.
-  - Checks transition counts & Start/End/LeftOffset before/after AddTake and ReplaceClip.
-  - Enforces explicit range on stills in AddTake so stills are not truncated to 250 frames.
-  - Audits global timeline usage + optional ffprobe delta + reversed clips before ReplaceClip.
-  - Checks target-track collisions before AppendToTimeline (prevents silent truncation).
-  - Chunks MediaPool.MoveClips to <= 60 items per call with UUID readback verification.
-  - Strips `ReplaceExistingFilesInPlace` from SetRenderSettings, handles `MarkIn == 0`,
-    and enforces inclusive `MarkOut = endFrame - 1`.
-"""
-
 from __future__ import annotations
 
 import json
@@ -26,8 +9,6 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 
 class WorkflowError(RuntimeError):
-    """Structured workflow error carrying diagnostic code, fix hint, and retryable flag."""
-
     def __init__(
         self,
         message: str,
@@ -57,8 +38,6 @@ class WorkflowError(RuntimeError):
 
 
 class StaleHandleError(WorkflowError):
-    """Raised when the cached DaVinci Resolve proxy is dead or disconnected."""
-
     def __init__(self, message: str, *, fix: Optional[str] = None) -> None:
         super().__init__(
             message,
@@ -152,7 +131,6 @@ def _is_image_sequence_path(file_path: str) -> bool:
 
 
 def _image_sequence_exists(file_path: str) -> bool:
-    """Check whether a Resolve image-sequence pattern like `shot.[0001-0100].exr` exists on disk."""
     base = os.path.basename(file_path)
     m = _IMAGE_SEQ_RE.search(base)
     if not m:
@@ -189,7 +167,6 @@ def _is_virtual_clip(clip_type: Any) -> bool:
 
 
 def _is_transition_item(it: Any) -> bool:
-    """Detect timeline transitions without miscounting titles/generators on Resolve 21.2+."""
     itype = _safe(it.GetType)
     if itype is not None:
         return str(itype).strip().lower() == "transition"
@@ -306,7 +283,6 @@ def _parse_fps(raw: Any, default: float = 24.0) -> float:
 
 
 def _walk_media_pool(mp: Any) -> List[Tuple[str, Any, Any]]:
-    """Return list of (folder_path, folder_obj, clip_obj) across the entire Media Pool."""
     out: List[Tuple[str, Any, Any]] = []
 
     def walk(folder: Any, path: str) -> None:
@@ -322,7 +298,6 @@ def _walk_media_pool(mp: Any) -> List[Tuple[str, Any, Any]]:
 
 
 def _find_folder_by_path(mp: Any, folder_path: str, *, create: bool = False) -> Any:
-    """Resolve folder strictly step-by-step from Master root (avoids ambiguous global name search)."""
     parts = [p for p in folder_path.strip("/").split("/") if p]
     root = _safe(mp.GetRootFolder)
     if root is None:
@@ -379,7 +354,6 @@ def _find_single_mpi(
     if media_id:
         if media_id in by_id:
             return by_id[media_id]
-        # Allow unique 6+ char UUID prefix shorthand for convenience
         if len(media_id) >= 6:
             pref = [c for uid, c in by_id.items() if uid.startswith(media_id)]
             if len(pref) == 1:
@@ -517,11 +491,7 @@ def _ffprobe_info(path: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-# ── 1. Conform Audit (always read-only) ──────────────────────────────────────
-
-
 def op_conform_audit(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-    """One-shot read-only conform health check of the current/named timeline."""
     proj = _get_project(resolve)
     tl = _get_timeline(resolve, spec.get("timeline"))
     tl_fps = _timeline_fps(tl, proj)
@@ -585,7 +555,6 @@ def op_conform_audit(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
                     is_still_item = _is_still_clip(clip_type, fpath if isinstance(fpath, str) else "", clip_frames)
                     spd = _safe(it.GetSpeed)
                     pct = spd.get("Percentage") if isinstance(spd, dict) else None
-                    # Detect all non-100% speeds including 0% freeze frames and <0% reversed clips (excluding stills)
                     if not is_still_item and pct is not None and abs(float(pct) - 100.0) > 1e-3:
                         retimed.append({**entry, "percentage": pct})
 
@@ -637,9 +606,6 @@ def op_conform_audit(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-# ── 2. AddTake Conform & Finalize ────────────────────────────────────────────
-
-
 def op_add_take_conform(
     resolve: Any,
     spec: Dict[str, Any],
@@ -647,7 +613,6 @@ def op_add_take_conform(
     dry_run: bool,
     resolve_target_fn: Callable[[Any, Any], List[Any]],
 ) -> Dict[str, Any]:
-    """Safe AddTake conform / single-timeline clip replacement with audio-unlink & transition checks."""
     proj = _get_project(resolve)
     mp = proj.GetMediaPool()
     tl = _get_timeline(resolve, spec.get("timeline"))
@@ -674,15 +639,19 @@ def op_add_take_conform(
     failed: List[Dict[str, Any]] = []
     saved_link_groups: List[List[str]] = []
 
-    processed = 0
+    take_limit = int(limit) if limit is not None else None
+    takes_attempted = 0
+
+    def _take_limit_reached() -> bool:
+        return take_limit is not None and takes_attempted >= take_limit
+
     for m_idx, entry in enumerate(mappings):
-        if limit is not None and processed >= int(limit):
+        if _take_limit_reached():
             break
         if not isinstance(entry, dict):
             failed.append({"mappingIndex": m_idx, "error": "Mapping entry must be an object"})
             continue
 
-        # Locate target timeline items
         target_sel = entry.get("target")
         if target_sel is None:
             if entry.get("clipId"):
@@ -724,7 +693,7 @@ def op_add_take_conform(
         new_start_tc = _safe(lambda m=new_mpi: m.GetClipProperty("Start TC"))
 
         for it in items:
-            if limit is not None and processed >= int(limit):
+            if _take_limit_reached():
                 break
 
             uid = _safe(it.GetUniqueId)
@@ -733,19 +702,20 @@ def op_add_take_conform(
             cur_uid = _safe(cur_mpi.GetUniqueId) if cur_mpi else None
             cur_path = (_safe(lambda m=cur_mpi: m.GetClipProperty("File Path")) if cur_mpi else "") or ""
 
-            if skip_if_matched and (cur_uid == new_uid or (new_path and cur_path and os.path.realpath(cur_path) == os.path.realpath(new_path))):
+            already_conformed = cur_uid == new_uid or bool(
+                new_path and cur_path and os.path.realpath(cur_path) == os.path.realpath(new_path)
+            )
+            if skip_if_matched and already_conformed:
                 skipped.append({"id": uid, "name": name, "reason": "already_conformed"})
                 continue
 
-            # Increment `processed` ONLY after `skip_if_matched` so `limit` supports idempotent resume!
-            processed += 1
+            takes_attempted += 1
 
             start_before = _safe(it.GetStart)
             end_before = _safe(it.GetEnd)
             dur_before = _safe(it.GetDuration) or 0
-            left_before = _safe(it.GetLeftOffset) or 0
+            left_offset_tl_frames = _safe(it.GetLeftOffset) or 0
 
-            # Compute startFrame / endFrame
             sf = entry.get("startFrame")
             ef = entry.get("endFrame")
             new_frames = _safe(lambda m=new_mpi: m.GetClipProperty("Frames"))
@@ -774,8 +744,7 @@ def op_add_take_conform(
                 p_tc_f = _tc_to_frames(cur_start_tc, cur_fps)
                 n_tc_f = _tc_to_frames(new_start_tc, new_fps)
                 if p_tc_f is not None and n_tc_f is not None and abs(cur_fps - new_fps) < 0.05:
-                    # Scale left_before (timeline FPS) -> source clip FPS before combining with Start TC!
-                    left_in_src = float(left_before) * (cur_fps / tl_fps)
+                    left_in_src = float(left_offset_tl_frames) * (cur_fps / tl_fps)
                     calc_left = int(round(p_tc_f + left_in_src - n_tc_f))
                     if calc_left >= 0:
                         sf = calc_left
@@ -786,10 +755,9 @@ def op_add_take_conform(
                             f"negative_start_tc_offset(calc_left={calc_left}); new media starts after proxy in-point"
                         )
                 elif entry.get("useLeftOffset"):
-                    sf = int(round(float(left_before) * (new_fps / tl_fps)))
+                    sf = int(round(float(left_offset_tl_frames) * (new_fps / tl_fps)))
                     ef = sf + int(round(dur_before * (new_fps / tl_fps)))
 
-            # Deduplicate `[it] + linked` by UID (in case Resolve's GetLinkedItems() includes `it`)
             linked = _iter_values(_safe(it.GetLinkedItems))
             seen_link_keys: Set[str] = set()
             link_group_objs: List[Any] = []
@@ -809,7 +777,7 @@ def op_add_take_conform(
                 "name": name,
                 "start": start_before,
                 "end": end_before,
-                "leftOffset": left_before,
+                "leftOffset": left_offset_tl_frames,
                 "newMediaName": _safe(new_mpi.GetName),
                 "newMediaId": new_uid,
                 "startFrame": sf,
@@ -845,7 +813,6 @@ def op_add_take_conform(
                 ok = bool(it.AddTake(new_mpi))
 
             if not ok:
-                # Re-link immediately if AddTake refused (and do NOT record in saved_link_groups!)
                 if unlinked:
                     _safe(lambda: tl.SetClipsLinked(link_group_objs, True))
                 failed.append({**plan_row, "error": "AddTake returned False"})
@@ -966,7 +933,6 @@ def op_finalize_takes(
     dry_run: bool,
     resolve_target_fn: Callable[[Any, Any], List[Any]],
 ) -> Dict[str, Any]:
-    """Finalize selected takes on target items (or all take-selectors on timeline) and optionally restore links."""
     tl = _get_timeline(resolve, spec.get("timeline"))
     target_sel = spec.get("target")
     if target_sel is not None:
@@ -1008,7 +974,6 @@ def op_finalize_takes(
         else:
             failed.append({"id": _safe(it.GetUniqueId), "name": _safe(it.GetName)})
 
-    # Restore saved link groups by uniqueId
     restored_groups = 0
     if restore_groups:
         id_map: Dict[str, Any] = {}
@@ -1032,11 +997,7 @@ def op_finalize_takes(
     }
 
 
-# ── 3. Safe MediaPool ReplaceClip ────────────────────────────────────────────
-
-
 def _resolve_mpi_probe_fallback(mpi: Any, tl_fps: float = 24.0) -> Optional[Dict[str, Any]]:
-    """Build probe-like metadata from Resolve clip properties when file is offline or ffprobe unavailable."""
     raw_fps = _safe(lambda m=mpi: m.GetClipProperty("FPS"))
     raw_frames = _safe(lambda m=mpi: m.GetClipProperty("Frames"))
     raw_res = _safe(lambda m=mpi: m.GetClipProperty("Resolution"))
@@ -1071,7 +1032,6 @@ def _resolve_mpi_probe_fallback(mpi: Any, tl_fps: float = 24.0) -> Optional[Dict
 
 
 def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
-    """Global MediaPoolItem replacement with cross-timeline usage audit, ffprobe check & track snapshot."""
     proj = _get_project(resolve)
     mp = proj.GetMediaPool()
     cur_tl = _safe(proj.GetCurrentTimeline)
@@ -1085,7 +1045,6 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
     allow_mismatch = bool(spec.get("allowMismatch", False))
     mp_index = _index_media_pool(mp)
 
-    # Audit usage across current timeline
     usage_by_mpi_id: Dict[str, List[Dict[str, Any]]] = {}
     reversed_by_mpi_id: Dict[str, List[Dict[str, Any]]] = {}
     if cur_tl is not None:
@@ -1116,7 +1075,6 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
                             "sourceEnd": src_e,
                         })
 
-    # Pass 1: Validate ALL entries before mutating ANY MediaPoolItem.
     validated: List[Tuple[Any, str, bool, Dict[str, Any]]] = []
     for idx, r in enumerate(replacements):
         if not isinstance(r, dict):
@@ -1205,7 +1163,6 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
             "plan": [rep for _, _, _, rep in validated],
         }
 
-    # Pass 2: Execute replacements after all entries passed validation.
     snap_before = _video_track_snapshot(cur_tl) if cur_tl is not None else {}
     results: List[Dict[str, Any]] = []
     for mpi, new_path, preserve, item_report in validated:
@@ -1236,11 +1193,7 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
     }
 
 
-# ── 4. Safe Batch Append (Collision Check + Chained GetEnd + Resume) ─────────
-
-
 def _estimate_append_duration_tl(entry: Dict[str, Any], mpi: Any, tl_fps: float) -> float:
-    """Estimate appended clip duration in timeline frames, scaling from clip FPS -> timeline FPS."""
     clip_fps = _parse_fps(_safe(lambda m=mpi: m.GetClipProperty("FPS")), tl_fps)
     scale = (tl_fps / clip_fps) if clip_fps > 0 else 1.0
     if entry.get("startFrame") is not None and entry.get("endFrame") is not None:
@@ -1260,7 +1213,6 @@ def _estimate_append_duration_tl(entry: Dict[str, Any], mpi: Any, tl_fps: float)
 
 
 def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
-    """Append clips with track-occupancy collision checks, GetEnd chaining, and idempotent resume."""
     proj = _get_project(resolve)
     mp = proj.GetMediaPool()
     tl = _get_timeline(resolve, spec.get("timeline"))
@@ -1276,7 +1228,6 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
 
     mp_index = _index_media_pool(mp)
 
-    # Index existing intervals per (trackType, trackIndex)
     occupied: Dict[Tuple[str, int], List[Tuple[float, float]]] = {}
     existing_starts: Dict[Tuple[str, int], set] = {}
     for tt in ("video", "audio"):
@@ -1364,7 +1315,6 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
                                 "conflictsWith": [os_, oe_],
                             })
                             break
-            # Record planned intervals in `occupied` & `existing_starts` to catch intra-batch collisions!
             for chk_tt, chk_ti in check_tracks:
                 occupied.setdefault((chk_tt, chk_ti), []).append((rec_f, rec_end))
                 existing_starts.setdefault((chk_tt, chk_ti), set()).add(int(round(rec_f)))
@@ -1405,7 +1355,6 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
         )
 
     # Resolve's AppendToTimeline ALWAYS writes to the CURRENT timeline.
-    # Switch to `tl` if it differs from the current timeline and restore in `finally`.
     prev_tl = _safe(proj.GetCurrentTimeline)
     switched_tl = False
     tl_key = _obj_key(tl)
@@ -1422,7 +1371,6 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
     appended_report: List[Dict[str, Any]] = []
     try:
         if chain_from_end:
-            # Sequential placement per track using actual GetEnd() of previous clip (prevents 1-frame rounding gaps)
             live_cursors: Dict[Tuple[str, int], float] = {}
             for info, track_key in resolved_infos:
                 cur_info = dict(info)
@@ -1464,11 +1412,7 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
     }
 
 
-# ── 5. Chunked MoveClips with UUID Readback Verification ─────────────────────
-
-
 def op_batch_move_clips(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
-    """Move MediaPoolItems in <=60-item batches with independent UUID readback verification."""
     proj = _get_project(resolve)
     mp = proj.GetMediaPool()
     moves = spec.get("moves")
@@ -1478,7 +1422,6 @@ def op_batch_move_clips(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
     chunk_size = max(1, min(int(spec.get("chunkSize", 60)), 60))
     mp_index = _index_media_pool(mp)
 
-    # Pass 1: Validate ALL move entries before moving ANY clips.
     validated: List[Tuple[str, bool, bool, List[Any], Set[str], int]] = []
     for idx, m in enumerate(moves):
         if not isinstance(m, dict):
@@ -1515,7 +1458,6 @@ def op_batch_move_clips(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
                 unverifiable += 1
         validated.append((target_path, create_folder, folder_exists, clip_objs, wanted_ids, unverifiable))
 
-    # Pass 2: Return dry-run preview OR execute moves.
     report = []
     for target_path, create_folder, folder_exists, clip_objs, wanted_ids, unverifiable in validated:
         if dry_run:
@@ -1552,9 +1494,6 @@ def op_batch_move_clips(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
         report.append(row)
 
     return {"dryRun": dry_run, "moves": report}
-
-
-# ── 6. Safe Batch Render Ranges & Timeline Export (Roundtrip) ────────────────
 
 
 EXPORT_FORMAT_MAP = {
@@ -1612,7 +1551,6 @@ def op_export_timeline(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> 
 
 
 def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
-    """Queue safe render jobs with MarkIn==0 safety, MarkOut=end-1, explicit resolution, and no ReplaceExistingFilesInPlace."""
     proj = _get_project(resolve)
     tl = _get_timeline(resolve, spec.get("timeline"))
     preset = spec.get("preset")
@@ -1632,7 +1570,6 @@ def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool)
         base_settings["FormatWidth"] = int(fmt_w)
     if fmt_h is not None:
         base_settings["FormatHeight"] = int(fmt_h)
-    # Resolve 21.2.1 roundtrip render settings
     if "renderAtSourceResolution" in spec and spec["renderAtSourceResolution"] is not None:
         base_settings["RenderAtSourceResolution"] = bool(spec["renderAtSourceResolution"])
     if "disableSizingAndBlanking" in spec and spec["disableSizingAndBlanking"] is not None:
@@ -1641,13 +1578,13 @@ def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool)
         base_settings["FlatPass"] = int(spec["flatPass"])
     base_settings["TargetDir"] = target_dir
 
-    # Distinguish explicit empty `"jobs": []` (queue 0 jobs cleanly, NEVER render!) from omitted `jobs` (`None` -> `[{}]`).
     jobs_raw = spec.get("jobs")
-    if jobs_raw is None:
+    jobs_given = jobs_raw is not None
+    if not jobs_given:
         jobs: List[Dict[str, Any]] = [{}]
+    elif not isinstance(jobs_raw, list):
+        raise WorkflowError("'jobs' must be a list of render job objects", code="INVALID_PARAMS")
     else:
-        if not isinstance(jobs_raw, list):
-            raise WorkflowError("'jobs' must be a list of render job objects", code="INVALID_PARAMS")
         jobs = jobs_raw
 
     start_render = bool(spec.get("startRender", False))
@@ -1784,11 +1721,7 @@ def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool)
     return result
 
 
-# ── 7. Batch Color Space / IDT Setter with Per-Item Readback ─────────────────
-
-
 def op_set_color_space_batch(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
-    """Batch write Input Color Space or IDT on MediaPoolItems with mandatory readback verification."""
     proj = _get_project(resolve)
     mp = proj.GetMediaPool()
     prop = str(spec.get("property", "Input Color Space"))
@@ -1801,7 +1734,6 @@ def op_set_color_space_batch(resolve: Any, spec: Dict[str, Any], *, dry_run: boo
 
     mp_index = _index_media_pool(mp)
 
-    # Pass 1: Validate ALL entries before mutating ANY clip.
     validated: List[Tuple[Any, str, Dict[str, Any]]] = []
     for idx, entry in enumerate(items):
         if not isinstance(entry, dict):
@@ -1827,7 +1759,6 @@ def op_set_color_space_batch(resolve: Any, spec: Dict[str, Any], *, dry_run: boo
     if dry_run:
         return {"dryRun": True, "property": prop, "wouldUpdate": len(validated), "plan": [row for _, _, row in validated]}
 
-    # Pass 2: Execute writes + readback verification.
     results = []
     mismatches = 0
     for mpi, want, row in validated:
@@ -1847,11 +1778,7 @@ def op_set_color_space_batch(resolve: Any, spec: Dict[str, Any], *, dry_run: boo
     }
 
 
-# ── 8. Resolve 21.2.1 Folder Rename & Compound Decompose ─────────────────────
-
-
 def op_rename_bin(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
-    """Rename a MediaPool folder via Resolve 21.2.1 Folder.SetName with readback verification."""
     proj = _get_project(resolve)
     mp = proj.GetMediaPool()
     folder_path = _require(spec, "path", non_empty_str=True)
@@ -1895,7 +1822,6 @@ def op_decompose_compound(
     dry_run: bool,
     resolve_target_fn: Callable[[Any, Any], List[Any]],
 ) -> Dict[str, Any]:
-    """Decompose compound clip(s) in place via Resolve 21.2.1 TimelineItem.DecomposeInPlace."""
     tl = _get_timeline(resolve, spec.get("timeline"))
     raw_items = resolve_target_fn(tl, spec.get("target"))
     decompose_linked = bool(spec.get("decomposeLinked", False))
