@@ -701,7 +701,7 @@ def op_finalize_takes(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> D
     }
 
 
-def _resolve_mpi_probe_fallback(mpi: Any, tl_fps: float = 24.0) -> Optional[Dict[str, Any]]:
+def _resolve_mpi_probe_fallback(mpi: Any) -> Optional[Dict[str, Any]]:
     raw_fps = _clip_prop(mpi, "FPS")
     raw_res = _clip_prop(mpi, "Resolution")
     fps = _parse_fps(raw_fps, 0.0) if raw_fps not in (None, "") else None
@@ -816,7 +816,7 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
         if check_ffprobe:
             old_info = _ffprobe_info(old_path) if old_path else None
             if old_info is None:
-                old_info = _resolve_mpi_probe_fallback(mpi, tl_fps)
+                old_info = _resolve_mpi_probe_fallback(mpi)
             new_info = _ffprobe_info(new_path)
             probe_cmp = {"old": old_info, "new": new_info}
             if old_info and new_info:
