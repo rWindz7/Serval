@@ -8,7 +8,6 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::daemon::connect_or_spawn;
 use crate::error::CliError;
 use crate::json;
 
@@ -67,13 +66,13 @@ pub fn connect_endpoint(endpoint_file: &Path) -> Result<ClientConn, String> {
     })
 }
 
-pub fn rpc_call(
+pub fn call(
+    conn: ClientConn,
     cmd: &str,
     args_json: &str,
-    auto_spawn: bool,
     timeout_secs: u64,
 ) -> Result<Reply, CliError> {
-    let ClientConn { stream, token } = connect_or_spawn(auto_spawn)?;
+    let ClientConn { stream, token } = conn;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout_secs)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
@@ -208,16 +207,6 @@ mod tests {
             .map(|n| n.trim().parse::<usize>().unwrap())
             .product();
         assert_eq!(value, MAX_LINE_BYTES);
-    }
-
-    #[test]
-    fn missing_daemon_is_daemon_not_running() {
-        std::env::set_var(
-            "SERVAL_SOCKET",
-            std::env::temp_dir().join("serval-test-missing.sock"),
-        );
-        let err = rpc_call("ping", "{}", false, 1).unwrap_err();
-        assert_error(&err, "DAEMON_NOT_RUNNING", true, false);
     }
 
     #[test]

@@ -3,10 +3,10 @@ use std::io::{self, Read};
 
 use crate::api_search;
 use crate::audit::read_audit_history;
-use crate::daemon::{log_path, restart_daemon, stop_daemon};
+use crate::daemon::{log_path, restart_daemon, rpc, rpc_no_spawn, stop_daemon};
 use crate::doctor::run_doctor;
 use crate::error::CliError;
-use crate::ipc::{rpc_call, Reply};
+use crate::ipc::Reply;
 use crate::json;
 
 pub enum Output {
@@ -171,23 +171,7 @@ fn parse_int<T: std::str::FromStr + std::fmt::Display>(raw: &str, flag: &str) ->
     raw.parse::<T>().map_err(|_| format!("Invalid {flag}"))
 }
 
-pub fn rpc(cmd: &str, args_json: &str, timeout_secs: u64) -> Result<Output, CliError> {
-    rpc_call(cmd, args_json, true, timeout_secs).map(Output::Json)
-}
-
-fn cmd_audit(args: &[String]) -> Result<Output, CliError> {
-    let fields = parse_flags("audit", args, AUDIT)?;
-    let history = fields.get("history").and_then(|n| n.parse::<usize>().ok());
-    if fields.has("timeline") && history.is_some() {
-        return Err("--timeline cannot be combined with --history".into());
-    }
-    match history {
-        Some(n) => Ok(read_audit_history(n)?),
-        None => rpc("audit", &fields.build(), 60),
-    }
-}
-
-fn cmd_do(args: &[String]) -> Result<Output, CliError> {
+fn do_payload(args: &[String]) -> Result<String, String> {
     let mut ops_raw: Option<String> = None;
     let mut snapshot = false;
     let mut dry_run = false;
@@ -207,7 +191,7 @@ fn cmd_do(args: &[String]) -> Result<Output, CliError> {
             other if !other.starts_with('-') && ops_raw.is_none() => {
                 ops_raw = Some(other.to_string());
             }
-            other => return Err(format!("Unknown do flag: {other}").into()),
+            other => return Err(format!("Unknown do flag: {other}")),
         }
         i += 1;
     }
@@ -222,13 +206,12 @@ fn cmd_do(args: &[String]) -> Result<Output, CliError> {
     let single_line = json::parse_container(trimmed)
         .map_err(|e| format!("Invalid ops JSON: {e}"))?
         .compact();
-    let payload = format!(
+    Ok(format!(
         "{{\"ops\":{single_line},\"dry_run\":{dry_run},\"snapshot\":{snapshot},\"stop_on_error\":{stop_on_error}}}"
-    );
-    rpc("do", &payload, 300)
+    ))
 }
 
-fn cmd_diff(args: &[String]) -> Result<Output, CliError> {
+fn diff_payload(args: &[String]) -> Result<String, String> {
     let fields = parse_flags("diff", args, DIFF)?;
     if !fields.has("a") {
         return Err("diff requires --a <timelineA>".into());
@@ -236,10 +219,10 @@ fn cmd_diff(args: &[String]) -> Result<Output, CliError> {
     if !fields.has("frames") {
         return Err("diff requires --frames <f1,f2,...>".into());
     }
-    rpc("diff", &fields.build(), 180)
+    Ok(fields.build())
 }
 
-fn cmd_exec(args: &[String]) -> Result<Output, CliError> {
+fn exec_payload(args: &[String]) -> Result<(String, u64), String> {
     let mut code: Option<String> = None;
     let mut timeout: u64 = 30;
     let mut i = 0;
@@ -259,7 +242,7 @@ fn cmd_exec(args: &[String]) -> Result<Output, CliError> {
             other if !other.starts_with('-') && code.is_none() => {
                 code = Some(other.to_string());
             }
-            other => return Err(format!("Unknown exec flag: {other}").into()),
+            other => return Err(format!("Unknown exec flag: {other}")),
         }
         i += 1;
     }
@@ -268,7 +251,7 @@ fn cmd_exec(args: &[String]) -> Result<Output, CliError> {
         None => read_stdin_all()?,
     };
     let payload = format!("{{\"code\":{},\"timeout\":{timeout}}}", json::escape(&src));
-    rpc("exec", &payload, timeout.saturating_add(10))
+    Ok((payload, timeout.saturating_add(10)))
 }
 
 fn cmd_api(args: &[String]) -> Result<Output, CliError> {
@@ -321,8 +304,8 @@ fn cmd_daemon(args: &[String]) -> Result<Output, CliError> {
     }
     let action = args.first().map(|s| s.as_str()).unwrap_or("status");
     match action {
-        "status" => rpc_call("ping", "{}", false, 5).map(Output::Json),
-        "start" => rpc("ping", "{}", 10),
+        "status" => rpc_no_spawn("ping", "{}", 5).map(Output::Json),
+        "start" => rpc("ping", "{}", 10).map(Output::Json),
         "stop" => stop_daemon(),
         "restart" => restart_daemon(),
         "log" => {
@@ -338,34 +321,38 @@ fn cmd_daemon(args: &[String]) -> Result<Output, CliError> {
 }
 
 pub fn run(sub: &str, args: &[String]) -> Result<Output, CliError> {
-    match sub {
-        "status" => {
-            parse_flags("status", args, &[])?;
-            rpc("status", "{}", 30)
-        }
+    let (payload, timeout) = match sub {
+        "status" => (parse_flags("status", args, &[])?.build(), 30),
         "doctor" => {
             let flags = parse_flags(
                 "doctor",
                 args,
                 &[Flag(&["--no-probe"], Field::True(&["no_probe"]))],
             )?;
-            Ok(run_doctor(flags.has("no_probe")))
+            return Ok(run_doctor(flags.has("no_probe")));
         }
-        "inspect" => rpc(
-            "inspect",
-            &parse_flags("inspect", args, INSPECT)?.build(),
-            60,
-        ),
-        "audit" => cmd_audit(args),
-        "do" => cmd_do(args),
-        "frame" => rpc("frame", &parse_flags("frame", args, FRAME)?.build(), 120),
-        "thumbs" => rpc("thumbs", &parse_flags("thumbs", args, THUMBS)?.build(), 120),
-        "diff" => cmd_diff(args),
-        "exec" => cmd_exec(args),
-        "api" => cmd_api(args),
-        "daemon" => cmd_daemon(args),
-        other => Err(format!("Unknown command: {other} (run `serval --help`)").into()),
-    }
+        "inspect" => (parse_flags("inspect", args, INSPECT)?.build(), 60),
+        "audit" => {
+            let fields = parse_flags("audit", args, AUDIT)?;
+            let history = fields.get("history").and_then(|n| n.parse::<usize>().ok());
+            if fields.has("timeline") && history.is_some() {
+                return Err("--timeline cannot be combined with --history".into());
+            }
+            if let Some(n) = history {
+                return Ok(read_audit_history(n)?);
+            }
+            (fields.build(), 60)
+        }
+        "do" => (do_payload(args)?, 300),
+        "frame" => (parse_flags("frame", args, FRAME)?.build(), 120),
+        "thumbs" => (parse_flags("thumbs", args, THUMBS)?.build(), 120),
+        "diff" => (diff_payload(args)?, 180),
+        "exec" => exec_payload(args)?,
+        "api" => return cmd_api(args),
+        "daemon" => return cmd_daemon(args),
+        other => return Err(format!("Unknown command: {other} (run `serval --help`)").into()),
+    };
+    rpc(sub, &payload, timeout).map(Output::Json)
 }
 
 #[cfg(test)]

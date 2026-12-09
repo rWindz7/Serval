@@ -9,9 +9,9 @@ use std::time::Instant;
 use crate::api_search;
 use crate::audit::audit_log_path;
 use crate::cli::Output;
-use crate::daemon::{find_daemon_script, find_python, socket_path};
+use crate::daemon::{find_daemon_script, find_python, rpc, socket_path};
 use crate::env_nonempty;
-use crate::ipc::{connect_endpoint, rpc_call, Reply};
+use crate::ipc::{connect_endpoint, Reply};
 use crate::json::{self, Obj};
 
 fn check_resolve_process() -> bool {
@@ -198,8 +198,7 @@ pub fn run_doctor(no_probe: bool) -> Output {
         Obj::default().raw("skipped", true).build()
     } else {
         let tp = Instant::now();
-        let spawn_daemon_if_missing = true;
-        match rpc_call("status", "{}", spawn_daemon_if_missing, 10) {
+        match rpc("status", "{}", 10) {
             Ok(Reply { body, ok }) => {
                 let ms = tp.elapsed().as_secs_f64() * 1000.0;
                 if !ok {

@@ -18,10 +18,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::audit::audit_log_path;
-use crate::cli::{rpc, Output};
+use crate::cli::Output;
 use crate::env_nonempty;
 use crate::error::CliError;
-use crate::ipc::{connect_endpoint, rpc_call, ClientConn};
+use crate::ipc::{self, connect_endpoint, ClientConn, Reply};
 use crate::json;
 
 #[cfg(unix)]
@@ -467,20 +467,28 @@ fn spawn_daemon(sock: &Path, pid: &Path, log: &Path) -> Result<ClientConn, CliEr
     ))
 }
 
-pub fn connect_or_spawn(auto_spawn: bool) -> Result<ClientConn, CliError> {
+pub fn rpc(cmd: &str, args_json: &str, timeout_secs: u64) -> Result<Reply, CliError> {
+    ipc::call(connect_or_spawn()?, cmd, args_json, timeout_secs)
+}
+
+pub fn rpc_no_spawn(cmd: &str, args_json: &str, timeout_secs: u64) -> Result<Reply, CliError> {
     let sock = socket_path();
-    if let Ok(conn) = connect_endpoint(&sock) {
-        return Ok(conn);
-    }
-    if !auto_spawn {
-        return Err(CliError::new(
+    let conn = connect_endpoint(&sock).map_err(|_| {
+        CliError::new(
             "DAEMON_NOT_RUNNING",
             format!("Serval daemon is not running at {}", sock.display()),
             true,
             None,
-        ));
-    }
+        )
+    })?;
+    ipc::call(conn, cmd, args_json, timeout_secs)
+}
 
+fn connect_or_spawn() -> Result<ClientConn, CliError> {
+    let sock = socket_path();
+    if let Ok(conn) = connect_endpoint(&sock) {
+        return Ok(conn);
+    }
     let _guard = FlockGuard::acquire(&sock).map_err(spawn_failed)?;
     if let Ok(conn) = connect_endpoint(&sock) {
         return Ok(conn);
@@ -561,7 +569,7 @@ pub fn stop_daemon() -> Result<Output, CliError> {
     let pid_file = pid_path();
     let pid_from_file = read_pid_file(&pid_file);
 
-    match rpc_call("shutdown", "{}", false, 5) {
+    match rpc_no_spawn("shutdown", "{}", 5) {
         Ok(reply) => {
             let pid = json::parse(&reply.body)
                 .ok()
@@ -617,12 +625,24 @@ pub fn restart_daemon() -> Result<Output, CliError> {
     } else if let Some(stale_pid) = read_pid_file(&pid_file) {
         cleanup_stopped_daemon_files(&sock, &pid_file, stale_pid);
     }
-    rpc("ping", "{}", 10)
+    rpc("ping", "{}", 10).map(Output::Json)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_daemon_is_daemon_not_running() {
+        env::set_var(
+            "SERVAL_SOCKET",
+            env::temp_dir().join("serval-test-missing.sock"),
+        );
+        let err = rpc_no_spawn("ping", "{}", 1).unwrap_err();
+        assert_eq!(err.code, "DAEMON_NOT_RUNNING", "{}", err.message);
+        assert!(err.retryable);
+        assert!(err.fix.is_none());
+    }
 
     #[test]
     fn serval_daemon_cmdline_matcher_rejects_unrelated_processes() {
