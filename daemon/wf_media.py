@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
 from resolve_core import (
     ServalError,
@@ -206,6 +206,15 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
     }
 
 
+class _FolderMove(NamedTuple):
+    target_path: str
+    create_folder: bool
+    folder_exists: bool
+    clips: List[Any]
+    wanted_ids: Set[str]
+    unverifiable: int
+
+
 def op_batch_move_clips(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
     proj = get_project(resolve)
     mp = proj.GetMediaPool()
@@ -214,7 +223,7 @@ def op_batch_move_clips(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
     chunk_size = max(1, min(int(spec.get("chunkSize", 60)), 60))
     mp_index = MediaPoolIndex(mp)
 
-    validated: List[Tuple[str, bool, bool, List[Any], Set[str], int]] = []
+    validated: List[_FolderMove] = []
     for idx, m in enumerate(moves):
         require_object(m, f"Move entry #{idx}")
         target_path = require(m, "targetFolder", non_empty_str=True, where="")
@@ -247,24 +256,23 @@ def op_batch_move_clips(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
                 wanted_ids.add(str(u))
             else:
                 unverifiable += 1
-        validated.append((target_path, create_folder, folder_exists, clip_objs, wanted_ids, unverifiable))
+        validated.append(_FolderMove(target_path, create_folder, folder_exists, clip_objs, wanted_ids, unverifiable))
 
     report = []
-    for target_path, create_folder, folder_exists, clip_objs, wanted_ids, unverifiable in validated:
+    for mv in validated:
         if dry_run:
             report.append({
-                "targetFolder": target_path,
-                "folderExists": folder_exists,
-                "wouldCreate": (not folder_exists) and create_folder,
-                "clipCount": len(clip_objs),
-                "chunks": (len(clip_objs) + chunk_size - 1) // chunk_size,
+                "targetFolder": mv.target_path,
+                "folderExists": mv.folder_exists,
+                "wouldCreate": (not mv.folder_exists) and mv.create_folder,
+                "clipCount": len(mv.clips),
+                "chunks": (len(mv.clips) + chunk_size - 1) // chunk_size,
             })
             continue
 
-        target_folder = find_folder_by_path(mp, target_path, create=create_folder)
-        for i in range(0, len(clip_objs), chunk_size):
-            batch = clip_objs[i : i + chunk_size]
-            mp.MoveClips(batch, target_folder)
+        target_folder = find_folder_by_path(mp, mv.target_path, create=mv.create_folder)
+        for i in range(0, len(mv.clips), chunk_size):
+            mp.MoveClips(mv.clips[i : i + chunk_size], target_folder)
 
         # Independent UUID readback from target folder (MoveClips can silently skip items)
         landed_ids = {
@@ -272,16 +280,16 @@ def op_batch_move_clips(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
             for c in iter_values(safe(target_folder.GetClipList))
             if safe(c.GetUniqueId)
         }
-        missing = sorted(wanted_ids - landed_ids)
+        missing = sorted(mv.wanted_ids - landed_ids)
         row: Dict[str, Any] = {
-            "targetFolder": target_path,
-            "requested": len(clip_objs),
-            "verifiedLanded": len(wanted_ids) - len(missing),
+            "targetFolder": mv.target_path,
+            "requested": len(mv.clips),
+            "verifiedLanded": len(mv.wanted_ids) - len(missing),
             "missingIds": missing,
-            "verified": (len(missing) == 0) and (unverifiable == 0),
+            "verified": (len(missing) == 0) and (mv.unverifiable == 0),
         }
-        if unverifiable:
-            row["unverifiableCount"] = unverifiable
+        if mv.unverifiable:
+            row["unverifiableCount"] = mv.unverifiable
         report.append(row)
 
     return {"dryRun": dry_run, "moves": report}

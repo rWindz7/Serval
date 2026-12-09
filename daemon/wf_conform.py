@@ -396,13 +396,33 @@ def _restore_still_range(it: Any, start_before: Any, end_before: Any, start_afte
     return calls_ok
 
 
+class _TakePlan(NamedTuple):
+    row: Dict[str, Any]
+    item_id: Any
+    name: Any
+    start: Any
+    end: Any
+    start_frame: Any
+    end_frame: Any
+    warnings: Tuple[str, ...]
+    link_objs: List[Any]
+    linked_ids: List[str]
+    negative_offset: Optional[int]
+
+
+class _TakeOutcome(NamedTuple):
+    ok: bool
+    row: Dict[str, Any]
+    saved_link_ids: Optional[List[str]]
+
+
 def _plan_take(
     it: Any,
     cur_mpi: Any,
     entry: Dict[str, Any],
     src: _TakeSource,
     tl_fps: float,
-) -> Tuple[Dict[str, Any], Tuple[List[Any], List[str]], Optional[int]]:
+) -> _TakePlan:
     start_before = safe(it.GetStart)
     end_before = safe(it.GetEnd)
     dur_before = safe(it.GetDuration) or 0
@@ -421,10 +441,12 @@ def _plan_take(
     if negative_offset is not None:
         warnings.append(f"negative_start_tc_offset(calc_left={negative_offset}); new media starts after proxy in-point")
 
-    link_group = _link_group(it)
+    link_objs, linked_ids = _link_group(it)
+    item_id = safe(it.GetUniqueId)
+    name = safe(it.GetName)
     row = {
-        "id": safe(it.GetUniqueId),
-        "name": safe(it.GetName),
+        "id": item_id,
+        "name": name,
         "start": start_before,
         "end": end_before,
         "leftOffset": left_offset,
@@ -433,37 +455,30 @@ def _plan_take(
         "startFrame": sf,
         "endFrame": ef,
         "isStill": src.is_still,
-        "linkedGroupSize": len(link_group[1]),
-        "warnings": warnings,
+        "linkedGroupSize": len(linked_ids),
+        "warnings": list(warnings),
     }
-    return row, link_group, negative_offset
+    return _TakePlan(row, item_id, name, start_before, end_before, sf, ef, tuple(warnings), link_objs, linked_ids, negative_offset)
 
 
-def _apply_take(
-    tl: Any,
-    it: Any,
-    src: _TakeSource,
-    plan: Dict[str, Any],
-    link_group: Tuple[List[Any], List[str]],
-    options: _TakeOptions,
-) -> Tuple[bool, Dict[str, Any], Optional[List[str]]]:
-    link_objs, linked_ids = link_group
+def _apply_take(tl: Any, it: Any, src: _TakeSource, plan: _TakePlan, options: _TakeOptions) -> _TakeOutcome:
+    link_objs = plan.link_objs
     # Unlink the full audio link group before AddTake so linked audio is not overwritten
     unlinked = False
     if options.unlink_audio and len(link_objs) > 1:
         unlinked = bool(safe(lambda: tl.SetClipsLinked(link_objs, False), False))
 
-    if not _add_take(it, src.mpi, plan["startFrame"], plan["endFrame"], options.allow_tail_fallback):
+    if not _add_take(it, src.mpi, plan.start_frame, plan.end_frame, options.allow_tail_fallback):
         if unlinked:
             safe(lambda: tl.SetClipsLinked(link_objs, True))
-        return False, {**plan, "error": "AddTake returned False"}, None
+        return _TakeOutcome(False, {**plan.row, "error": "AddTake returned False"}, None)
 
-    warnings = plan["warnings"]
+    warnings = list(plan.warnings)
     selected_idx = _select_last_take(it, warnings) if options.select_new else None
     if options.color_after:
         safe(lambda: it.SetClipColor(str(options.color_after)))
 
-    start_before, end_before = plan["start"], plan["end"]
+    start_before, end_before = plan.start, plan.end
     start_after = safe(it.GetStart)
     end_after = safe(it.GetEnd)
 
@@ -495,8 +510,8 @@ def _apply_take(
         drift.append(f"end:{end_before}->{end_after}")
 
     row: Dict[str, Any] = {
-        "id": plan["id"],
-        "nameBefore": plan["name"],
+        "id": plan.item_id,
+        "nameBefore": plan.name,
         "nameAfter": safe(it.GetName),
         "selectedTake": selected_idx,
         "unlinkedAudio": unlinked,
@@ -508,7 +523,7 @@ def _apply_take(
     }
     if still_range_restored:
         row["stillRangeRestored"] = True
-    return True, row, linked_ids if unlinked else None
+    return _TakeOutcome(True, row, plan.linked_ids if unlinked else None)
 
 
 def _transitions_delta(before: Dict[str, int], after: Dict[str, int]) -> Dict[str, int]:
@@ -592,24 +607,24 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
                 continue
 
             takes_attempted += 1
-            plan, link_group, negative_offset = _plan_take(it, cur_mpi, entry, src, tl_fps)
+            plan = _plan_take(it, cur_mpi, entry, src, tl_fps)
             if dry_run:
-                planned.append(plan)
+                planned.append(plan.row)
                 continue
-            if negative_offset is not None and not options.allow_tail_fallback:
+            if plan.negative_offset is not None and not options.allow_tail_fallback:
                 failed.append({
-                    **plan,
-                    "error": f"Computed negative startFrame ({negative_offset}); new media starts after proxy in-point (pass allowTailFallback=true or explicit startFrame to override)",
+                    **plan.row,
+                    "error": f"Computed negative startFrame ({plan.negative_offset}); new media starts after proxy in-point (pass allowTailFallback=true or explicit startFrame to override)",
                 })
                 continue
 
-            ok, row, saved_ids = _apply_take(tl, it, src, plan, link_group, options)
-            if not ok:
-                failed.append(row)
+            outcome = _apply_take(tl, it, src, plan, options)
+            if not outcome.ok:
+                failed.append(outcome.row)
                 continue
-            if saved_ids is not None:
-                saved_link_groups.append(saved_ids)
-            succeeded.append(row)
+            if outcome.saved_link_ids is not None:
+                saved_link_groups.append(outcome.saved_link_ids)
+            succeeded.append(outcome.row)
 
     if dry_run:
         return {
@@ -780,6 +795,13 @@ def _snapshot_drifts(before_snap: Dict[str, Dict[str, Any]], after_snap: Dict[st
     return drifts
 
 
+class _Replacement(NamedTuple):
+    mpi: Any
+    new_path: str
+    preserve: bool
+    report: Dict[str, Any]
+
+
 def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
     proj = get_project(resolve)
     mp = proj.GetMediaPool()
@@ -794,7 +816,7 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
 
     usage_by_mpi_id, reversed_by_mpi_id = _media_usage(cur_tl)
 
-    validated: List[Tuple[Any, str, bool, Dict[str, Any]]] = []
+    validated: List[_Replacement] = []
     for idx, r in enumerate(replacements):
         require_object(r, f"Replacement #{idx}")
         raw_new = require(r, "newPath", non_empty_str=True, fix="Provide 'newPath' pointing to an existing media file.")
@@ -858,21 +880,21 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
                     details={"mediaId": mid, "name": item_report["name"], "mismatches": blocking},
                 )
 
-        validated.append((mpi, new_path, preserve, item_report))
+        validated.append(_Replacement(mpi, new_path, preserve, item_report))
 
     if dry_run:
         return {
             "dryRun": True,
             "note": "ReplaceClip modifies the MediaPoolItem across ALL timelines referencing it; use add_take_conform to affect only one timeline.",
             "wouldReplace": len(validated),
-            "plan": [rep for _, _, _, rep in validated],
+            "plan": [v.report for v in validated],
         }
 
     snap_before = _video_track_snapshot(cur_tl) if cur_tl is not None else {}
     results: List[Dict[str, Any]] = []
-    for mpi, new_path, preserve, item_report in validated:
-        ok = bool(mpi.ReplaceClipPreserveSubClip(new_path) if preserve else mpi.ReplaceClip(new_path))
-        results.append({**item_report, "ok": ok, "pathAfter": clip_prop(mpi, "File Path")})
+    for v in validated:
+        ok = bool(v.mpi.ReplaceClipPreserveSubClip(v.new_path) if v.preserve else v.mpi.ReplaceClip(v.new_path))
+        results.append({**v.report, "ok": ok, "pathAfter": clip_prop(v.mpi, "File Path")})
 
     snap_after = _video_track_snapshot(cur_tl) if cur_tl is not None else {}
     drifts = _snapshot_drifts(snap_before, snap_after)
