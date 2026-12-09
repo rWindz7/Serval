@@ -66,7 +66,11 @@ pub fn audit_log_path() -> Option<PathBuf> {
     let home = env::var("HOME")
         .ok()
         .or_else(|| env::var("USERPROFILE").ok());
-    audit_log_path_from_env(audit_env.as_deref(), state_override.as_deref(), home.as_deref())
+    audit_log_path_from_env(
+        audit_env.as_deref(),
+        state_override.as_deref(),
+        home.as_deref(),
+    )
 }
 
 pub fn read_audit_history(limit: usize) -> Result<Output, String> {
@@ -108,7 +112,12 @@ pub fn read_audit_history(limit: usize) -> Result<Output, String> {
         data = data.raw("skippedMalformed", skipped_malformed);
     }
     data = data.raw("entries", format!("[{}]", tail.join(",")));
-    Ok(Output::json(Obj::default().raw("ok", true).raw("data", data.build()).build()))
+    Ok(Output::json(
+        Obj::default()
+            .raw("ok", true)
+            .raw("data", data.build())
+            .build(),
+    ))
 }
 
 #[cfg(test)]

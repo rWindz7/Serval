@@ -40,8 +40,13 @@ pub fn connect_endpoint(sock: &Path) -> Result<ClientConn, String> {
 pub fn connect_endpoint(endpoint_file: &Path) -> Result<ClientConn, String> {
     let text = fs::read_to_string(endpoint_file)
         .map_err(|e| format!("Failed to read endpoint {}: {e}", endpoint_file.display()))?;
-    let endpoint = json::parse_object(&text, "RPC response must be a JSON object")
-        .map_err(|e| format!("Invalid endpoint descriptor {}: {e}", endpoint_file.display()))?;
+    let endpoint =
+        json::parse_object(&text, "RPC response must be a JSON object").map_err(|e| {
+            format!(
+                "Invalid endpoint descriptor {}: {e}",
+                endpoint_file.display()
+            )
+        })?;
     let port = endpoint
         .get("port")
         .and_then(json::Json::raw)
@@ -109,7 +114,8 @@ fn exchange<S: Read + Write>(mut stream: S, line: &str) -> Result<Reply, CliErro
     }
     let _ = stream.flush();
 
-    let sent = |code: &'static str, msg: String| CliError::new(code, msg, false, Some(SENT_REQUEST_FIX));
+    let sent =
+        |code: &'static str, msg: String| CliError::new(code, msg, false, Some(SENT_REQUEST_FIX));
     let read_failed = |e: io::Error| {
         let code = match e.kind() {
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => "DAEMON_TIMEOUT",
@@ -117,9 +123,16 @@ fn exchange<S: Read + Write>(mut stream: S, line: &str) -> Result<Reply, CliErro
         };
         sent(code, format!("Socket read failed: {e}"))
     };
-    let closed = || sent("DAEMON_DISCONNECTED", "Daemon closed connection without replying".into());
+    let closed = || {
+        sent(
+            "DAEMON_DISCONNECTED",
+            "Daemon closed connection without replying".into(),
+        )
+    };
     let mut resp = String::new();
-    BufReader::new(stream).read_line(&mut resp).map_err(read_failed)?;
+    BufReader::new(stream)
+        .read_line(&mut resp)
+        .map_err(read_failed)?;
     if resp.is_empty() {
         return Err(closed());
     }
@@ -190,13 +203,19 @@ mod tests {
             .lines()
             .find_map(|l| l.strip_prefix("MAX_LINE_BYTES = "))
             .expect("MAX_LINE_BYTES in daemon");
-        let value: usize = expr.split('*').map(|n| n.trim().parse::<usize>().unwrap()).product();
+        let value: usize = expr
+            .split('*')
+            .map(|n| n.trim().parse::<usize>().unwrap())
+            .product();
         assert_eq!(value, MAX_LINE_BYTES);
     }
 
     #[test]
     fn missing_daemon_is_daemon_not_running() {
-        std::env::set_var("SERVAL_SOCKET", std::env::temp_dir().join("serval-test-missing.sock"));
+        std::env::set_var(
+            "SERVAL_SOCKET",
+            std::env::temp_dir().join("serval-test-missing.sock"),
+        );
         let err = rpc_call("ping", "{}", false, 1).unwrap_err();
         assert_error(&err, "DAEMON_NOT_RUNNING", true, false);
     }
@@ -204,7 +223,9 @@ mod tests {
     #[test]
     fn oversize_request_is_rejected_before_sending() {
         let (client, mut server) = tcp_pair();
-        client.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(1)))
+            .unwrap();
         let peer = std::thread::spawn(move || {
             let mut received = Vec::new();
             let _ = server.read_to_end(&mut received);
@@ -219,7 +240,9 @@ mod tests {
     #[test]
     fn read_timeout_after_send_is_daemon_timeout() {
         let (client, _server) = tcp_pair();
-        client.set_read_timeout(Some(std::time::Duration::from_millis(100))).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_millis(100)))
+            .unwrap();
         let err = exchange(client, &request_line()).unwrap_err();
         assert_error(&err, "DAEMON_TIMEOUT", false, true);
     }
@@ -229,7 +252,9 @@ mod tests {
         let (client, server) = tcp_pair();
         let peer = std::thread::spawn(move || {
             let mut line = String::new();
-            std::io::BufReader::new(server).read_line(&mut line).unwrap();
+            std::io::BufReader::new(server)
+                .read_line(&mut line)
+                .unwrap();
         });
         let err = exchange(client, &request_line()).unwrap_err();
         peer.join().unwrap();
@@ -243,7 +268,9 @@ mod tests {
         let reply = "{\"id\":null,\"ok\":false,\"error\":\"too big\",\"errorDetail\":{\"code\":\"PAYLOAD_TOO_LARGE\",\"message\":\"too big\",\"retryable\":false}}\n";
         server.write_all(reply.as_bytes()).unwrap();
         drop(server);
-        let reply_out = exchange(client, &request_line()).map_err(|e| e.message).unwrap();
+        let reply_out = exchange(client, &request_line())
+            .map_err(|e| e.message)
+            .unwrap();
         assert_eq!(reply_out.body, reply.trim_end());
         assert!(!reply_out.ok);
     }

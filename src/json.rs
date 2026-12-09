@@ -9,7 +9,11 @@ pub enum Json<'a> {
 impl<'a> Json<'a> {
     pub fn get(&self, key: &str) -> Option<&Json<'a>> {
         match self {
-            Json::Obj(fields) => fields.iter().rev().find(|(k, _)| key_eq(k, key)).map(|(_, v)| v),
+            Json::Obj(fields) => fields
+                .iter()
+                .rev()
+                .find(|(k, _)| key_eq(k, key))
+                .map(|(_, v)| v),
             _ => None,
         }
     }
@@ -40,7 +44,9 @@ impl<'a> Json<'a> {
     fn write(&self, out: &mut String, indent: Option<usize>) {
         match self {
             Json::Raw(s) => out.push_str(s),
-            Json::Arr(items) => write_seq(out, indent, ('[', ']'), items, |out, v, ind| v.write(out, ind)),
+            Json::Arr(items) => write_seq(out, indent, ('[', ']'), items, |out, v, ind| {
+                v.write(out, ind)
+            }),
             Json::Obj(fields) => write_seq(out, indent, ('{', '}'), fields, |out, (k, v), ind| {
                 out.push_str(k);
                 out.push_str(if ind.is_some() { ": " } else { ":" });
@@ -86,7 +92,12 @@ fn newline(out: &mut String, depth: usize) {
 }
 
 pub fn parse(src: &str) -> Result<Json<'_>, String> {
-    let mut p = Parser { src, bytes: src.as_bytes(), pos: 0, depth: 0 };
+    let mut p = Parser {
+        src,
+        bytes: src.as_bytes(),
+        pos: 0,
+        depth: 0,
+    };
     let value = p.parse_value()?;
     p.ensure_eof()?;
     Ok(value)
@@ -101,7 +112,9 @@ pub fn parse_container(src: &str) -> Result<Json<'_>, String> {
 }
 
 fn parse_starting_with<'a>(src: &'a str, open: &[u8], err: &str) -> Result<Json<'a>, String> {
-    let first = src.bytes().find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
+    let first = src
+        .bytes()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
     if !first.is_some_and(|b| open.contains(&b)) {
         return Err(err.into());
     }
@@ -130,11 +143,19 @@ impl Obj {
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.0.iter().rev().find(|(k, _)| *k == key).map(|(_, v)| v.as_str())
+        self.0
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.as_str())
     }
 
     pub fn build(&self) -> String {
-        let fields: Vec<String> = self.0.iter().map(|(k, v)| format!("{}:{v}", escape(k))).collect();
+        let fields: Vec<String> = self
+            .0
+            .iter()
+            .map(|(k, v)| format!("{}:{v}", escape(k)))
+            .collect();
         format!("{{{}}}", fields.join(","))
     }
 }
@@ -190,7 +211,7 @@ impl<'a> Parser<'a> {
                             self.pos += 1;
                             if self.pos + 4 > self.bytes.len() {
                                 return Err(
-                                    "Incomplete \\uXXXX escape sequence in JSON string".into(),
+                                    "Incomplete \\uXXXX escape sequence in JSON string".into()
                                 );
                             }
                             for h in &self.bytes[self.pos..self.pos + 4] {
@@ -293,16 +314,17 @@ impl<'a> Parser<'a> {
     fn parse_value(&mut self) -> Result<Json<'a>, String> {
         self.skip_ws();
         match self.peek() {
-            Some(b'{') => self.parse_seq(b'}', |p| {
-                let key = p.parse_string()?;
-                p.skip_ws();
-                if p.peek() != Some(b':') {
-                    return Err(format!("Expected ':' after object key at byte {}", p.pos));
-                }
-                p.pos += 1;
-                Ok((key, p.parse_value()?))
-            })
-            .map(Json::Obj),
+            Some(b'{') => self
+                .parse_seq(b'}', |p| {
+                    let key = p.parse_string()?;
+                    p.skip_ws();
+                    if p.peek() != Some(b':') {
+                        return Err(format!("Expected ':' after object key at byte {}", p.pos));
+                    }
+                    p.pos += 1;
+                    Ok((key, p.parse_value()?))
+                })
+                .map(Json::Obj),
             Some(b'[') => self.parse_seq(b']', Self::parse_value).map(Json::Arr),
             Some(b'"') => self.parse_string().map(Json::Raw),
             Some(b't') => self.expect_literal("true").map(Json::Raw),
@@ -367,7 +389,6 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 }
-
 
 fn key_eq(raw_quoted: &str, expected: &str) -> bool {
     let inner = &raw_quoted[1..raw_quoted.len() - 1];
@@ -478,12 +499,20 @@ mod tests {
 
     #[test]
     fn get_reads_top_level_fields_and_rejects_truncation() {
-        let err_resp = parse(r#"{"id":1,"ok":false,"error":"failed","errorDetail":{"details":{"ok":true}}}"#).unwrap();
+        let err_resp =
+            parse(r#"{"id":1,"ok":false,"error":"failed","errorDetail":{"details":{"ok":true}}}"#)
+                .unwrap();
         assert!(!err_resp.get("ok").unwrap().is_true());
 
         let ok_resp = parse(r#"{"id":1,"ok":true,"data":{"stopping":true,"pid":4242}}"#).unwrap();
         assert!(ok_resp.get("ok").unwrap().is_true());
-        assert_eq!(ok_resp.get("data").and_then(|d| d.get("pid")).and_then(Json::raw), Some("4242"));
+        assert_eq!(
+            ok_resp
+                .get("data")
+                .and_then(|d| d.get("pid"))
+                .and_then(Json::raw),
+            Some("4242")
+        );
 
         assert!(parse(r#"{"id":1,"ok":true,"data":{"a":"#).is_err());
     }

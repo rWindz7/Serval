@@ -8,7 +8,12 @@ pub struct CliError {
 }
 
 impl CliError {
-    pub fn new(code: &'static str, message: String, retryable: bool, fix: Option<&'static str>) -> Self {
+    pub fn new(
+        code: &'static str,
+        message: String,
+        retryable: bool,
+        fix: Option<&'static str>,
+    ) -> Self {
         Self {
             code,
             message,

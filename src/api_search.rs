@@ -15,7 +15,9 @@ impl Stub {
             "all" => Ok(None),
             "resolve" => Ok(Some(Stub::Resolve)),
             "fusion" => Ok(Some(Stub::Fusion)),
-            _ => Err(format!("Invalid --stub value: {s} (expected resolve|fusion|all)")),
+            _ => Err(format!(
+                "Invalid --stub value: {s} (expected resolve|fusion|all)"
+            )),
         }
     }
 
@@ -61,12 +63,20 @@ fn developer_dirs() -> Vec<PathBuf> {
 }
 
 pub fn stub_sources(filter: Option<Stub>) -> Vec<(Stub, PathBuf)> {
-    sources_in(crate::env_nonempty("SERVAL_API_DIR").map(PathBuf::from).as_deref(), filter)
+    sources_in(
+        crate::env_nonempty("SERVAL_API_DIR")
+            .map(PathBuf::from)
+            .as_deref(),
+        filter,
+    )
 }
 
 fn sources_in(custom_dir: Option<&Path>, filter: Option<Stub>) -> Vec<(Stub, PathBuf)> {
     let candidates: Vec<(Stub, PathBuf)> = match custom_dir {
-        Some(dir) => STUBS.iter().map(|&s| (s, dir.join(s.file_name()))).collect(),
+        Some(dir) => STUBS
+            .iter()
+            .map(|&s| (s, dir.join(s.file_name())))
+            .collect(),
         None => STUBS
             .iter()
             .flat_map(|&s| {
@@ -142,7 +152,10 @@ fn search(
     Ok(summarize("Classes", "classes", classes, limit))
 }
 
-fn texts(sources: &[(Stub, PathBuf)], stub: Stub) -> impl Iterator<Item = Result<String, String>> + '_ {
+fn texts(
+    sources: &[(Stub, PathBuf)],
+    stub: Stub,
+) -> impl Iterator<Item = Result<String, String>> + '_ {
     sources
         .iter()
         .filter(move |(s, _)| *s == stub)
@@ -271,8 +284,12 @@ fn search_lines(
 }
 
 fn def_line_matches(tokens: &[String], def_line_lower: &str, class_lower: &str) -> bool {
-    tokens.iter().all(|tok| def_line_lower.contains(tok.as_str()) || class_lower.contains(tok.as_str()))
-        && tokens.iter().any(|tok| def_line_lower.contains(tok.as_str()))
+    tokens
+        .iter()
+        .all(|tok| def_line_lower.contains(tok.as_str()) || class_lower.contains(tok.as_str()))
+        && tokens
+            .iter()
+            .any(|tok| def_line_lower.contains(tok.as_str()))
 }
 
 #[derive(Clone, Copy)]
@@ -293,7 +310,10 @@ fn parse_toplevel_type_name(line: &str) -> Option<TopLevelType<'_>> {
     if let Some(rest) = line.strip_prefix("class ") {
         let name = rest.split(['(', ':']).next().unwrap_or(rest).trim();
         if !name.is_empty() && is_ident(name) {
-            return Some(TopLevelType { name, kind: TypeDeclKind::Class });
+            return Some(TopLevelType {
+                name,
+                kind: TypeDeclKind::Class,
+            });
         }
         return None;
     }
@@ -301,7 +321,10 @@ fn parse_toplevel_type_name(line: &str) -> Option<TopLevelType<'_>> {
         let name = lhs.trim();
         let rhs = rhs.trim_start();
         if is_ident(name) && rhs.starts_with("TypedDict(") {
-            return Some(TopLevelType { name, kind: TypeDeclKind::FunctionalTypedDict });
+            return Some(TopLevelType {
+                name,
+                kind: TypeDeclKind::FunctionalTypedDict,
+            });
         }
     }
     None
@@ -316,7 +339,11 @@ fn is_ident(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn extract_class_outline(text: &str, want_class_lower: &str, limit: Option<usize>) -> Option<String> {
+fn extract_class_outline(
+    text: &str,
+    want_class_lower: &str,
+    limit: Option<usize>,
+) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
     let (start, is_functional_td) = lines.iter().enumerate().find_map(|(idx, line)| {
         parse_toplevel_type_name(line).and_then(|ty| {
@@ -395,7 +422,13 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn run(dir: &Path, query: &str, class: Option<&str>, filter: Option<Stub>, limit: Option<usize>) -> Result<String, String> {
+    fn run(
+        dir: &Path,
+        query: &str,
+        class: Option<&str>,
+        filter: Option<Stub>,
+        limit: Option<usize>,
+    ) -> Result<String, String> {
         search(query, class, filter, limit, &sources_in(Some(dir), filter))
     }
 
@@ -404,10 +437,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "serval-api-test-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("serval-api-test-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("DaVinciResolveScript.pyi"), pyi).unwrap();
         if let Some(md) = fusion_md {
@@ -458,7 +489,10 @@ class TimelineItem:
         assert!(cdl.contains("NodeIndex: int"), "{cdl}");
         assert!(cdl.contains("Slope: str"), "{cdl}");
         assert!(cdl.contains("Saturation: float"), "{cdl}");
-        assert!(!cdl.contains("Alpha mode"), "bleed into ClipProperties: {cdl}");
+        assert!(
+            !cdl.contains("Alpha mode"),
+            "bleed into ClipProperties: {cdl}"
+        );
         assert!(!cdl.contains("comment with"), "comment leaked: {cdl}");
         assert!(!cdl.contains("docstring with"), "docstring leaked: {cdl}");
 
@@ -493,7 +527,10 @@ class TimelineItem:
         assert!(lim0.contains("matches; pass --limit"), "{lim0}");
 
         let fusion_list = run(&dir, "", None, Some(Stub::Fusion), None).unwrap();
-        assert!(fusion_list.contains("Sections (2): Blur, Color"), "{fusion_list}");
+        assert!(
+            fusion_list.contains("Sections (2): Blur, Color"),
+            "{fusion_list}"
+        );
 
         let classes_list = run(&dir, "", None, Some(Stub::Resolve), None).unwrap();
         assert!(classes_list.contains("ClipProperties"), "{classes_list}");
@@ -508,10 +545,23 @@ class TimelineItem:
 
         let res = run(&dir, "timeline item", None, Some(Stub::Resolve), None).unwrap();
         assert!(res.contains("class TimelineItem:"), "{res}");
-        assert!(!res.contains("def GetStart"), "false-positive def hit: {res}");
-        assert!(!res.contains("def ExportFrame"), "false-positive def hit: {res}");
+        assert!(
+            !res.contains("def GetStart"),
+            "false-positive def hit: {res}"
+        );
+        assert!(
+            !res.contains("def ExportFrame"),
+            "false-positive def hit: {res}"
+        );
 
-        let res2 = run(&dir, "timeline exportframe", None, Some(Stub::Resolve), None).unwrap();
+        let res2 = run(
+            &dir,
+            "timeline exportframe",
+            None,
+            Some(Stub::Resolve),
+            None,
+        )
+        .unwrap();
         assert!(res2.contains("def ExportFrame"), "{res2}");
         assert!(!res2.contains("def GetStart"), "{res2}");
 

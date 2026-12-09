@@ -85,7 +85,10 @@ fn strip_win_verbatim(p: PathBuf) -> PathBuf {
 const O_NOFOLLOW: i32 = 0x0100;
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
 const O_NOFOLLOW: i32 = 0x10000;
-#[cfg(all(target_os = "linux", not(any(target_arch = "aarch64", target_arch = "arm"))))]
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "aarch64", target_arch = "arm"))
+))]
 const O_NOFOLLOW: i32 = 0x20000;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 const O_NOFOLLOW: i32 = 0;
@@ -188,7 +191,9 @@ pub fn find_python() -> String {
                 .join("DaVinci Resolve")
                 .join("ResolvePython")
                 .join("ResolvePython.exe"),
-            PathBuf::from(r"C:\Program Files\Blackmagic Design\DaVinci Resolve\ResolvePython\ResolvePython.exe"),
+            PathBuf::from(
+                r"C:\Program Files\Blackmagic Design\DaVinci Resolve\ResolvePython\ResolvePython.exe",
+            ),
         ];
         for candidate in &win_candidates {
             if candidate.exists() {
@@ -523,7 +528,11 @@ fn is_serval_daemon_process(pid: i32) -> bool {
     }
     let cmdline = String::from_utf8_lossy(&output.stdout);
     let custom_name = env_nonempty("SERVAL_DAEMON")
-        .and_then(|p| Path::new(&p).file_name().map(|n| n.to_string_lossy().into_owned()))
+        .and_then(|p| {
+            Path::new(&p)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
         .unwrap_or_default();
     is_serval_daemon_cmdline(&cmdline, &custom_name)
 }
@@ -625,7 +634,10 @@ mod tests {
             "python3 -u /custom/my_daemon.py --socket /tmp/s.sock --pid-file /tmp/s.pid",
             "my_daemon.py"
         ));
-        assert!(!is_serval_daemon_cmdline("python3 -c import time; time.sleep(30)", ""));
+        assert!(!is_serval_daemon_cmdline(
+            "python3 -c import time; time.sleep(30)",
+            ""
+        ));
         assert!(!is_serval_daemon_cmdline("vim daemon/serval_daemon.py", ""));
         assert!(!is_serval_daemon_cmdline("/usr/bin/ssh --socket foo", ""));
     }

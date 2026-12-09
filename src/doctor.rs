@@ -9,8 +9,8 @@ use std::time::Instant;
 use crate::api_search;
 use crate::audit::audit_log_path;
 use crate::cli::Output;
-use crate::env_nonempty;
 use crate::daemon::{find_daemon_script, find_python, socket_path};
+use crate::env_nonempty;
 use crate::ipc::{connect_endpoint, rpc_call, Reply};
 use crate::json::{self, Obj};
 
@@ -233,11 +233,23 @@ pub fn run_doctor(no_probe: bool) -> Output {
     let display = |p: PathBuf| p.display().to_string();
     let data = Obj::default()
         .str("version", env!("CARGO_PKG_VERSION"))
-        .str("platform", &format!("{}-{}", env::consts::OS, env::consts::ARCH))
-        .raw("python", Obj::default().str("path", &python).raw("exists", python_exists).build())
+        .str(
+            "platform",
+            &format!("{}-{}", env::consts::OS, env::consts::ARCH),
+        )
+        .raw(
+            "python",
+            Obj::default()
+                .str("path", &python)
+                .raw("exists", python_exists)
+                .build(),
+        )
         .raw(
             "daemonScript",
-            Obj::default().str("path", &daemon_path).raw("exists", daemon_exists).build(),
+            Obj::default()
+                .str("path", &daemon_path)
+                .raw("exists", daemon_exists)
+                .build(),
         )
         .raw(
             "socket",
@@ -254,7 +266,17 @@ pub fn run_doctor(no_probe: bool) -> Output {
         .raw("resolveProcessRunning", resolve_running)
         .opt_str("scriptingMode", scripting_mode)
         .raw("liveProbe", probe_json)
-        .raw("issues", format!("[{}]", issues.iter().map(|s| json::escape(s)).collect::<Vec<_>>().join(",")))
+        .raw(
+            "issues",
+            format!(
+                "[{}]",
+                issues
+                    .iter()
+                    .map(|s| json::escape(s))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        )
         .build();
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
     Output::json(
@@ -278,6 +300,9 @@ mod tests {
             parse_scripting_mode_text("System.Scripting.Mode=0\n"),
             Some("None (0)".into())
         );
-        assert_eq!(parse_scripting_mode_text("System.Scripting.ModeFoo = 1"), None);
+        assert_eq!(
+            parse_scripting_mode_text("System.Scripting.ModeFoo = 1"),
+            None
+        );
     }
 }

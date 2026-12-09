@@ -124,7 +124,10 @@ mod tests {
 
     #[test]
     fn global_flags_stop_at_subcommand() {
-        let args: Vec<String> = ["-p", "exec", "--code", "-p"].iter().map(|s| s.to_string()).collect();
+        let args: Vec<String> = ["-p", "exec", "--code", "-p"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         let (pretty, rest) = split_global_flags(&args);
         assert!(pretty);
         assert_eq!(rest, &args[1..]);
@@ -137,15 +140,17 @@ mod tests {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let root_skill = root.join("SKILL.md");
         let plugin_skill = root.join("skills").join("serval").join("SKILL.md");
-        let meta = fs::symlink_metadata(&plugin_skill)
-            .expect("skills/serval/SKILL.md must exist");
+        let meta = fs::symlink_metadata(&plugin_skill).expect("skills/serval/SKILL.md must exist");
         assert!(
             meta.file_type().is_file(),
             "skills/serval/SKILL.md must be a regular file, not a symlink (Codex plugin cache validation rejects symlinks)"
         );
         let a = fs::read(&root_skill).unwrap();
         let b = fs::read(&plugin_skill).unwrap();
-        assert_eq!(a, b, "SKILL.md and skills/serval/SKILL.md must be byte-identical");
+        assert_eq!(
+            a, b,
+            "SKILL.md and skills/serval/SKILL.md must be byte-identical"
+        );
     }
 
     #[test]

@@ -76,9 +76,15 @@ const INSPECT: &[Flag] = &[
     Flag(&["--all-clips"], Field::True(&["all_clips"])),
     Flag(&["--rich"], Field::True(&["rich"])),
     TIMELINE,
-    Flag(&["--all"], Field::True(&["media", "markers", "render", "all_clips"])),
+    Flag(
+        &["--all"],
+        Field::True(&["media", "markers", "render", "all_clips"]),
+    ),
 ];
-const AUDIT: &[Flag] = &[TIMELINE, Flag(&["--history"], Field::OptCount("history", 20))];
+const AUDIT: &[Flag] = &[
+    TIMELINE,
+    Flag(&["--history"], Field::OptCount("history", 20)),
+];
 const FRAME: &[Flag] = &[
     OUT,
     Flag(&["--offset"], Field::I64("offset")),
@@ -110,7 +116,8 @@ fn parse_flags(cmd: &str, args: &[String], table: &[Flag]) -> Result<json::Obj, 
         let name = names[0];
         fields = match field {
             Field::True(keys) => keys.iter().fold(fields, |f, k| f.raw(k, true)),
-            Field::OptCount(key, default) => match args.get(i + 1).filter(|n| !n.starts_with("--")) {
+            Field::OptCount(key, default) => match args.get(i + 1).filter(|n| !n.starts_with("--"))
+            {
                 Some(n) => {
                     i += 1;
                     let count = n
@@ -122,9 +129,16 @@ fn parse_flags(cmd: &str, args: &[String], table: &[Flag]) -> Result<json::Obj, 
             },
             Field::Str(key) => fields.str(key, next_val(args, &mut i, name)?),
             Field::Num(key) => fields.raw(key, parse_number(next_val(args, &mut i, name)?, name)?),
-            Field::U32(key) => fields.raw(key, parse_int::<u32>(next_val(args, &mut i, name)?, name)?),
-            Field::Usize(key) => fields.raw(key, parse_int::<usize>(next_val(args, &mut i, name)?, name)?),
-            Field::I64(key) => fields.raw(key, parse_int::<i64>(next_val(args, &mut i, name)?, name)?),
+            Field::U32(key) => {
+                fields.raw(key, parse_int::<u32>(next_val(args, &mut i, name)?, name)?)
+            }
+            Field::Usize(key) => fields.raw(
+                key,
+                parse_int::<usize>(next_val(args, &mut i, name)?, name)?,
+            ),
+            Field::I64(key) => {
+                fields.raw(key, parse_int::<i64>(next_val(args, &mut i, name)?, name)?)
+            }
             Field::Roi => {
                 let nums = next_val(args, &mut i, name)?
                     .split(',')
@@ -317,10 +331,9 @@ fn cmd_daemon(args: &[String]) -> Result<Output, CliError> {
                 .unwrap_or_else(|_| format!("(no log yet at {})\n", lp.display()));
             Ok(Output::Text(content))
         }
-        other => Err(format!(
-            "Unknown daemon action: {other} (use status|start|stop|restart|log)"
-        )
-        .into()),
+        other => Err(
+            format!("Unknown daemon action: {other} (use status|start|stop|restart|log)").into(),
+        ),
     }
 }
 
@@ -331,10 +344,18 @@ pub fn run(sub: &str, args: &[String]) -> Result<Output, CliError> {
             rpc("status", "{}", 30)
         }
         "doctor" => {
-            let flags = parse_flags("doctor", args, &[Flag(&["--no-probe"], Field::True(&["no_probe"]))])?;
+            let flags = parse_flags(
+                "doctor",
+                args,
+                &[Flag(&["--no-probe"], Field::True(&["no_probe"]))],
+            )?;
             Ok(run_doctor(flags.has("no_probe")))
         }
-        "inspect" => rpc("inspect", &parse_flags("inspect", args, INSPECT)?.build(), 60),
+        "inspect" => rpc(
+            "inspect",
+            &parse_flags("inspect", args, INSPECT)?.build(),
+            60,
+        ),
         "audit" => cmd_audit(args),
         "do" => cmd_do(args),
         "frame" => rpc("frame", &parse_flags("frame", args, FRAME)?.build(), 120),
@@ -356,18 +377,49 @@ mod tests {
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let build = |cmd, a: &[&str], t| parse_flags(cmd, &args(a), t).map(|f| f.build());
         assert_eq!(
-            build("frame", &["-o", "a b.jpg", "--offset", "+5", "--roi", "1,.5,-0.0,2", "--timeline", "T", "--timeline", "U"], FRAME).unwrap(),
+            build(
+                "frame",
+                &[
+                    "-o",
+                    "a b.jpg",
+                    "--offset",
+                    "+5",
+                    "--roi",
+                    "1,.5,-0.0,2",
+                    "--timeline",
+                    "T",
+                    "--timeline",
+                    "U"
+                ],
+                FRAME
+            )
+            .unwrap(),
             r#"{"out":"a b.jpg","offset":5,"roi":[1,0.5,0,2],"timeline":"T","timeline":"U"}"#
         );
         assert_eq!(
             build("inspect", &["--all", "--max-clips", "3"], INSPECT).unwrap(),
             r#"{"media":true,"markers":true,"render":true,"all_clips":true,"max_clips":3}"#
         );
-        assert_eq!(build("frame", &["-o"], FRAME).unwrap_err(), "Missing value for --out");
-        assert_eq!(build("thumbs", &["--max-dim", "-1"], THUMBS).unwrap_err(), "Invalid --max-dim");
-        assert_eq!(build("diff", &["--frames", ""], DIFF).unwrap_err(), "Invalid frame offset: ");
-        assert_eq!(build("audit", &["--history", "x"], AUDIT).unwrap_err(), "Invalid --history count: x");
-        assert_eq!(build("status", &["x"], &[]).unwrap_err(), "Unknown status flag: x");
+        assert_eq!(
+            build("frame", &["-o"], FRAME).unwrap_err(),
+            "Missing value for --out"
+        );
+        assert_eq!(
+            build("thumbs", &["--max-dim", "-1"], THUMBS).unwrap_err(),
+            "Invalid --max-dim"
+        );
+        assert_eq!(
+            build("diff", &["--frames", ""], DIFF).unwrap_err(),
+            "Invalid frame offset: "
+        );
+        assert_eq!(
+            build("audit", &["--history", "x"], AUDIT).unwrap_err(),
+            "Invalid --history count: x"
+        );
+        assert_eq!(
+            build("status", &["x"], &[]).unwrap_err(),
+            "Unknown status flag: x"
+        );
     }
 
     #[test]
