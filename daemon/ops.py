@@ -27,7 +27,9 @@ else:
     import fcntl
     msvcrt = None
 
-import workflows
+import wf_conform
+import wf_media
+import wf_render
 from resolve_core import (
     ALL_TRACK_TYPES,
     ServalError,
@@ -1744,17 +1746,17 @@ _FRAME_ALIASES = (("frameId", "frame"),)
 _MOVE_NUMERIC = {"trackIndex": int, "startFrame": float}
 
 OPS: Dict[str, Op] = {
-    "conform_audit": Op(workflows.op_conform_audit, workflow=True),
-    "add_take_conform": Op(workflows.op_add_take_conform, workflow=True),
-    "finalize_takes": Op(workflows.op_finalize_takes, workflow=True),
-    "replace_clip_safe": Op(workflows.op_replace_clip_safe, workflow=True),
-    "batch_append": Op(workflows.op_batch_append, workflow=True),
-    "batch_move_clips": Op(workflows.op_batch_move_clips, workflow=True),
-    "export_timeline": Op(workflows.op_export_timeline, workflow=True),
-    "batch_render_ranges": Op(workflows.op_batch_render_ranges, workflow=True),
-    "set_color_space_batch": Op(workflows.op_set_color_space_batch, workflow=True),
-    "rename_bin": Op(workflows.op_rename_bin, aliases=(("folderPath", "path"),), workflow=True),
-    "decompose_compound": Op(workflows.op_decompose_compound, workflow=True),
+    "conform_audit": Op(wf_conform.op_conform_audit, workflow=True),
+    "add_take_conform": Op(wf_conform.op_add_take_conform, workflow=True),
+    "finalize_takes": Op(wf_conform.op_finalize_takes, workflow=True),
+    "replace_clip_safe": Op(wf_conform.op_replace_clip_safe, workflow=True),
+    "batch_append": Op(wf_media.op_batch_append, workflow=True),
+    "batch_move_clips": Op(wf_media.op_batch_move_clips, workflow=True),
+    "export_timeline": Op(wf_render.op_export_timeline, workflow=True),
+    "batch_render_ranges": Op(wf_render.op_batch_render_ranges, workflow=True),
+    "set_color_space_batch": Op(wf_media.op_set_color_space_batch, workflow=True),
+    "rename_bin": Op(wf_media.op_rename_bin, aliases=(("folderPath", "path"),), workflow=True),
+    "decompose_compound": Op(wf_media.op_decompose_compound, workflow=True),
     "open_page": Op(_op_open_page, required=(("page", TEXT),)),
     "save_project": Op(_op_save_project),
     "load_project": Op(_op_load_project, required=_NAME),

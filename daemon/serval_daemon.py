@@ -28,7 +28,7 @@ if _DAEMON_DIR not in sys.path:
     sys.path.insert(0, _DAEMON_DIR)
 
 import ops  # noqa: E402
-import workflows  # noqa: E402
+import wf_conform  # noqa: E402
 from resolve_core import ServalError  # noqa: E402
 
 
@@ -292,7 +292,7 @@ class Command(NamedTuple):
 _COMMANDS: Dict[str, Command] = {
     "status": Command(lambda resolve, args: ops.cmd_status(resolve), True),
     "inspect": Command(ops.cmd_inspect, True),
-    "audit": Command(lambda resolve, args: workflows.op_conform_audit(resolve, args, dry_run=False), True),
+    "audit": Command(lambda resolve, args: wf_conform.op_conform_audit(resolve, args, dry_run=False), True),
     "frame": Command(ops.cmd_frame, True),
     "thumbs": Command(ops.cmd_thumbs, True),
     "diff": Command(ops.cmd_diff, True),
