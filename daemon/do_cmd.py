@@ -58,6 +58,24 @@ def _collect_snapshot_timelines(resolve: Any, ops_list: List[Any]) -> List[Any]:
     return targets
 
 
+def _create_snapshots(resolve: Any, ops: List[Any], dry_run: bool, names: List[str]) -> None:
+    proj = _get_project(resolve)
+    orig_cur = _safe(proj.GetCurrentTimeline)
+    for tl in _collect_snapshot_timelines(resolve, ops):
+        snap_name = _next_snapshot_name(_safe(tl.GetName) or "timeline")
+        if not dry_run and tl.DuplicateTimeline(snap_name) is None:
+            raise ServalError(f"Failed to create pre-batch snapshot {snap_name!r}", code="SNAPSHOT_FAILED")
+        names.append(snap_name)
+    if not dry_run and orig_cur is not None:
+        # Resolve's DuplicateTimeline automatically switches the active timeline
+        # to the newly created duplicate; restore `orig_cur` so the snapshot stays untouched.
+        if not proj.SetCurrentTimeline(orig_cur):
+            raise ServalError(
+                f"Created snapshot {names!r} but failed to restore active timeline {_safe(orig_cur.GetName) or 'timeline'!r}",
+                code="TIMELINE_SWITCH_FAILED",
+            )
+
+
 def cmd_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     ops = args.get("ops")
     if isinstance(ops, dict):
@@ -95,33 +113,12 @@ def cmd_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         return _append_audit_log(entry)
 
     if args.get("snapshot"):
-        proj = _get_project(resolve)
-        orig_cur = _safe(proj.GetCurrentTimeline)
-        snap_tls = _collect_snapshot_timelines(resolve, ops)
-        created: List[str] = []
         try:
-            for tl in snap_tls:
-                base = _safe(tl.GetName) or "timeline"
-                snap_name = _next_snapshot_name(base)
-                if not dry_run:
-                    dup = tl.DuplicateTimeline(snap_name)
-                    if dup is None:
-                        raise ServalError(f"Failed to create pre-batch snapshot {snap_name!r}", code="SNAPSHOT_FAILED")
-                    created.append(snap_name)
-                snapshot_names.append(snap_name)
-            if not dry_run and orig_cur is not None:
-                # Resolve's DuplicateTimeline automatically switches the active timeline
-                # to the newly created duplicate; restore `orig_cur` so the snapshot stays untouched.
-                if not proj.SetCurrentTimeline(orig_cur):
-                    raise ServalError(
-                        f"Created snapshot {snapshot_names!r} but failed to restore active timeline {_safe(orig_cur.GetName) or 'timeline'!r}",
-                        code="TIMELINE_SWITCH_FAILED",
-                    )
+            _create_snapshots(resolve, ops, dry_run, snapshot_names)
         except ServalError as exc:
-            if created:
-                audit_error = _audit_batch([], exc.code)
-                if audit_error:
-                    exc.details = {**(exc.details or {}), "auditError": audit_error}
+            audit_error = _audit_batch([], exc.code) if snapshot_names else None
+            if audit_error:
+                exc.details = {**(exc.details or {}), "auditError": audit_error}
             raise
 
     for idx, spec in enumerate(ops):

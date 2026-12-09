@@ -149,6 +149,23 @@ def _ffprobe_info(path: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _offline_path(mpi: Any, clip_type: Any, fpath: Any) -> Any:
+    if _is_virtual_clip(clip_type):
+        return None
+    status = str(_clip_prop(mpi, "Online Status") or "").strip().lower()
+    if status in ("offline", "离线", "オフライン"):
+        return fpath
+    if status in ("online", "在线", "オンライン"):
+        return None
+    if not fpath:
+        return ""
+    if isinstance(fpath, str):
+        exists = _image_sequence_exists(fpath) if _is_image_sequence_path(fpath) else os.path.exists(fpath)
+        if not exists:
+            return fpath
+    return None
+
+
 def op_conform_audit(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
     proj = _get_project(resolve)
     tl = _get_timeline(resolve, spec.get("timeline"))
@@ -190,20 +207,9 @@ def op_conform_audit(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Di
                 compounds.append(entry)
 
             fpath = _clip_prop(mpi, "File Path") or ""
-            if not _is_virtual_clip(clip_type):
-                online_status = _clip_prop(mpi, "Online Status")
-                status_lc = str(online_status or "").strip().lower()
-                if status_lc in ("offline", "离线", "オフライン"):
-                    offline.append({**entry, "filePath": fpath})
-                elif status_lc in ("online", "在线", "オンライン"):
-                    pass
-                else:
-                    if not fpath:
-                        offline.append({**entry, "filePath": ""})
-                    elif isinstance(fpath, str):
-                        exists = _image_sequence_exists(fpath) if _is_image_sequence_path(fpath) else os.path.exists(fpath)
-                        if not exists:
-                            offline.append({**entry, "filePath": fpath})
+            missing_path = _offline_path(mpi, clip_type, fpath)
+            if missing_path is not None:
+                offline.append({**entry, "filePath": missing_path})
 
             if tt == "video":
                 clip_frames = _clip_prop(mpi, "Frames")

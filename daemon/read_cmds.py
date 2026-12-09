@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
+from media_pool import _clip_prop
 from resolve_core import (
     ALL_TRACK_TYPES,
     ServalError,
@@ -98,14 +99,111 @@ def cmd_status(resolve: Any) -> Dict[str, Any]:
     }
 
 
+def _track_detail(tl: Any, tt: str, ti: int, clip_count: int, transition_count: int) -> Dict[str, Any]:
+    detail: Dict[str, Any] = {
+        "index": ti,
+        "track": _track_label(tt, ti),
+        "name": _safe(lambda: tl.GetTrackName(tt, ti)),
+        "enabled": _safe(lambda: tl.GetIsTrackEnabled(tt, ti)),
+        "locked": _safe(lambda: tl.GetIsTrackLocked(tt, ti)),
+        "clips": clip_count,
+        "transitions": transition_count,
+    }
+    if tt == "audio":
+        detail["subType"] = _safe(lambda: tl.GetTrackSubType("audio", ti))
+    return detail
+
+
+def _inspect_timeline(tl: Any, proj: Any, *, window_seconds: Any, max_clips: int, rich: bool, markers: bool) -> Dict[str, Any]:
+    fps = _timeline_fps(tl, proj)
+    tc = _safe(tl.GetCurrentTimecode)
+    start_f = _safe(tl.GetStartFrame)
+    end_f = _safe(tl.GetEndFrame)
+    playhead_f = _tc_to_frames_or_none(tc, fps)
+
+    tracks_info: Dict[str, int] = {}
+    track_details: Dict[str, List[Dict[str, Any]]] = {}
+    clips: List[Dict[str, Any]] = []
+    total_clips = 0
+    truncated = False
+    win_frames = int(float(window_seconds) * fps) if window_seconds is not None else None
+
+    for tt in ALL_TRACK_TYPES:
+        tcount = _track_count(tl, tt)
+        tracks_info[tt] = tcount
+        track_details[tt] = []
+        for ti in range(1, tcount + 1):
+            items = _track_items(tl, tt, ti)
+            total_clips += len(items)
+            t_trans = 0
+            for c_idx, item in enumerate(items):
+                if _safe(item.GetType) == "transition":
+                    t_trans += 1
+                s_f = _safe(item.GetStart)
+                e_f = _safe(item.GetEnd)
+                if win_frames is not None and playhead_f is not None and s_f is not None and e_f is not None:
+                    if e_f < playhead_f - win_frames or s_f > playhead_f + win_frames:
+                        continue
+                if max_clips > 0 and len(clips) >= max_clips:
+                    truncated = True
+                    continue
+                clips.append(_clip_summary(item, tt, ti, c_idx, rich=rich))
+            track_details[tt].append(_track_detail(tl, tt, ti, len(items) - t_trans, t_trans))
+
+    cur_item = _safe(tl.GetCurrentVideoItem)
+    sel_items = _iter_values(_safe(tl.GetSelectedClips))
+    tl_data: Dict[str, Any] = {
+        "name": _safe(tl.GetName),
+        "fps": fps,
+        "startFrame": start_f,
+        "endFrame": end_f,
+        "timecode": tc,
+        "playheadFrame": playhead_f,
+        "tracks": tracks_info,
+        "trackDetails": track_details,
+        "totalClips": total_clips,
+        "clips": clips,
+        "clipsTruncated": truncated,
+        "playheadItem": _safe(cur_item.GetName) if cur_item else None,
+        "selectedIds": [_safe(s.GetUniqueId) for s in sel_items],
+    }
+    if markers:
+        tl_data["markers"] = _safe(tl.GetMarkers) or {}
+    return tl_data
+
+
+def _media_pool_folders(mp: Any) -> List[Dict[str, Any]]:
+    folders: List[Dict[str, Any]] = []
+
+    def walk(folder: Any, path: str) -> None:
+        if folder is None or len(folders) >= 40:
+            return
+        fclips = _iter_values(_safe(folder.GetClipList))
+        folders.append({
+            "path": path,
+            "clipCount": len(fclips),
+            "clips": [
+                {
+                    "name": _safe(c.GetName),
+                    "id": _safe(c.GetUniqueId),
+                    "type": _clip_prop(c, "Type"),
+                    "duration": _clip_prop(c, "Duration"),
+                    "fps": _clip_prop(c, "FPS"),
+                }
+                for c in fclips[:40]
+            ],
+        })
+        for sub in _subfolders(folder):
+            walk(sub, f"{path}/{_safe(sub.GetName, '?')}")
+
+    walk(_safe(mp.GetRootFolder), "Master")
+    return folders
+
+
 def cmd_inspect(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     window_seconds = args.get("window")
     all_clips = bool(args.get("all_clips", False))
     max_clips = 0 if all_clips else int(args.get("max_clips", 80))
-    rich = bool(args.get("rich", False))
-    include_media = bool(args.get("media", False))
-    include_markers = bool(args.get("markers", False))
-    include_render = bool(args.get("render", False))
     timeline_name = args.get("timeline")
 
     pm, version = _live_handles(resolve)
@@ -138,108 +236,21 @@ def cmd_inspect(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
 
     tl = _get_timeline(resolve, str(timeline_name)) if timeline_name else _safe(proj.GetCurrentTimeline)
     if tl is not None:
-        fps = _timeline_fps(tl, proj)
-        tc = _safe(tl.GetCurrentTimecode)
-        start_f = _safe(tl.GetStartFrame)
-        end_f = _safe(tl.GetEndFrame)
-        playhead_f = _tc_to_frames_or_none(tc, fps)
+        out["timeline"] = _inspect_timeline(
+            tl,
+            proj,
+            window_seconds=window_seconds,
+            max_clips=max_clips,
+            rich=bool(args.get("rich", False)),
+            markers=bool(args.get("markers", False)),
+        )
 
-        tracks_info: Dict[str, int] = {}
-        track_details: Dict[str, List[Dict[str, Any]]] = {}
-        clips: List[Dict[str, Any]] = []
-        total_clips = 0
-        truncated = False
-        win_frames = int(float(window_seconds) * fps) if window_seconds is not None else None
-
-        for tt in ALL_TRACK_TYPES:
-            tcount = _track_count(tl, tt)
-            tracks_info[tt] = tcount
-            td_list: List[Dict[str, Any]] = []
-            for ti in range(1, tcount + 1):
-                items = _track_items(tl, tt, ti)
-                total_clips += len(items)
-                t_trans = 0
-                t_clips = 0
-                for c_idx, item in enumerate(items):
-                    if _safe(item.GetType) == "transition":
-                        t_trans += 1
-                    else:
-                        t_clips += 1
-                    s_f = _safe(item.GetStart)
-                    e_f = _safe(item.GetEnd)
-                    if win_frames is not None and playhead_f is not None and s_f is not None and e_f is not None:
-                        if e_f < playhead_f - win_frames or s_f > playhead_f + win_frames:
-                            continue
-                    if max_clips > 0 and len(clips) >= max_clips:
-                        truncated = True
-                        continue
-                    clips.append(_clip_summary(item, tt, ti, c_idx, rich=rich))
-                td_entry: Dict[str, Any] = {
-                    "index": ti,
-                    "track": _track_label(tt, ti),
-                    "name": _safe(lambda t=tt, idx=ti: tl.GetTrackName(t, idx)),
-                    "enabled": _safe(lambda t=tt, idx=ti: tl.GetIsTrackEnabled(t, idx)),
-                    "locked": _safe(lambda t=tt, idx=ti: tl.GetIsTrackLocked(t, idx)),
-                    "clips": t_clips,
-                    "transitions": t_trans,
-                }
-                if tt == "audio":
-                    td_entry["subType"] = _safe(lambda idx=ti: tl.GetTrackSubType("audio", idx))
-                td_list.append(td_entry)
-            track_details[tt] = td_list
-
-        cur_item = _safe(tl.GetCurrentVideoItem)
-        sel_items = _iter_values(_safe(tl.GetSelectedClips))
-
-        tl_data: Dict[str, Any] = {
-            "name": _safe(tl.GetName),
-            "fps": fps,
-            "startFrame": start_f,
-            "endFrame": end_f,
-            "timecode": tc,
-            "playheadFrame": playhead_f,
-            "tracks": tracks_info,
-            "trackDetails": track_details,
-            "totalClips": total_clips,
-            "clips": clips,
-            "clipsTruncated": truncated,
-            "playheadItem": _safe(cur_item.GetName) if cur_item else None,
-            "selectedIds": [_safe(s.GetUniqueId) for s in sel_items],
-        }
-        if include_markers:
-            tl_data["markers"] = _safe(tl.GetMarkers) or {}
-        out["timeline"] = tl_data
-
-    if include_media:
+    if args.get("media"):
         mp = _safe(proj.GetMediaPool)
         if mp is not None:
-            folders: List[Dict[str, Any]] = []
+            out["mediaPool"] = _media_pool_folders(mp)
 
-            def walk(folder: Any, path: str) -> None:
-                if folder is None or len(folders) >= 40:
-                    return
-                fclips = _iter_values(_safe(folder.GetClipList))
-                folders.append({
-                    "path": path,
-                    "clipCount": len(fclips),
-                    "clips": [
-                        {
-                            "name": _safe(c.GetName),
-                            "id": _safe(c.GetUniqueId),
-                            "type": _safe(lambda x=c: x.GetClipProperty("Type")),
-                            "duration": _safe(lambda x=c: x.GetClipProperty("Duration")),
-                            "fps": _safe(lambda x=c: x.GetClipProperty("FPS")),
-                        }
-                        for c in fclips[:40]
-                    ],
-                })
-                for sub in _subfolders(folder):
-                    walk(sub, f"{path}/{_safe(sub.GetName, '?')}")
-
-            walk(_safe(mp.GetRootFolder), "Master")
-            out["mediaPool"] = folders
-
-    if include_render:
+    if args.get("render"):
         out["renderJobs"] = _safe(proj.GetRenderJobList) or []
 
     return out
