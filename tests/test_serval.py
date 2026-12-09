@@ -1,28 +1,7 @@
 #!/usr/bin/env python3
-"""End-to-end test suite for Serval (Rust CLI + resident Unix socket daemon).
+"""End-to-end tests for Serval: the real CLI binary talks to a real daemon driving the mock Resolve in tests/mock_resolve.py.
 
-Covers:
-  1. Pure-Rust `serval api` search + SKILL.md sync + RPC frame-injection rejection.
-  2. Auto-spawn of resident daemon via real `serval` binary using a high-fidelity Resolve 21.2.1 mock.
-  3. Core ops: `status`, `inspect`, `do` (batch, snapshot, dry-run, validation, repair, page guard),
-     `frame` (+ROI), `thumbs`, `exec` (thread-local stdout/stderr, sys.exit, timeout inside `do`).
-  4. Production workflows + `--dry-run` guardrails:
-     - `conform_audit` (offline, Online Status, image sequences, freeze 0%, reversed <0%, generators, compounds)
-     - `add_take_conform` + `finalize_takes` (mixed-FPS Start-TC, DF `;` TC, negative-offset guard,
-       `limit` idempotent resume, retimed AddTake failure link rollback, still startFrame-only + range restore,
-       actual re-link & colorAfter readback)
-     - `replace_clip_safe` (two-pass validation, global Usage warning, metadata mismatch block, sourceStart/End snapshot)
-     - `batch_append` & `append_clips` (non-current timeline switching + restore, intra-batch collisions,
-       omitted-range Frames scaling, unset mediaType V+A collision check, chainFromEnd, skipExistingStarts)
-     - `batch_move_clips` & `set_color_space_batch` (two-pass validation, createFolder=false dry-run fail, UUID readback)
-     - `batch_render_ranges` & `export_timeline` (explicit `jobs=[]` safe 0-job no-render, exportTimeline inherits timeline,
-       MarkIn/MarkOut validation, per-job ReplaceExistingFilesInPlace strip, valid FCPXML constants)
-     - `rename_bin` (Master & `/` rejection), `decompose_compound` (non-compound filter, pre-capture before handle
-       invalidation, linked dedup)
-  5. Multi-item eager ops + `GetNodeGraph() is None` guard on transitions, `trim` expand-first ordering,
-     `delete_marker` clip target, `:` clip names, negative index with `name`.
-  6. Socket hardening (client timeout, EOF, >8 MiB `PAYLOAD_TOO_LARGE`), wedged Resolve (`INSTANCE_STUCK`),
-     stale-handle auto-reconnect (read-only) vs `CONNECTION_LOST` (mutating), and timeout daemon auto-recycling.
+Run all scenarios with `python3 tests/test_serval.py`, or pass name fragments to run a subset.
 """
 
 from __future__ import annotations
@@ -30,12 +9,12 @@ from __future__ import annotations
 import json
 import os
 import select
+import shutil
 import socket
 import statistics
 import subprocess
 import sys
 import tempfile
-import textwrap
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -44,71 +23,10 @@ DAEMON = os.path.join(ROOT, "daemon", "serval_daemon.py")
 sys.path.insert(0, os.path.join(ROOT, "daemon"))
 
 
-with open(os.path.join(ROOT, "tests", "mock_resolve.py"), encoding="utf-8") as _fh:
-    MOCK_DVR_CODE = _fh.read()
-
-
-WEDGED_MOCK_CODE = textwrap.dedent(
-    """\
-    class WedgedPM:
-        # Simulates PyRemoteObject where hasattr() is ALWAYS True without invoking RPC!
-        def __getattr__(self, name):
-            return lambda *a, **kw: None
-
-    class WedgedResolve:
-        def GetCurrentPage(self): return None
-        def GetProjectManager(self): return WedgedPM()
-        def GetVersionString(self): return "21.2.1.0001"
-
-    def scriptapp(name):
-        return WedgedResolve() if name == "Resolve" else None
-    """
-)
-
-
-STALE_RECONNECT_MOCK_CODE = textwrap.dedent(
-    """\
-    class GoodPM:
-        def GetCurrentProjectLibrary(self): return {"ProjectLibraryName": "FreshLib"}
-        def GetCurrentProject(self): return None
-
-    class StaleResolve:
-        def __init__(self):
-            self.stale = False
-        def GetCurrentPage(self): return "edit"
-        def GetProductName(self): return "DaVinci Resolve Studio"
-        def GetVersionString(self): return None if self.stale else "21.2.1.0001"
-        def GetProjectManager(self): return None if self.stale else GoodPM()
-        def Fusion(self): return None
-
-    _CALLS = 0
-    _FIRST = StaleResolve()
-    _SECOND = StaleResolve()
-
-    def scriptapp(name):
-        global _CALLS
-        if name != "Resolve":
-            return None
-        _CALLS += 1
-        if _CALLS == 1:
-            return _FIRST
-        return _SECOND
-    """
-)
-
-
 def run_cli(args, env, stdin_text=None):
     t0 = time.perf_counter()
-    p = subprocess.run(
-        [BIN, *args],
-        input=stdin_text,
-        capture_output=True,
-        text=True,
-        env=env,
-        timeout=15,
-    )
-    dt_ms = (time.perf_counter() - t0) * 1000.0
-    return p, dt_ms
+    p = subprocess.run([BIN, *args], input=stdin_text, capture_output=True, text=True, env=env, timeout=15)
+    return p, (time.perf_counter() - t0) * 1000.0
 
 
 def _open_raw_conn(sock_path: str, timeout: float = 5.0) -> socket.socket:
@@ -145,6 +63,72 @@ def raw_socket_send(sock_path: str, payload: bytes, *, expect_reply: bool = True
         s.close()
 
 
+class Serval:
+    def __init__(self, mock="mock_resolve.py", **env):
+        self.tmp = tempfile.mkdtemp(prefix="serval-test-")
+        mock_path = self.path("mock_dvr.py")
+        shutil.copyfile(os.path.join(ROOT, "tests", mock), mock_path)
+        self.env = {
+            **os.environ,
+            "SERVAL_SOCKET": self.path("serval.sock"),
+            "SERVAL_PID": self.path("serval.pid"),
+            "SERVAL_LOG": self.path("serval.log"),
+            "SERVAL_AUDIT_LOG": self.path("audit.jsonl"),
+            "SERVAL_PYTHON": sys.executable,
+            "SERVAL_DAEMON": DAEMON,
+            "SERVAL_MOCK_DVR": mock_path,
+            "SERVAL_TEST_TMP": self.tmp,
+            **env,
+        }
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        run_cli(["daemon", "stop"], self.env)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def path(self, name):
+        return os.path.join(self.tmp, name)
+
+    def timed(self, *args, stdin=None):
+        p, ms = run_cli(list(args), self.env, stdin)
+        res = json.loads(p.stdout)
+        assert (p.returncode == 0) == res["ok"], (args[:2], p.returncode, res)
+        return res, ms
+
+    def call(self, *args, stdin=None):
+        return self.timed(*args, stdin=stdin)[0]
+
+    def do(self, ops, *flags):
+        return self.call("do", *flags, "--stdin", stdin=json.dumps(ops))
+
+    def op(self, spec, *flags):
+        res = self.do([spec], *flags)
+        r0 = res["data"]["results"][0]
+        assert res["ok"] and r0["ok"], res
+        return r0["result"]
+
+    def fails(self, spec, code, *flags):
+        res = self.do([spec], *flags)
+        r0 = res["data"]["results"][0]
+        assert res["data"]["failed"] == 1 and r0["errorDetail"]["code"] == code, (code, res)
+        return r0
+
+    def exec(self, code):
+        res = self.call("exec", "--code", code)
+        assert res["ok"], res
+        return res["data"].get("result")
+
+    @property
+    def pid(self):
+        return self.call("daemon", "status")["data"]["pid"]
+
+    def audited_batches(self):
+        with open(self.env["SERVAL_AUDIT_LOG"], encoding="utf-8") as fh:
+            return [e for e in map(json.loads, filter(str.strip, fh)) if e["cmd"] == "do"]
+
+
 def test_op_dispatch_table():
     import ops
 
@@ -156,7 +140,6 @@ def test_op_dispatch_table():
     dispatched = workflow_ops | standard_ops
     assert known - dispatched == set(), f"KNOWN_OPS without handler: {sorted(known - dispatched)}"
     assert dispatched - known == set(), f"handlers missing from KNOWN_OPS: {sorted(dispatched - known)}"
-    print(f"[PASS] op dispatch table covers KNOWN_OPS ({len(workflow_ops)} workflow + {len(standard_ops)} standard)")
 
 
 def test_skill_sync_and_tc_math():
@@ -177,7 +160,6 @@ def test_skill_sync_and_tc_math():
     assert wf_mod._tc_to_frames("00:10:00;00", 29.97) == 17982
     assert wf_mod._tc_to_frames("01:00:00;00", 59.94) == 215784
     assert ops_mod._tc_to_frames("01:00:00:00", 29.97) == 108000
-    print("[PASS] SKILL.md byte-equality + regular file + drop-frame TC math")
 
 
 def test_daemon_stdlib_only():
@@ -207,232 +189,137 @@ def test_daemon_stdlib_only():
         "The daemon runs inside Resolve's bundled ResolvePython, which has no third-party packages. "
         "Use the standard library only: " + "; ".join(bad)
     )
-    print("[PASS] daemon imports are stdlib-only")
 
 
 def test_wedged_and_stale_handles():
-    with tempfile.TemporaryDirectory(prefix="serval-wedge-") as tmp:
-        # 1. Wedged Resolve: hasattr() is always True on PyRemoteObject, all RPCs return None -> INSTANCE_STUCK!
-        wedged_path = os.path.join(tmp, "wedged_dvr.py")
-        with open(wedged_path, "w") as fh:
-            fh.write(WEDGED_MOCK_CODE)
-        env = dict(os.environ)
-        env["SERVAL_SOCKET"] = os.path.join(tmp, "w.sock")
-        env["SERVAL_PID"] = os.path.join(tmp, "w.pid")
-        env["SERVAL_LOG"] = os.path.join(tmp, "w.log")
-        env["SERVAL_AUDIT_LOG"] = "off"
-        env["SERVAL_PYTHON"] = sys.executable
-        env["SERVAL_DAEMON"] = DAEMON
-        env["SERVAL_MOCK_DVR"] = wedged_path
+    with Serval("mock_wedged.py", SERVAL_AUDIT_LOG="off") as s:
+        res = s.call("status")
+        assert res["ok"] is False and res["errorDetail"]["code"] == "INSTANCE_STUCK", res
 
-        p, _ = run_cli(["status"], env)
-        res = json.loads(p.stdout)
-        assert p.returncode != 0 and res["ok"] is False
-        assert res["errorDetail"]["code"] == "INSTANCE_STUCK", res
-        run_cli(["daemon", "stop"], env)
-
-        # 2. Stale handle auto-reconnect (read-only) vs CONNECTION_LOST (mutating)
-        stale_path = os.path.join(tmp, "stale_dvr.py")
-        with open(stale_path, "w") as fh:
-            fh.write(STALE_RECONNECT_MOCK_CODE)
-        env2 = dict(env)
-        env2["SERVAL_SOCKET"] = os.path.join(tmp, "s.sock")
-        env2["SERVAL_PID"] = os.path.join(tmp, "s.pid")
-        env2["SERVAL_LOG"] = os.path.join(tmp, "s.log")
-        env2["SERVAL_MOCK_DVR"] = stale_path
-
-        # Warm connection first
-        p1, _ = run_cli(["status"], env2)
-        assert p1.returncode == 0 and json.loads(p1.stdout)["ok"] is True
-        # Flip first handle stale inside daemon via exec
-        p_flip, _ = run_cli(["exec", "--code", "resolve.stale = True; result = True"], env2)
-        assert p_flip.returncode == 0
-        # Read-only `status` must detect stale handle, invalidate, reconnect to _SECOND, and succeed!
-        p2, _ = run_cli(["status"], env2)
-        st2 = json.loads(p2.stdout)
-        assert p2.returncode == 0 and st2["ok"] is True and st2["data"]["library"]["ProjectLibraryName"] == "FreshLib", st2
-        # Now flip _SECOND stale too and run mutating `do` -> must return CONNECTION_LOST without blind retry!
-        run_cli(["exec", "--code", "resolve.stale = True; result = True"], env2)
-        p3, _ = run_cli(["do", "--stdin"], env2, stdin_text=json.dumps([{"op": "save_project"}]))
-        st3 = json.loads(p3.stdout)
-        assert p3.returncode != 0 and st3["ok"] is False
-        assert st3["errorDetail"]["code"] == "CONNECTION_LOST", st3
-        run_cli(["daemon", "stop"], env2)
-    print("[PASS] wedged Resolve INSTANCE_STUCK + stale-handle auto-reconnect (RO) & CONNECTION_LOST (mutating)")
-
-
-
-BASEEXC_SCRIPTAPP_MOCK_CODE = textwrap.dedent(
-    """\
-    def scriptapp(name, *args):
-        raise KeyboardInterrupt("handshake interrupted")
-    """
-)
-
-
-PM_DROP_MOCK_CODE = MOCK_DVR_CODE + textwrap.dedent(
-    """\
-
-    _orig_gpm = MockResolve.GetProjectManager
-    def _gpm(self):
-        if getattr(self, "_pm_dead", 0) > 0:
-            self._pm_dead -= 1
-            return None
-        return _orig_gpm(self)
-    MockResolve.GetProjectManager = _gpm
-    """
-)
-
-
-def _mock_env(tmp, tag, mock_code, **extra):
-    mock_path = os.path.join(tmp, f"{tag}_dvr.py")
-    with open(mock_path, "w") as fh:
-        fh.write(mock_code)
-    env = dict(os.environ)
-    env["SERVAL_SOCKET"] = os.path.join(tmp, f"{tag}.sock")
-    env["SERVAL_PID"] = os.path.join(tmp, f"{tag}.pid")
-    env["SERVAL_LOG"] = os.path.join(tmp, f"{tag}.log")
-    env["SERVAL_AUDIT_LOG"] = os.path.join(tmp, f"{tag}_audit.jsonl")
-    env["SERVAL_PYTHON"] = sys.executable
-    env["SERVAL_DAEMON"] = DAEMON
-    env["SERVAL_MOCK_DVR"] = mock_path
-    env["SERVAL_TEST_TMP"] = tmp
-    env.update(extra)
-    return env
-
-
-def _jrun(args, env, stdin_text=None):
-    p, dt = run_cli(args, env, stdin_text)
-    return p.returncode, json.loads(p.stdout), dt
-
-
-def _audit_entries(env):
-    with open(env["SERVAL_AUDIT_LOG"], encoding="utf-8") as fh:
-        return [json.loads(line) for line in fh if line.strip()]
+    with Serval("mock_stale.py", SERVAL_AUDIT_LOG="off") as s:
+        assert s.call("status")["ok"] is True
+        s.exec("resolve.stale = True; result = True")
+        st = s.call("status")
+        assert st["ok"] is True and st["data"]["library"]["ProjectLibraryName"] == "FreshLib", st
+        s.exec("resolve.stale = True; result = True")
+        res = s.do([{"op": "save_project"}])
+        assert res["ok"] is False and res["errorDetail"]["code"] == "CONNECTION_LOST", res
 
 
 def test_exec_base_exceptions_and_streams():
-    with tempfile.TemporaryDirectory(prefix="serval-bx-") as tmp:
-        env = _mock_env(tmp, "bx", MOCK_DVR_CODE)
-        rc, res, dt = _jrun(["exec", "--timeout", "3", "--code", "raise KeyboardInterrupt('stop')"], env)
-        assert rc != 0 and res["errorDetail"]["code"] == "EXEC_ERROR", res
-        assert "KeyboardInterrupt" in res["error"] and dt < 2500, (dt, res)
+    with Serval() as s:
+        res, ms = s.timed("exec", "--timeout", "3", "--code", "raise KeyboardInterrupt('stop')")
+        assert res["ok"] is False and res["errorDetail"]["code"] == "EXEC_ERROR", res
+        assert "KeyboardInterrupt" in res["error"] and ms < 2500, (ms, res)
 
-        rc, res, _ = _jrun(["do", "--continue-on-error", "--ops", json.dumps([
+        res = s.do([
             {"op": "exec", "code": "raise KeyboardInterrupt('stop')", "timeout": 2},
             {"op": "set_clip_color", "target": "V1:0", "color": "Orange"},
-        ])], env)
+        ], "--continue-on-error")
         assert res["ok"] and res["data"]["failed"] == 1, res
         assert res["data"]["results"][0]["errorDetail"]["code"] == "EXEC_ERROR", res
         assert res["data"]["results"][1]["ok"] is True, res
-        rc, res, _ = _jrun(["exec", "--code", "result = timeline.GetItemListInTrack('video', 1)[0].GetClipColor()"], env)
-        assert res["data"]["result"] == "Orange", res
+        assert s.exec("result = timeline.GetItemListInTrack('video', 1)[0].GetClipColor()") == "Orange"
 
-        rc, res, _ = _jrun(["exec", "--code", "import sys\nresult = [sys.stdout.tell(), sys.stdout.readable()]"], env)
-        assert res["ok"] and res["data"]["result"] == [0, True], res
-        rc, res, _ = _jrun(["exec", "--code", "import sys\nprint('before')\nsys.stdout.close()\nprint('after')\nresult = 1"], env)
-        assert rc == 0 and res["ok"] and res["data"]["output"] == "before\nafter\n", res
-        rc, res, _ = _jrun(["exec", "--code", "import sys\nresult = sys.stdout.closed"], env)
-        assert res["ok"] and res["data"]["result"] is False, res
-        run_cli(["daemon", "stop"], env)
+        assert s.exec("import sys\nresult = [sys.stdout.tell(), sys.stdout.readable()]") == [0, True]
+        res = s.call("exec", "--code", "import sys\nprint('before')\nsys.stdout.close()\nprint('after')\nresult = 1")
+        assert res["ok"] and res["data"]["output"] == "before\nafter\n", res
+        assert s.exec("import sys\nresult = sys.stdout.closed") is False
 
-        env_hs = _mock_env(tmp, "hs", BASEEXC_SCRIPTAPP_MOCK_CODE, SERVAL_HANDSHAKE_TIMEOUT="2")
-        rc, res, dt = _jrun(["status"], env_hs)
-        assert rc != 0 and res["errorDetail"]["code"] == "RESOLVE_NOT_RUNNING", res
+    with Serval("mock_baseexc.py", SERVAL_HANDSHAKE_TIMEOUT="2") as s:
+        res, ms = s.timed("status")
+        assert res["ok"] is False and res["errorDetail"]["code"] == "RESOLVE_NOT_RUNNING", res
         assert res["errorDetail"]["details"]["lastError"].startswith("KeyboardInterrupt"), res
-        assert dt < 1500, dt
-        run_cli(["daemon", "stop"], env_hs)
-    print("[PASS] exec/handshake BaseException -> EXEC_ERROR / RESOLVE_NOT_RUNNING + stdout proxy tell/readable/close")
+        assert ms < 1500, ms
 
 
 def test_snapshot_and_audit_integrity():
-    with tempfile.TemporaryDirectory(prefix="serval-sa-") as tmp:
-        env = _mock_env(tmp, "sa", PM_DROP_MOCK_CODE)
-        rc, res, _ = _jrun(["do", "--snapshot", "--ops", json.dumps([
+    with Serval() as s:
+        res = s.do([
             {"op": "set_timeline", "name": "Secondary Cut"},
             {"op": "add_marker", "frame": 10, "name": "after switch"},
-        ])], env)
+        ], "--snapshot")
         assert res["ok"] and res["data"]["failed"] == 0, res
         snaps = res["data"].get("snapshots") or [res["data"]["snapshot"]]
-        assert any(s.startswith("Secondary Cut_serval_snap_") for s in snaps), snaps
-        assert any(s.startswith("Main Cut_serval_snap_") for s in snaps), snaps
+        assert any(n.startswith("Secondary Cut_serval_snap_") for n in snaps), snaps
+        assert any(n.startswith("Main Cut_serval_snap_") for n in snaps), snaps
 
-        rc, res, _ = _jrun(["do", "--ops", json.dumps([
+        res = s.do([
             {"op": "set_timeline", "name": "Main Cut"},
             {"op": "set_clip_color", "target": "V1:0", "color": "Orange"},
-            {"op": "exec", "code": "resolve._pm_dead = 1\nresult = 'drop'"},
+            {"op": "exec", "code": "def drop(r=resolve):\n    del r.GetProjectManager\nresolve.GetProjectManager = drop\nresult = 'drop'"},
             {"op": "set_clip_color", "target": "V1:2", "color": "Red"},
-        ])], env)
-        assert rc != 0 and res["errorDetail"]["code"] == "CONNECTION_LOST", res
-        det = res["errorDetail"].get("details", {})
-        assert det.get("failedOpIndex") == 3 and len(det.get("partialResults", [])) == 3, det
-        last = [e for e in _audit_entries(env) if e["cmd"] == "do"][-1]
+        ])
+        assert res["ok"] is False and res["errorDetail"]["code"] == "CONNECTION_LOST", res
+        det = res["errorDetail"]["details"]
+        assert det["failedOpIndex"] == 3 and len(det["partialResults"]) == 3, det
+        last = s.audited_batches()[-1]
         assert last["aborted"] == "CONNECTION_LOST" and last["executed"] == 3, last
         assert last["ops"][:3] == ["set_timeline", "set_clip_color", "exec"], last
 
-        rc, res, _ = _jrun(["do", "--ops", json.dumps([
+        res = s.do([
             {"op": "set_timecode", "tc": "03:00:00:00"},
             {"op": "exec", "timeout": 0.5, "code": "import time; time.sleep(3)"},
-        ])], env)
-        assert rc != 0 and res["errorDetail"]["code"] == "TIMEOUT", res
+        ])
+        assert res["ok"] is False and res["errorDetail"]["code"] == "TIMEOUT", res
         assert res["errorDetail"]["retryable"] is False and "inspect" in res["errorDetail"]["fix"], res
         assert res["errorDetail"]["details"]["failedOpIndex"] == 1, res
-        last = [e for e in _audit_entries(env) if e["cmd"] == "do"][-1]
+        last = s.audited_batches()[-1]
         assert last["aborted"] == "TIMEOUT" and last["executed"] == 1, last
 
-        rc, res, _ = _jrun(["exec", "--timeout", "1", "--code", "import time; time.sleep(3)"], env)
-        assert rc != 0 and res["errorDetail"]["code"] == "TIMEOUT" and res["errorDetail"]["retryable"] is False, res
-        run_cli(["daemon", "stop"], env)
+        res = s.call("exec", "--timeout", "1", "--code", "import time; time.sleep(3)")
+        assert res["ok"] is False and res["errorDetail"]["code"] == "TIMEOUT" and res["errorDetail"]["retryable"] is False, res
 
-        blocker = os.path.join(tmp, "not_a_dir")
+    with Serval() as s:
+        blocker = s.path("not_a_dir")
         with open(blocker, "w") as fh:
             fh.write("x")
-        env_bad = _mock_env(tmp, "ab", MOCK_DVR_CODE, SERVAL_AUDIT_LOG=os.path.join(blocker, "audit.jsonl"))
-        rc, res, _ = _jrun(["do", "--ops", json.dumps([{"op": "set_clip_color", "target": "V1:0", "color": "Blue"}])], env_bad)
+        s.env["SERVAL_AUDIT_LOG"] = os.path.join(blocker, "audit.jsonl")
+        res = s.do([{"op": "set_clip_color", "target": "V1:0", "color": "Blue"}])
         assert res["ok"] and res["data"].get("auditError"), res
-        rc, res, _ = _jrun(["exec", "--code", "result = 1"], env_bad)
+        res = s.call("exec", "--code", "result = 1")
         assert res["ok"] and res["data"].get("auditError"), res
-        run_cli(["daemon", "stop"], env_bad)
 
-        env_rot = _mock_env(tmp, "rot", MOCK_DVR_CODE)
-        import ops as ops_mod
-        audit_path = env_rot["SERVAL_AUDIT_LOG"]
+    with Serval() as s:
+        res = s.do([
+            {"op": "create_timeline", "name": "Brand New"},
+            {"op": "set_timeline", "name": "Brand New"},
+        ], "--snapshot")
+        assert res["ok"] and res["data"]["failed"] == 0, res
+        assert res["data"]["snapshot"].startswith("Main Cut_serval_snap_"), res
+        res = s.do([
+            {"op": "set_timeline", "name": "Nope"},
+            {"op": "set_timeline", "name": "Main Cut"},
+            {"op": "set_clip_color", "target": "V1:0", "color": "Green"},
+        ], "--snapshot", "--continue-on-error")
+        assert res["ok"] and res["data"]["failed"] == 1, res
+        assert res["data"]["results"][0]["errorDetail"]["code"] == "TIMELINE_NOT_FOUND", res
+        assert res["data"]["results"][1]["ok"] is True and res["data"]["results"][2]["ok"] is True, res
+
+    with Serval() as s:
+        s.exec("type(project).SetCurrentTimeline = lambda self, tl: False")
+        res = s.do([{"op": "set_clip_color", "target": "V1:0", "color": "Blue"}], "--snapshot")
+        assert res["ok"] is False and res["errorDetail"]["code"] == "TIMELINE_SWITCH_FAILED", res
+        last = s.audited_batches()[-1]
+        assert last["aborted"] == "TIMELINE_SWITCH_FAILED" and last["executed"] == 0, last
+        assert last["snapshot"].startswith("Main Cut_serval_snap_"), last
+
+
+def test_audit_rotation():
+    import ops as ops_mod
+
+    with Serval() as s:
+        audit_path = s.env["SERVAL_AUDIT_LOG"]
         for tag in ("FIRST", "SECOND"):
             with open(audit_path, "w") as fh:
                 fh.write(tag + "\n" + "x" * ops_mod.AUDIT_ROTATE_BYTES + "\n")
-            rc, res, _ = _jrun(["do", "--ops", json.dumps([{"op": "set_clip_color", "target": "V1:0", "color": "Blue"}])], env_rot)
-            assert res["ok"], res
+            s.op({"op": "set_clip_color", "target": "V1:0", "color": "Blue"})
         with open(audit_path + ".1") as fh:
             assert fh.read(6) == "SECOND"
         with open(audit_path + ".2") as fh:
             assert fh.read(5) == "FIRST"
-        run_cli(["daemon", "stop"], env_rot)
 
-        env_ns = _mock_env(tmp, "ns", MOCK_DVR_CODE)
-        rc, res, _ = _jrun(["do", "--snapshot", "--ops", json.dumps([
-            {"op": "create_timeline", "name": "Brand New"},
-            {"op": "set_timeline", "name": "Brand New"},
-        ])], env_ns)
-        assert rc == 0 and res["ok"] and res["data"]["failed"] == 0, res
-        assert res["data"]["snapshot"].startswith("Main Cut_serval_snap_"), res
-        rc, res, _ = _jrun(["do", "--snapshot", "--continue-on-error", "--ops", json.dumps([
-            {"op": "set_timeline", "name": "Nope"},
-            {"op": "set_timeline", "name": "Main Cut"},
-            {"op": "set_clip_color", "target": "V1:0", "color": "Green"},
-        ])], env_ns)
-        assert res["ok"] and res["data"]["failed"] == 1, res
-        assert res["data"]["results"][0]["errorDetail"]["code"] == "TIMELINE_NOT_FOUND", res
-        assert res["data"]["results"][1]["ok"] is True and res["data"]["results"][2]["ok"] is True, res
-        run_cli(["daemon", "stop"], env_ns)
-
-        env_sw = _mock_env(tmp, "sw", MOCK_DVR_CODE + "\nMockProject.SetCurrentTimeline = lambda self, tl: False\n")
-        rc, res, _ = _jrun(["do", "--snapshot", "--ops", json.dumps([{"op": "set_clip_color", "target": "V1:0", "color": "Blue"}])], env_sw)
-        assert rc != 0 and res["errorDetail"]["code"] == "TIMELINE_SWITCH_FAILED", res
-        dos = [e for e in _audit_entries(env_sw) if e["cmd"] == "do"] if os.path.exists(env_sw["SERVAL_AUDIT_LOG"]) else []
-        assert dos and dos[-1]["aborted"] == "TIMELINE_SWITCH_FAILED" and dos[-1]["executed"] == 0, dos
-        assert dos[-1]["snapshot"].startswith("Main Cut_serval_snap_"), dos
-        run_cli(["daemon", "stop"], env_sw)
-
+    with tempfile.TemporaryDirectory(prefix="serval-rot-") as tmp:
         rot_path = os.path.join(tmp, "flaky_audit.jsonl")
         archives = {n: f"ARCHIVE{n}" for n in range(1, ops_mod.AUDIT_KEEP_ARCHIVES + 1)}
         for n, body in archives.items():
@@ -478,35 +365,26 @@ def test_snapshot_and_audit_integrity():
                 os.environ.pop("SERVAL_AUDIT_LOG", None)
             else:
                 os.environ["SERVAL_AUDIT_LOG"] = old_env
-    print("[PASS] snapshot covers set_timeline target + aborted-batch audit/details + non-retryable write TIMEOUT + auditError + rotation keeps archives")
 
 
 def test_param_and_wire_validation():
-    with tempfile.TemporaryDirectory(prefix="serval-pv-") as tmp:
-        env = _mock_env(tmp, "pv", MOCK_DVR_CODE, SERVAL_CONN_TIMEOUT="0.25")
+    with Serval(SERVAL_CONN_TIMEOUT="0.25") as s:
         for spec in (
             {"op": "set_fades", "target": "V1:0", "fadeIn": "abc"},
             {"op": "trim", "target": "V1:0", "start": "abc"},
             {"op": "add_marker", "frame": 10, "duration": "two"},
         ):
             for extra in (["--dry-run"], []):
-                rc, res, _ = _jrun(["do", *extra, "--ops", json.dumps([spec])], env)
-                r0 = res["data"]["results"][0]
-                assert r0["ok"] is False and r0["errorDetail"]["code"] == "INVALID_PARAMS", (spec, extra, r0)
+                s.fails(spec, "INVALID_PARAMS", *extra)
 
-        rc, res, _ = _jrun(["do", "--ops", json.dumps([{"op": "set_clip_color", "target": {"ids": 5}, "color": "Blue"}])], env)
-        r0 = res["data"]["results"][0]
+        r0 = s.do([{"op": "set_clip_color", "target": {"ids": 5}, "color": "Blue"}])["data"]["results"][0]
         assert r0["ok"] is False and r0["errorDetail"]["code"], r0
 
-        rc, res, _ = _jrun(["do", "--ops", json.dumps([{"op": "set_clip_color", "target": {"ids": ["v1-1", "v1-typo"]}, "color": "Pink"}])], env)
-        r0 = res["data"]["results"][0]
-        assert r0["errorDetail"]["code"] == "TARGET_NOT_FOUND" and "v1-typo" in r0["error"], r0
-        rc, res, _ = _jrun(["exec", "--code", "result = timeline.GetItemListInTrack('video', 1)[2].GetClipColor()"], env)
-        assert res["data"]["result"] == "Blue", res
+        r0 = s.fails({"op": "set_clip_color", "target": {"ids": ["v1-1", "v1-typo"]}, "color": "Pink"}, "TARGET_NOT_FOUND")
+        assert "v1-typo" in r0["error"], r0
+        assert s.exec("result = timeline.GetItemListInTrack('video', 1)[2].GetClipColor()") == "Blue"
 
-        rc, res, _ = _jrun(["do", "--ops", json.dumps([{"op": "set_clip_color", "target": {"ids": []}, "color": "Blue"}])], env)
-        r0 = res["data"]["results"][0]
-        assert r0["ok"] is False and r0["errorDetail"]["code"] == "TARGET_NOT_FOUND", r0
+        s.fails({"op": "set_clip_color", "target": {"ids": []}, "color": "Blue"}, "TARGET_NOT_FOUND")
 
         for ops_text in (
             '[{"op":"set_speed","target":"V1:0","percentage":1e999}]',
@@ -514,186 +392,131 @@ def test_param_and_wire_validation():
             '[{"op":"add_marker","frame":1e999}]',
         ):
             for extra in (["--dry-run"], []):
-                rc, res, _ = _jrun(["do", *extra, "--ops", ops_text], env)
-                r0 = res["data"]["results"][0]
+                r0 = s.call("do", *extra, "--ops", ops_text)["data"]["results"][0]
                 assert r0["ok"] is False and r0["errorDetail"]["code"] == "INVALID_PARAMS", (ops_text, extra, r0)
 
         for raw in (b'{"id":1,"cmd":"ping","args":{"x":NaN}}\n', b'{"id":2,"cmd":"ping","args":{"x":Infinity}}\n'):
-            resp = json.loads(raw_socket_send(env["SERVAL_SOCKET"], raw).decode("utf-8"))
+            resp = json.loads(raw_socket_send(s.env["SERVAL_SOCKET"], raw).decode("utf-8"))
             assert resp["ok"] is False and resp["errorDetail"]["code"] == "INVALID_JSON", resp
 
-        s = _open_raw_conn(env["SERVAL_SOCKET"])
+        pid = s.pid
+        conn = _open_raw_conn(s.env["SERVAL_SOCKET"])
         try:
             t0 = time.perf_counter()
             for b in b'{"id":3,"cmd":"ping","args":{"pad":"xxxxxxxxxxxxxxxxxxxx"}}':
-                if select.select([s], [], [], 0)[0]:
+                if select.select([conn], [], [], 0)[0]:
                     break
                 try:
-                    s.sendall(bytes([b]))
+                    conn.sendall(bytes([b]))
                 except OSError:
                     break
                 time.sleep(0.05)
-            data = s.recv(65536)
+            data = conn.recv(65536)
             elapsed = time.perf_counter() - t0
         finally:
-            s.close()
+            conn.close()
         resp = json.loads(data.decode("utf-8"))
         assert resp["ok"] is False and resp["errorDetail"]["code"] == "REQUEST_TIMEOUT", resp
         assert resp["errorDetail"]["retryable"] is True and elapsed < 3.0, (elapsed, resp)
-        run_cli(["daemon", "stop"], env)
-    print("[PASS] numeric param validation (dry-run == live) + generic errorDetail + ids TARGET_NOT_FOUND + NaN rejected + request deadline")
+        assert s.pid == pid, "a stalled client must not crash the daemon"
+
+
+def expect_error(s, args, code, retryable, fix_has="", stdin=None):
+    res = s.call(*args, stdin=stdin)
+    ed = res["errorDetail"]
+    assert res["ok"] is False and ed["code"] == code and ed["retryable"] is retryable, (args[:2], res)
+    assert ed["message"] == res["error"] and fix_has in ed.get("fix", ""), (args[:2], res)
 
 
 def test_cli_ipc_error_detail():
-    with tempfile.TemporaryDirectory(prefix="serval-ipc-") as tmp:
-        env = _mock_env(tmp, "ipc", MOCK_DVR_CODE)
-
-        def expect(args, code, retryable, fix_has=None, stdin_text=None):
-            p, _ = run_cli(args, env, stdin_text)
-            res = json.loads(p.stdout)
-            ed = res.get("errorDetail") or {}
-            assert p.returncode != 0 and res["ok"] is False, (args[:2], res)
-            assert ed.get("code") == code and ed.get("retryable") is retryable, (args[:2], res)
-            assert ed.get("message") == res["error"], (args[:2], res)
-            if fix_has:
-                assert fix_has in (ed.get("fix") or ""), (args[:2], res)
-
-        expect(["daemon", "status"], "DAEMON_NOT_RUNNING", True)
-        expect(["bogus"], "CLI_ERROR", False)
-        run_cli(["status"], env)
-        big = os.path.join(tmp, "big.json")
+    with Serval() as s:
+        expect_error(s, ["daemon", "status"], "DAEMON_NOT_RUNNING", True)
+        expect_error(s, ["bogus"], "CLI_ERROR", False)
+        s.call("status")
+        big = s.path("big.json")
         with open(big, "w") as fh:
             json.dump([{"op": "add_marker", "frame": 10, "note": "x" * (9 * 1024 * 1024)}], fh)
-        expect(["do", "--dry-run", "--file", big], "PAYLOAD_TOO_LARGE", False)
-        expect(["exec", "--stdin"], "PAYLOAD_TOO_LARGE", False, stdin_text="result = 1\n#" + "x" * (9 * 1024 * 1024))
-        rc, res, _ = _jrun(["daemon", "status"], env)
-        assert res["ok"], res
+        expect_error(s, ["do", "--dry-run", "--file", big], "PAYLOAD_TOO_LARGE", False)
+        expect_error(s, ["exec", "--stdin"], "PAYLOAD_TOO_LARGE", False, stdin="result = 1\n#" + "x" * (9 * 1024 * 1024))
+        assert s.call("daemon", "status")["ok"]
 
+        started = s.path("busy.started")
         busy = subprocess.Popen(
-            [BIN, "exec", "--timeout", "20", "--code", "import time\ntime.sleep(8)\nresult = 'done'"],
-            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            [BIN, "exec", "--timeout", "20", "--code", f"import time\nopen({started!r}, 'w').close()\ntime.sleep(8)\nresult = 'done'"],
+            env=s.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        time.sleep(0.5)
-        expect(["daemon", "status"], "DAEMON_TIMEOUT", False, "serval inspect")
+        deadline = time.monotonic() + 10
+        while not os.path.exists(started):
+            assert time.monotonic() < deadline, "busy exec never started"
+            time.sleep(0.02)
+        expect_error(s, ["daemon", "status"], "DAEMON_TIMEOUT", False, "serval inspect")
         busy.communicate()
-        expect(["exec", "--code", "import os\nos._exit(0)"], "DAEMON_DISCONNECTED", False, "serval inspect")
-        run_cli(["daemon", "stop"], env)
+        expect_error(s, ["exec", "--code", "import os\nos._exit(0)"], "DAEMON_DISCONNECTED", False, "serval inspect")
 
-        env = _mock_env(tmp, "nospawn", MOCK_DVR_CODE, SERVAL_PYTHON=os.path.join(tmp, "missing", "python3"))
-        expect(["status"], "DAEMON_SPAWN_FAILED", False)
-    print("[PASS] CLI-side IPC errors carry errorDetail (not running, usage, >8 MiB, busy timeout, disconnect, spawn failure)")
+    with Serval() as s:
+        s.env["SERVAL_PYTHON"] = s.path(os.path.join("missing", "python3"))
+        expect_error(s, ["status"], "DAEMON_SPAWN_FAILED", False)
 
 
-def main():
-    assert os.path.isfile(BIN), f"Binary not built: {BIN}"
-    test_op_dispatch_table()
-    test_skill_sync_and_tc_math()
-    test_daemon_stdlib_only()
-    test_wedged_and_stale_handles()
-    test_exec_base_exceptions_and_streams()
-    test_snapshot_and_audit_integrity()
-    test_param_and_wire_validation()
-    test_cli_ipc_error_detail()
-
-    with tempfile.TemporaryDirectory(prefix="serval-test-") as tmp:
-        mock_path = os.path.join(tmp, "mock_dvr.py")
-        with open(mock_path, "w") as fh:
-            fh.write(MOCK_DVR_CODE)
-
-        env = dict(os.environ)
-        env["SERVAL_SOCKET"] = os.path.join(tmp, "serval.sock")
-        env["SERVAL_PID"] = os.path.join(tmp, "serval.pid")
-        env["SERVAL_LOG"] = os.path.join(tmp, "serval.log")
-        env["SERVAL_AUDIT_LOG"] = os.path.join(tmp, "audit.jsonl")
-        env["SERVAL_PYTHON"] = sys.executable
-        env["SERVAL_DAEMON"] = DAEMON
-        env["SERVAL_MOCK_DVR"] = mock_path
-        env["SERVAL_TEST_TMP"] = tmp
-
-        # 1. Pure-Rust local `serval api` search (no daemon spawned!)
-        p, dt = run_cli(["api", "ExportFrame"], env)
+def test_api_and_client_side_rejection():
+    with Serval() as s:
+        p, _ = run_cli(["api", "ExportFrame"], s.env)
         assert p.returncode == 0 and "def ExportFrame" in p.stdout, p.stdout
-        p2121, _ = run_cli(["api", "SetStart"], env)
-        assert p2121.returncode == 0 and "def SetStart" in p2121.stdout, p2121.stdout
-        assert not os.path.exists(env["SERVAL_SOCKET"]), "api should NOT spawn daemon"
-        print(f"[PASS] serval api ExportFrame + 21.2.1 SetStart ({dt:.2f} ms, no daemon)")
+        p, _ = run_cli(["api", "SetStart"], s.env)
+        assert p.returncode == 0 and "def SetStart" in p.stdout, p.stdout
+        assert not os.path.exists(s.env["SERVAL_SOCKET"]), "api must not spawn the daemon"
 
-        # 1b. CLI RPC frame-injection rejection on `serval do`
-        inj_payload = '[]},"cmd":"exec","args":{"code":"result=999"},"_":{"a":0'
-        p_inj, _ = run_cli(["do", "--dry-run", "--stdin"], env, stdin_text=inj_payload)
-        assert p_inj.returncode != 0, f"Frame injection must be rejected: {p_inj.stdout}"
-        assert not os.path.exists(env["SERVAL_SOCKET"]), "Invalid JSON must be rejected before spawning daemon"
-        print("[PASS] serval do RPC frame-injection rejected client-side")
+        res = s.call("do", "--dry-run", "--stdin", stdin='[]},"cmd":"exec","args":{"code":"result=999"},"_":{"a":0')
+        assert res["ok"] is False, f"Frame injection must be rejected: {res}"
+        assert not os.path.exists(s.env["SERVAL_SOCKET"]), "Invalid JSON must be rejected before spawning the daemon"
 
-        # 2. Auto-spawn & `status`
-        p, dt_cold = run_cli(["status"], env)
-        st = json.loads(p.stdout)
-        assert p.returncode == 0 and st["ok"] and st["data"]["version"] == "21.2.1.0001"
+
+def test_status_and_conform_audit():
+    with Serval() as s:
+        st = s.call("status")
+        assert st["ok"] and st["data"]["version"] == "21.2.1.0001"
         assert st["data"]["library"]["ProjectLibraryName"] == "Studio_Shared_Lib"
-        print(f"[PASS] serval status cold auto-spawn + ProjectLibrary ({dt_cold:.2f} ms)")
 
-        # 3. `serval audit`: image sequences online, freeze 0% + reversed -50% retimed, generators not transitions, compounds detected
-        p, dt_au = run_cli(["audit"], env)
-        au = json.loads(p.stdout)
-        assert p.returncode == 0 and au["ok"]
-        s = au["data"]["summary"]
-        # V1:0 + A1:0 proxy offline; VFX_Plate.[0001-0050].exr is ONLINE (not false-flagged!); Compound is virtual!
-        assert s["offline"] == 2, f"Expected 2 offline, got {au['data']['offline']}"
-        # V1:1 (150%), V2:2 freeze (0%), V2:3 neg (-50%) = 3 retimed! Still Title_Old.png (0%) NOT false-flagged!
-        assert s["retimed"] == 3, f"Expected 3 retimed (150%, 0%, -50%), got {au['data']['retimed']}"
-        assert s["reversed"] == 1  # V1:1 src 200 -> 80
-        assert s["compounds"] == 2  # V2:comp + A1:comp
+        au = s.call("audit")
+        assert au["ok"]
+        summary = au["data"]["summary"]
+        # V1:0 + A1:0 proxy offline; VFX_Plate.[0001-0050].exr is online; the compound is virtual.
+        assert summary["offline"] == 2, f"Expected 2 offline, got {au['data']['offline']}"
+        # V1:1 (150%), V2:2 freeze (0%), V2:3 (-50%) are retimed; the still Title_Old.png (0%) is not.
+        assert summary["retimed"] == 3, f"Expected 3 retimed (150%, 0%, -50%), got {au['data']['retimed']}"
+        assert summary["reversed"] == 1
+        assert summary["compounds"] == 2
         assert au["data"]["transitions"] == 1, f"Generator must not be counted as transition: {au['data']['transitions']}"
-        print(f"[PASS] serval audit image-seq + 0% freeze + -50% rev + generator filter + compounds ({dt_au:.2f} ms)")
 
-        # 4. `--dry-run` guardrails: zero mutations, unknown-op rejection, missing-param rejection, per-op snake_case `dry_run`
-        conform_ops = [
-            {
-                "op": "add_take_conform",
-                "mappings": [
-                    {"target": {"track": "V1"}, "newMediaName": "A001_RAW.MOV"},
-                    {"target": "V2:0", "newMediaName": "Title_v2.png", "startFrame": 0},  # startFrame-only still!
-                    {"target": "V3:0", "newMediaName": "A003_50P_RAW.MOV"},  # mixed-FPS 48fps on 24fps timeline!
-                ],
-                "colorAfter": "Teal",
-            },
-            {"op": "save_project"},
-        ]
-        p, _ = run_cli(["do", "--dry-run", "--snapshot", "--stdin"], env, stdin_text=json.dumps(conform_ops))
-        dr = json.loads(p.stdout)
-        assert p.returncode == 0 and dr["ok"] and dr["data"]["dryRun"] is True
+
+def test_dry_run_guardrails():
+    conform_ops = [
+        {"op": "add_take_conform", "colorAfter": "Teal", "mappings": [
+            {"target": {"track": "V1"}, "newMediaName": "A001_RAW.MOV"},
+            {"target": "V2:0", "newMediaName": "Title_v2.png", "startFrame": 0},
+            {"target": "V3:0", "newMediaName": "A003_50P_RAW.MOV"},
+        ]},
+        {"op": "save_project"},
+    ]
+    with Serval() as s:
+        dr = s.do(conform_ops, "--dry-run", "--snapshot")
+        assert dr["ok"] and dr["data"]["dryRun"] is True
         assert "(dry-run:" in dr["data"]["snapshot"]
         c_plan = dr["data"]["results"][0]["result"]
         assert c_plan["dryRun"] is True
-        # Still startFrame=0 without endFrame still gets explicit endFrame=400!
         still_row = next(r for r in c_plan["plan"] if r["id"] == "v2-0")
         assert still_row["isStill"] is True and still_row["startFrame"] == 0 and still_row["endFrame"] == 400
-        # Mixed-FPS 48fps clip on 24fps timeline with left_offset=12 -> 12 * (48/24) = 24 source frames!
+        # 48fps clip on a 24fps timeline with left_offset=12 -> 12 * (48/24) = 24 source frames.
         fps_row = next(r for r in c_plan["plan"] if r["id"] == "v3-50p")
         assert fps_row["startFrame"] == 24 and fps_row["endFrame"] == 144, f"Mixed-FPS math wrong: {fps_row}"
-        # Audit log must NOT exist yet after dry-run!
-        assert not os.path.exists(env["SERVAL_AUDIT_LOG"]), "dry-run must not write audit log"
+        assert not os.path.exists(s.env["SERVAL_AUDIT_LOG"]), "dry-run must not write audit log"
 
-        # Unknown op under --dry-run must fail with UNKNOWN_OP (NOT wouldExecute: True)
-        p_unk, _ = run_cli(["do", "--dry-run", "--stdin"], env, stdin_text=json.dumps([{"op": "set_clip_colr", "target": "V1:0", "color": "Blue"}]))
-        unk = json.loads(p_unk.stdout)
-        assert unk["data"]["failed"] == 1
-        assert unk["data"]["results"][0]["errorDetail"]["code"] == "UNKNOWN_OP"
-        assert "set_clip_color" in unk["data"]["results"][0]["errorDetail"]["details"]["suggestions"]
+        unk = s.fails({"op": "set_clip_colr", "target": "V1:0", "color": "Blue"}, "UNKNOWN_OP", "--dry-run")
+        assert "set_clip_color" in unk["errorDetail"]["details"]["suggestions"]
+        s.fails({"op": "set_clip_color", "target": "V1:0"}, "INVALID_PARAMS", "--dry-run")
+        assert s.op({"op": "delete_clips", "target": "all", "dry_run": True})["dryRun"] is True
 
-        # Missing required param under --dry-run must fail with INVALID_PARAMS
-        p_mp, _ = run_cli(["do", "--dry-run", "--stdin"], env, stdin_text=json.dumps([{"op": "set_clip_color", "target": "V1:0"}]))
-        mp_err = json.loads(p_mp.stdout)
-        assert mp_err["data"]["failed"] == 1
-        assert mp_err["data"]["results"][0]["errorDetail"]["code"] == "INVALID_PARAMS"
-
-        # Per-op snake_case `dry_run: true` must NOT execute destructively!
-        p_pd, _ = run_cli(["do", "--stdin"], env, stdin_text=json.dumps([{"op": "delete_clips", "target": "all", "dry_run": True}]))
-        pd_res = json.loads(p_pd.stdout)
-        assert pd_res["ok"] and pd_res["data"]["results"][0]["result"]["dryRun"] is True
-
-        # Verify zero mutations occurred in Resolve!
-        p_chk, _ = run_cli(["exec", "--code", """
+        chk = s.exec("""
 st = timeline.GetItemListInTrack('video', 2)[0]
 result = {
     'dups': len(timeline.duplicates),
@@ -703,279 +526,193 @@ result = {
     'links': len(timeline.link_calls),
     'deleted': len(timeline.deleted_clips),
 }
-"""], env)
-        chk = json.loads(p_chk.stdout)["data"]["result"]
+""")
         assert chk == {"dups": 0, "saves": 0, "takes": 0, "stillRange": [86400, 86800], "links": 0, "deleted": 0}, f"dry-run mutated Resolve: {chk}"
-        print("[PASS] dry-run guardrails (zero writes, mixed-FPS TC, unknown-op/missing-param reject, per-op dry_run)")
 
-        # 5. Live `add_take_conform`: limit=1 idempotent resume, retimed failure link rollback, negative offset guard, finalize_takes
-        # 5a. Negative Start-TC offset (A004_LATE_RAW starts at 02:00:00:00 > proxy 01:00:00:00 + 24f) must fail cleanly
-        p_neg, _ = run_cli(["do", "--stdin"], env, stdin_text=json.dumps([{
+
+def test_add_take_conform_and_finalize():
+    with Serval() as s:
+        # A004_LATE_RAW starts at 02:00:00:00, after proxy 01:00:00:00 + 24f.
+        neg = s.op({"op": "add_take_conform", "mappings": [{"target": "V1:0", "newMediaName": "A004_LATE_RAW.MOV"}]})
+        assert neg["failedCount"] == 1 and "negative" in neg["failed"][0]["error"].lower(), neg
+
+        conform = {
             "op": "add_take_conform",
-            "mappings": [{"target": "V1:0", "newMediaName": "A004_LATE_RAW.MOV"}],
-        }]))
-        neg_res = json.loads(p_neg.stdout)["data"]["results"][0]["result"]
-        assert neg_res["failedCount"] == 1 and "negative" in neg_res["failed"][0]["error"].lower(), neg_res
-
-        # 5b. Limit=1 resume across 2 clips: call 1 conforms V1:0, call 2 skips V1:0 and conforms V2:0!
-        two_clip_mappings = [
-            {"target": "V1:0", "newMediaName": "A001_RAW.MOV"},
-            {"target": "V2:0", "newMediaName": "Title_v2.png"},
-        ]
-        # Two rapid --snapshot calls in the same second must NOT collide!
-        p_cf1, _ = run_cli(["do", "--snapshot", "--stdin"], env, stdin_text=json.dumps([{
-            "op": "add_take_conform", "mappings": two_clip_mappings, "limit": 1, "colorAfter": "Teal",
-        }]))
-        cf1 = json.loads(p_cf1.stdout)
-        assert p_cf1.returncode == 0 and cf1["ok"]
+            "mappings": [
+                {"target": "V1:0", "newMediaName": "A001_RAW.MOV"},
+                {"target": "V2:0", "newMediaName": "Title_v2.png"},
+            ],
+            "limit": 1,
+            "colorAfter": "Teal",
+        }
+        cf1 = s.do([conform], "--snapshot")
+        assert cf1["ok"]
         c_res1 = cf1["data"]["results"][0]["result"]
         assert c_res1["succeededCount"] == 1 and c_res1["skippedCount"] == 0
         assert c_res1["savedLinkGroups"] == [["v1-0", "a1-0"]]
 
-        p_cf2, dt_cf = run_cli(["do", "--snapshot", "--stdin"], env, stdin_text=json.dumps([{
-            "op": "add_take_conform", "mappings": two_clip_mappings, "limit": 1, "colorAfter": "Teal",
-        }]))
-        cf2 = json.loads(p_cf2.stdout)
-        assert p_cf2.returncode == 0 and cf2["ok"]
-        assert cf2["data"]["snapshot"] != cf1["data"]["snapshot"], "Same-second snapshots must have unique names!"
+        cf2 = s.do([conform], "--snapshot")
+        assert cf2["ok"]
+        assert cf2["data"]["snapshot"] != cf1["data"]["snapshot"], "Same-second snapshots must have unique names"
         c_res2 = cf2["data"]["results"][0]["result"]
         assert c_res2["succeededCount"] == 1 and c_res2["skippedCount"] == 1, f"limit resume broken: {c_res2}"
         still_after = c_res2["succeeded"][0]
         assert still_after["start"] == 86400 and still_after["end"] == 86800 and still_after.get("stillRangeRestored") is True
 
-        # 5c. Retimed clip (V1:1 @ 150%) fails AddTake cleanly without leaking savedLinkGroups
-        p_rt, _ = run_cli(["do", "--stdin"], env, stdin_text=json.dumps([{
-            "op": "add_take_conform",
-            "mappings": [{"target": "V1:2", "newMediaName": "A001_RAW.MOV"}],
-        }]))
-        rt_res = json.loads(p_rt.stdout)["data"]["results"][0]["result"]
-        assert rt_res["failedCount"] == 1 and rt_res["savedLinkGroups"] == []
+        rt = s.op({"op": "add_take_conform", "mappings": [{"target": "V1:2", "newMediaName": "A001_RAW.MOV"}]})
+        assert rt["failedCount"] == 1 and rt["savedLinkGroups"] == []
 
-        # 5d. Finalize takes & verify ACTUAL re-linked items and colorAfter in Resolve!
-        fin_ops = [{"op": "finalize_takes", "restoreLinkGroups": c_res1["savedLinkGroups"], "colorAfter": "Green"}]
-        p_fin, _ = run_cli(["do", "--stdin"], env, stdin_text=json.dumps(fin_ops))
-        fin = json.loads(p_fin.stdout)["data"]["results"][0]["result"]
+        fin = s.op({"op": "finalize_takes", "restoreLinkGroups": c_res1["savedLinkGroups"], "colorAfter": "Green"})
         assert fin["finalized"] == 2 and fin["restoredLinkGroups"] == 1
-        p_vlink, _ = run_cli(["exec", "--code", """
+        vl = s.exec("""
 v10 = timeline.GetItemListInTrack('video', 1)[0]
 result = {'linked': [x.GetUniqueId() for x in v10.GetLinkedItems()], 'color': v10.GetClipColor(), 'tl': project.GetCurrentTimeline().GetName()}
-"""], env)
-        vl = json.loads(p_vlink.stdout)["data"]["result"]
+""")
         assert vl == {"linked": ["a1-0"], "color": "Green", "tl": "Main Cut"}, vl
-        print(f"[PASS] add_take_conform (limit resume, neg-TC guard, retimed rollback, same-sec snapshots) + finalize verify ({dt_cf:.2f} ms)")
 
-        # 6. `replace_clip_safe`: two-pass validation, global Usage warning, metadata mismatch check, sourceStart/End snapshot
-        new_rev = os.path.join(tmp, "A002_REV_UPSCALED.mov")
+
+def test_replace_clip_safe():
+    with Serval() as s:
+        new_rev = s.path("A002_REV_UPSCALED.mov")
         with open(new_rev, "wb") as fh:
             fh.write(b"upscaled")
-        # Two-pass check: entry #1 valid, entry #2 nonexistent file -> entry #1 MUST NOT be mutated!
-        p_tp, _ = run_cli(["do", "--stdin"], env, stdin_text=json.dumps([{
+        s.fails({
             "op": "replace_clip_safe",
             "checkFfprobe": False,
             "replacements": [
                 {"mediaName": "A002_REV.mov", "newPath": new_rev},
-                {"mediaName": "A001_RAW.MOV", "newPath": os.path.join(tmp, "does_not_exist.mov")},
+                {"mediaName": "A001_RAW.MOV", "newPath": s.path("does_not_exist.mov")},
             ],
-        }]))
-        assert json.loads(p_tp.stdout)["data"]["failed"] == 1
-        p_untouched, _ = run_cli(["exec", "--code", """
+        }, "FILE_NOT_FOUND")
+        untouched = s.exec("""
 mpi = [c for c in mp.GetRootFolder().GetClipList() if c.GetName() == 'A002_REV.mov'][0]
 result = len(mpi.replace_calls)
-"""], env)
-        assert json.loads(p_untouched.stdout)["data"]["result"] == 0, "replace_clip_safe mutated entry #0 before validating entry #1!"
+""")
+        assert untouched == 0, "replace_clip_safe mutated entry #0 before validating entry #1"
 
-        # Dry-run checks globalUsage (3 > 1) and reversed warning, then live succeeds
-        rep_ops = [{"op": "replace_clip_safe", "replacements": [{"mediaName": "A002_REV.mov", "newPath": new_rev}], "checkFfprobe": False}]
-        p_rd, _ = run_cli(["do", "--dry-run", "--stdin"], env, stdin_text=json.dumps(rep_ops))
-        rd = json.loads(p_rd.stdout)["data"]["results"][0]["result"]
+        rep = {"op": "replace_clip_safe", "replacements": [{"mediaName": "A002_REV.mov", "newPath": new_rev}], "checkFfprobe": False}
+        rd = s.op(rep, "--dry-run")
         assert rd["plan"][0]["currentTimelineUsage"] == 1 and rd["plan"][0]["globalUsage"] == 3
         assert any("used_in_other_timelines" in w for w in rd["plan"][0]["warnings"])
         assert any("reversed" in w for w in rd["plan"][0]["warnings"])
 
-        # Metadata/ffprobe mismatch blocking (unit-test Resolve metadata fallback + fps/frame mismatch block)
-        p_probe_blk, _ = run_cli(["exec", "--code", f"""
-import workflows
-orig = workflows._ffprobe_info
-try:
-    workflows._ffprobe_info = lambda p: {{'fps': 60.0, 'nbFrames': 999, 'duration': 16.65}} if p == {new_rev!r} else None
-    try:
-        workflows.op_replace_clip_safe(resolve, {{'replacements': [{{'mediaName': 'A002_REV.mov', 'newPath': {new_rev!r}}}], 'checkFfprobe': True}}, dry_run=False)
-        result = 'UNBLOCKED'
-    except workflows.WorkflowError as e:
-        result = e.code
-finally:
-    workflows._ffprobe_info = orig
-"""], env)
-        assert json.loads(p_probe_blk.stdout)["data"]["result"] == "REPLACE_MISMATCH_BLOCKED", p_probe_blk.stdout
+        # The mock reports FPS=24, Frames=240 for A002_REV.mov; ffprobe is faked to disagree.
+        s.exec(f"import workflows\nworkflows._ffprobe_info = lambda p: {{'fps': 60.0, 'nbFrames': 999, 'duration': 16.65}} if p == {new_rev!r} else None")
+        s.fails({**rep, "checkFfprobe": True}, "REPLACE_MISMATCH_BLOCKED")
 
-        p_rl, _ = run_cli(["do", "--stdin"], env, stdin_text=json.dumps(rep_ops))
-        rl = json.loads(p_rl.stdout)["data"]["results"][0]["result"]
+        rl = s.op(rep)
         assert rl["replaced"] == 1 and rl["videoTrackDrifts"] == []
-        print("[PASS] replace_clip_safe two-pass + global Usage + ffprobe/Resolve-metadata mismatch block + reversed/snapshot check")
 
-        # 7. `batch_append` & `append_clips`: non-current timeline switching, intra-batch collision, omitted range, V+A collision, skipExistingStarts
-        # 7a. Non-current timeline ("Secondary Cut") must write to Secondary Cut and restore Main Cut!
-        p_nc, _ = run_cli(["do", "--snapshot", "--stdin"], env, stdin_text=json.dumps([{
+
+def test_batch_append_and_append_clips():
+    secondary = """
+sec = [project.GetTimelineByIndex(i) for i in range(1, project.GetTimelineCount()+1) if project.GetTimelineByIndex(i).GetName() == 'Secondary Cut'][0]
+result = {'cur': project.GetCurrentTimeline().GetName(), 'secV1': len(sec.GetItemListInTrack('video', 1))}
+"""
+    with Serval() as s:
+        nc = s.do([{
             "op": "batch_append",
             "timeline": "Secondary Cut",
             "clips": [{"mediaName": "A001_RAW.MOV", "trackIndex": 1, "recordFrame": 86400, "startFrame": 0, "endFrame": 48, "mediaType": 1}],
-        }]))
-        nc = json.loads(p_nc.stdout)
+        }], "--snapshot")
         assert nc["ok"] and nc["data"]["snapshot"].startswith("Secondary Cut_serval_snap_"), nc
         assert nc["data"]["results"][0]["result"]["timeline"] == "Secondary Cut"
-        p_nc_chk, _ = run_cli(["exec", "--code", """
-sec = [project.GetTimelineByIndex(i) for i in range(1, project.GetTimelineCount()+1) if project.GetTimelineByIndex(i).GetName() == 'Secondary Cut'][0]
-result = {'cur': project.GetCurrentTimeline().GetName(), 'secV1': len(sec.GetItemListInTrack('video', 1))}
-"""], env)
-        assert json.loads(p_nc_chk.stdout)["data"]["result"] == {"cur": "Main Cut", "secV1": 1}
+        assert s.exec(secondary) == {"cur": "Main Cut", "secV1": 1}
 
-        # 7b. `append_clips` with non-current timeline also switches and restores
-        p_ac, _ = run_cli(["do", "--stdin"], env, stdin_text=json.dumps([{
+        s.op({
             "op": "append_clips",
             "timeline": "Secondary Cut",
             "clips": [{"name": "A001_RAW.MOV", "trackIndex": 1, "recordFrame": 86500, "startFrame": 0, "endFrame": 24, "mediaType": 1}],
-        }]))
-        assert json.loads(p_ac.stdout)["ok"]
-        p_ac_chk, _ = run_cli(["exec", "--code", """
-sec = [project.GetTimelineByIndex(i) for i in range(1, project.GetTimelineCount()+1) if project.GetTimelineByIndex(i).GetName() == 'Secondary Cut'][0]
-result = {'cur': project.GetCurrentTimeline().GetName(), 'secV1': len(sec.GetItemListInTrack('video', 1))}
-"""], env)
-        assert json.loads(p_ac_chk.stdout)["data"]["result"] == {"cur": "Main Cut", "secV1": 2}
+        })
+        assert s.exec(secondary) == {"cur": "Main Cut", "secV1": 2}
 
-        # 7c. Intra-batch collision (two clips in same batch overlapping) must be blocked!
-        p_ib, _ = run_cli(["do", "--stdin"], env, stdin_text=json.dumps([{
+        s.fails({
             "op": "batch_append",
             "clips": [
                 {"mediaName": "A001_RAW.MOV", "trackIndex": 1, "recordFrame": 88000, "startFrame": 0, "endFrame": 60, "mediaType": 1},
                 {"mediaName": "A001_RAW.MOV", "trackIndex": 1, "recordFrame": 88030, "startFrame": 0, "endFrame": 60, "mediaType": 1},
             ],
-        }]))
-        assert json.loads(p_ib.stdout)["data"]["failed"] == 1
-
-        # 7d. Omitted startFrame/endFrame uses Frames=240 to catch collision with clip starting 100f later!
-        p_om, _ = run_cli(["do", "--stdin"], env, stdin_text=json.dumps([{
+        }, "TRACK_COLLISION")
+        # With no range, Frames=240 reaches the V1 clip at 86400.
+        s.fails({
             "op": "batch_append",
             "clips": [{"mediaName": "A001_RAW.MOV", "trackIndex": 1, "recordFrame": 86300, "mediaType": 1}],
-        }]))
-        assert json.loads(p_om.stdout)["data"]["failed"] == 1, "Omitted-range collision with V1@86400 must be caught via Frames=240"
-
-        # 7e. Unset mediaType catches audio collision on A1 (even if V1 is empty at 86810 -> A1 has a1-comp [86800, 86900]!)
-        p_va, _ = run_cli(["do", "--stdin"], env, stdin_text=json.dumps([{
+        }, "TRACK_COLLISION")
+        # V1 is empty at 86810, but with mediaType unset the audio lands on a1-comp [86800, 86900].
+        va = s.fails({
             "op": "batch_append",
             "clips": [{"mediaName": "A001_RAW.MOV", "trackIndex": 1, "recordFrame": 86810, "startFrame": 0, "endFrame": 40}],
-        }]))
-        va_err = json.loads(p_va.stdout)
-        assert va_err["data"]["failed"] == 1 and "A1" in va_err["data"]["results"][0]["error"], va_err
+        }, "TRACK_COLLISION")
+        assert "A1" in va["error"], va
 
-        # 7f. chainFromEnd + skipExistingStarts
-        good_append = [{"op": "batch_append", "chainFromEnd": True, "skipExistingStarts": True, "clips": [
-            {"mediaName": "A001_RAW.MOV", "trackIndex": 1, "recordFrame": 86400, "startFrame": 0, "endFrame": 48, "mediaType": 1},  # skipped!
+        ga = s.op({"op": "batch_append", "chainFromEnd": True, "skipExistingStarts": True, "clips": [
+            {"mediaName": "A001_RAW.MOV", "trackIndex": 1, "recordFrame": 86400, "startFrame": 0, "endFrame": 48, "mediaType": 1},
             {"mediaName": "A001_RAW.MOV", "trackIndex": 1, "recordFrame": 87100, "startFrame": 0, "endFrame": 48, "mediaType": 1},
             {"mediaName": "A001_RAW.MOV", "trackIndex": 1, "startFrame": 48, "endFrame": 96, "mediaType": 1},
-        ]}]
-        p_ga, _ = run_cli(["do", "--stdin"], env, stdin_text=json.dumps(good_append))
-        ga = json.loads(p_ga.stdout)["data"]["results"][0]["result"]
+        ]})
         assert ga["skipped"] == 1 and ga["appended"] == 2 and ga["items"][1]["start"] == ga["items"][0]["end"] == 87148
-        print("[PASS] batch_append + append_clips (non-current TL switch, intra-batch/omitted/V+A collisions, chainFromEnd, skipExistingStarts)")
 
-        # 8. `batch_move_clips` & `rename_bin`: two-pass, createFolder=false dry-run fail, Master & `/` rejection
-        p_mv_fail, _ = run_cli(["do", "--dry-run", "--stdin"], env, stdin_text=json.dumps([{
+
+def test_bins_render_and_timeline_roundtrip():
+    with Serval() as s:
+        s.fails({
             "op": "batch_move_clips",
             "moves": [{"clipNames": ["A001_RAW.MOV"], "targetFolder": "Master/NoSuchBin", "createFolder": False}],
-        }]))
-        assert json.loads(p_mv_fail.stdout)["data"]["failed"] == 1
-
-        mv_ops = [{"op": "batch_move_clips", "moves": [{"clipNames": ["A001_RAW.MOV", "Title_v2.png"], "targetFolder": "Master/RAW/Day1", "createFolder": True}]}]
-        p_mv, _ = run_cli(["do", "--stdin"], env, stdin_text=json.dumps(mv_ops))
-        mv = json.loads(p_mv.stdout)["data"]["results"][0]["result"]["moves"][0]
+        }, "FOLDER_NOT_FOUND", "--dry-run")
+        mv = s.op({"op": "batch_move_clips", "moves": [
+            {"clipNames": ["A001_RAW.MOV", "Title_v2.png"], "targetFolder": "Master/RAW/Day1", "createFolder": True},
+        ]})["moves"][0]
         assert mv["verified"] is True and mv["verifiedLanded"] == 2
 
-        # rename_bin rejects Master and "/" in both dry-run and live mode
-        p_rm_master, _ = run_cli(["do", "--dry-run", "--stdin"], env, stdin_text=json.dumps([{"op": "rename_bin", "path": "Master", "name": "NewRoot"}]))
-        assert json.loads(p_rm_master.stdout)["data"]["failed"] == 1
-        p_rm_slash, _ = run_cli(["do", "--dry-run", "--stdin"], env, stdin_text=json.dumps([{"op": "rename_bin", "path": "Master/RAW/Day1", "name": "Bad/Name"}]))
-        assert json.loads(p_rm_slash.stdout)["data"]["failed"] == 1
-        print("[PASS] batch_move_clips + rename_bin guards (createFolder=false, Master, '/')")
+        r0 = s.fails({"op": "rename_bin", "path": "Master", "name": "NewRoot"}, "INVALID_PARAMS", "--dry-run")
+        assert "root 'Master'" in r0["error"], r0
+        r0 = s.fails({"op": "rename_bin", "path": "Master/RAW/Day1", "name": "Bad/Name"}, "INVALID_PARAMS", "--dry-run")
+        assert "path separators" in r0["error"], r0
 
-        # 9. `batch_render_ranges` & `export_timeline`: explicit `jobs=[]`, inherited timeline, validation, valid FCPXML
-        # 9a. Explicit `jobs: []` with `startRender: true` must queue 0 jobs and NOT render!
-        p_empty_jobs, _ = run_cli(["do", "--stdin"], env, stdin_text=json.dumps([{
-            "op": "batch_render_ranges",
-            "targetDir": os.path.join(tmp, "renders_empty"),
-            "jobs": [],
-            "startRender": True,
-        }]))
-        ej = json.loads(p_empty_jobs.stdout)["data"]["results"][0]["result"]
+        ej = s.op({"op": "batch_render_ranges", "targetDir": s.path("renders_empty"), "jobs": [], "startRender": True})
         assert ej["queuedJobIds"] == [] and ej["started"] is False
-        p_sr_chk, _ = run_cli(["exec", "--code", "result = {'calls': project.start_render_calls, 'jobs': len(project.render_jobs)}"], env)
-        assert json.loads(p_sr_chk.stdout)["data"]["result"] == {"calls": 0, "jobs": 0}
+        assert s.exec("result = {'calls': project.start_render_calls, 'jobs': len(project.render_jobs)}") == {"calls": 0, "jobs": 0}
 
-        # 9b. Invalid markIn > markOut and endFrame <= 0 rejected
-        p_bad_rng, _ = run_cli(["do", "--dry-run", "--stdin"], env, stdin_text=json.dumps([{
-            "op": "batch_render_ranges", "targetDir": tmp, "jobs": [{"markIn": 100, "markOut": 50}],
-        }]))
-        assert json.loads(p_bad_rng.stdout)["data"]["failed"] == 1
-        p_bad_ef, _ = run_cli(["do", "--dry-run", "--stdin"], env, stdin_text=json.dumps([{
-            "op": "batch_render_ranges", "targetDir": tmp, "jobs": [{"endFrame": 0}],
-        }]))
-        assert json.loads(p_bad_ef.stdout)["data"]["failed"] == 1
+        r0 = s.fails({"op": "batch_render_ranges", "targetDir": s.tmp, "jobs": [{"markIn": 100, "markOut": 50}]}, "INVALID_PARAMS", "--dry-run")
+        assert "markIn (100) > markOut (50)" in r0["error"], r0
+        r0 = s.fails({"op": "batch_render_ranges", "targetDir": s.tmp, "jobs": [{"endFrame": 0}]}, "INVALID_PARAMS", "--dry-run")
+        assert "endFrame must be > 0" in r0["error"], r0
+        r0 = s.fails({"op": "export_timeline", "path": s.path("bad.fcpxml"), "format": "fcpxml11"}, "INVALID_PARAMS", "--dry-run")
+        assert "'fcpxml11'" in r0["error"], r0
 
-        # 9c. Non-existent fcpxml11 rejected; fcpxml -> EXPORT_FCPXML_1_10 works; exportTimeline inherits timeline!
-        p_fcp11, _ = run_cli(["do", "--dry-run", "--stdin"], env, stdin_text=json.dumps([{
-            "op": "export_timeline", "path": os.path.join(tmp, "bad.fcpxml"), "format": "fcpxml11",
-        }]))
-        assert json.loads(p_fcp11.stdout)["data"]["failed"] == 1
-
-        otio_out = os.path.join(tmp, "roundtrip.otio")
-        ren_ops = [{
-            "op": "batch_render_ranges",
-            "timeline": "Main Cut",
-            "preset": "Premiere XML",
-            "renderMode": 0,
-            "targetDir": os.path.join(tmp, "renders"),
-            "formatWidth": 3840,
-            "formatHeight": 2160,
-            "renderAtSourceResolution": True,
-            "disableSizingAndBlanking": True,
-            "flatPass": 1,
+        otio_out = s.path("roundtrip.otio")
+        render = {
+            "op": "batch_render_ranges", "timeline": "Main Cut", "preset": "Premiere XML", "renderMode": 0,
+            "targetDir": s.path("renders"), "formatWidth": 3840, "formatHeight": 2160,
+            "renderAtSourceResolution": True, "disableSizingAndBlanking": True, "flatPass": 1,
             "settings": {"ReplaceExistingFilesInPlace": True},
             "jobs": [{"name": "EP01", "markIn": 0, "endFrame": 120, "settings": {"ReplaceExistingFilesInPlace": True}}],
             "exportTimeline": {"path": otio_out, "format": "otio"},
-        }]
-        p_rn_dr, _ = run_cli(["do", "--dry-run", "--stdin"], env, stdin_text=json.dumps(ren_ops))
-        rn_dr = json.loads(p_rn_dr.stdout)["data"]["results"][0]["result"]
+        }
+        rn_dr = s.op(render, "--dry-run")
         assert rn_dr["exportTimeline"]["timeline"] == "Main Cut"
         assert any("job_0" in w for w in rn_dr["warnings"])
-
-        p_rn, _ = run_cli(["do", "--stdin"], env, stdin_text=json.dumps(ren_ops))
-        rn = json.loads(p_rn.stdout)["data"]["results"][0]["result"]
+        rn = s.op(render)
         assert len(rn["queuedJobIds"]) == 1 and os.path.isfile(otio_out)
-        p_rj, _ = run_cli(["exec", "--code", "result = project.GetRenderJobList()[0]['settings']"], env)
-        rj = json.loads(p_rj.stdout)["data"]["result"]
+        rj = s.exec("result = project.GetRenderJobList()[0]['settings']")
         assert rj["MarkIn"] == 0 and rj["MarkOut"] == 119 and rj["FormatWidth"] == 3840
         assert rj["RenderAtSourceResolution"] is True and rj["DisableSizingAndBlankingOutput"] is True and rj["FlatPass"] == 1
-        print("[PASS] batch_render_ranges (jobs=[], MarkIn/Out guards, per-job warning, timeline inherit, OTIO/FCPXML)")
 
-        # 9d. Resolve 21.2.1 ops: trim expand-first, rename_bin, decompose_compound (real compound + pre-capture + non-compound skip),
-        #     import_timeline (verify setProjectSettings & MockFolder), import_media (dict form), delete_marker on clip, `:` clip name
-        imp_file = os.path.join(tmp, "extra_clip.mov")
+        imp_file = s.path("extra_clip.mov")
         with open(imp_file, "wb") as fh:
             fh.write(b"clip")
-        ops_2121 = [
-            # Expand-first trim: move [86400, 86800] -> [86850, 86950] (new_start > old_end!)
+        r21 = s.do([
+            # Expand-first trim: [86400, 86800] -> [86850, 86950], the new start lies past the old end.
             {"op": "trim", "target": "V2:0", "start": 86850, "end": 86950},
             {"op": "rename_bin", "folderPath": "Master/RAW/Day1", "name": "Day1_Renamed"},
-            # Decompose V2:1 (real compound) AND V1:0 (non-compound skipped!) AND A1:1 (linked partner already decomposed!)
+            # v2-comp is a compound, v1-0 is not, and a1-comp is v2-comp's linked partner.
             {"op": "decompose_compound", "target": {"ids": ["v2-comp", "a1-comp", "v1-0"]}, "decomposeLinked": True},
             {"op": "import_timeline", "path": otio_out, "timelineName": "Reimported", "setProjectSettings": False, "sourceClipsFolders": ["Master/RAW/Day1_Renamed"]},
             {"op": "import_media", "paths": [imp_file]},
-            # Clip name with ":" (`VFX: Shot 01`) + clip-level add_marker & delete_marker!
             {"op": "add_marker", "target": "VFX: Shot 01", "frameId": 12, "color": "Red", "name": "Note"},
             {"op": "delete_marker", "target": "VFX: Shot 01", "frameId": 12},
-        ]
-        p_21, _ = run_cli(["do", "--stdin"], env, stdin_text=json.dumps(ops_2121))
-        r21 = json.loads(p_21.stdout)
-        assert p_21.returncode == 0 and r21["ok"] and r21["data"]["failed"] == 0, p_21.stdout
+        ])
+        assert r21["ok"] and r21["data"]["failed"] == 0, r21
         tr_r = r21["data"]["results"][0]["result"]["results"][0]
         assert tr_r["start"] is True and tr_r["end"] is True and tr_r["startAfter"] == 86850 and tr_r["endAfter"] == 86950
         assert r21["data"]["results"][1]["result"]["verified"] is True
@@ -986,140 +723,114 @@ result = {'cur': project.GetCurrentTimeline().GetName(), 'secV1': len(sec.GetIte
         assert r21["data"]["results"][3]["result"]["timeline"] == "Reimported"
         assert r21["data"]["results"][6]["result"]["ok"] is True and r21["data"]["results"][6]["result"]["applied"] == 1
 
-        # Verify import_timeline received setProjectSettings=False and real MockFolder, and import_media used string paths!
-        p_imp_chk, _ = run_cli(["exec", "--code", """
+        imp_chk = s.exec("""
 path, opts = mp.last_import
 result = {
     'setProj': opts.get('setProjectSettings'),
     'folderNames': [f.GetName() for f in opts.get('sourceClipsFolders', [])],
     'importMediaIsStr': isinstance(mp.last_import_media[0], str),
 }
-"""], env)
-        imp_chk = json.loads(p_imp_chk.stdout)["data"]["result"]
+""")
         assert imp_chk == {"setProj": False, "folderNames": ["Day1_Renamed"], "importMediaIsStr": True}, imp_chk
 
-        # Reject trim with both end and duration
-        p_tr_both, _ = run_cli(["do", "--stdin"], env, stdin_text=json.dumps([{"op": "trim", "target": "V2:0", "end": 86900, "duration": 50}]))
-        assert json.loads(p_tr_both.stdout)["data"]["failed"] == 1
-        print("[PASS] 21.2.1 ops: expand-first trim, decompose_compound pre-capture/dedup, import_timeline/media, clip delete_marker, ':' names")
+        r0 = s.fails({"op": "trim", "target": "V2:0", "end": 86900, "duration": 50}, "INVALID_PARAMS")
+        assert "both 'end' and 'duration'" in r0["error"], r0
 
-        # 10. Multi-item eager ops + GetNodeGraph None guard on track V1 (which contains transition + generator!)
-        p_eager, _ = run_cli(["do", "--stdin"], env, stdin_text=json.dumps([
+
+def test_eager_multi_item_ops():
+    with Serval() as s:
+        eag = s.do([
             {"op": "set_clip_color", "target": {"track": "V1"}, "color": "Orange"},
             {"op": "set_lut", "target": {"track": "V1"}, "nodeIndex": 1, "lutPath": "/tmp/test.cube"},
-        ]))
-        eag = json.loads(p_eager.stdout)
+        ])
         assert eag["ok"] and eag["data"]["failed"] == 0, eag
+        # V1 holds v1-0, tr-0 (a transition), v1-1, v1-2 and v1-gen (a generator); the loop must not stop at tr-0.
         col_r = eag["data"]["results"][0]["result"]
-        # V1 has 7 items [v1-0, tr-0 (transition->False), v1-1, v1-2, v1-gen (generator->skipped), +2 appended] -> must NOT stop at tr-0!
-        assert col_r["ok"] is False and col_r["count"] == 6 and col_r["applied"] == 5 and col_r["failed"] == 1 and col_r["skippedGenerators"] == 1, col_r
+        assert col_r["ok"] is False and col_r["count"] == 4 and col_r["applied"] == 3 and col_r["failed"] == 1 and col_r["skippedGenerators"] == 1, col_r
+        # tr-0 and v1-gen both return GetNodeGraph() == None.
         lut_r = eag["data"]["results"][1]["result"]
-        # tr-0 and v1-gen both have GetNodeGraph() == None -> must NOT crash with AttributeError!
-        assert lut_r["ok"] is False and lut_r["count"] == 7 and lut_r["applied"] == 5 and lut_r["failed"] == 2, lut_r
+        assert lut_r["ok"] is False and lut_r["count"] == 5 and lut_r["applied"] == 3 and lut_r["failed"] == 2, lut_r
         assert all(f["reason"] == "no_node_graph" for f in lut_r["failedItems"])
-        print("[PASS] multi-item eager iteration + GetNodeGraph() is None guard on transitions/generators")
 
-        # 11. `set_color_space_batch` + `doctor` + `PageGuard` (success + PAGE_SWITCH_FAILED) + `_repair_op_spec` value verify
-        cs_ops = [{
+
+def test_color_space_doctor_page_guard_and_audit_log():
+    with Serval() as s:
+        cs = s.op({
             "op": "set_color_space_batch",
             "property": "Input Color Space",
             "items": [
                 {"mediaId": "mpi-raw-", "value": "DJI D-Gamut/D-Log"},
                 {"mediaId": "mpi-rev-", "value": "DJI D-Gamut/DJI D-Log"},
             ],
-        }]
-        p_cs, _ = run_cli(["do", "--stdin"], env, stdin_text=json.dumps(cs_ops))
-        cs = json.loads(p_cs.stdout)["data"]["results"][0]["result"]
+        })
         assert cs["updated"] == 1 and cs["mismatches"] == 1
 
-        p_doc, _ = run_cli(["doctor"], env)
-        doc = json.loads(p_doc.stdout)
-        assert p_doc.returncode == 0 and doc["ok"] and doc["data"]["liveProbe"]["ok"] is True
-        if sys.platform == "win32":
-            assert doc["data"]["socket"]["mode"] == "tcp-token"
-        else:
-            assert doc["data"]["socket"]["mode"] == "0600"
+        doc = s.call("doctor")
+        assert doc["ok"] and doc["data"]["liveProbe"]["ok"] is True
+        assert doc["data"]["socket"]["mode"] == ("tcp-token" if sys.platform == "win32" else "0600")
 
-        p_pg, _ = run_cli(["do", "--stdin"], env, stdin_text=json.dumps([
+        pg = s.call("do", "--stdin", stdin=json.dumps([
             {"op": "open_page", "page": "edit"},
             {"op": "apply_auto_color", "target": "V1:0"},
             {"op": "set_cdl", "target": "V1:0", "NodeIndex": 2, "cdl": {"slope": "1.02 1.0 1.0", "saturation": "1.05"}},
             {"op": "set_fades", "target": "V1:0", "fade_in": 6, "fade_out": 8},
         ], indent=2))
-        pg = json.loads(p_pg.stdout)
-        assert p_pg.returncode == 0 and pg["ok"] and pg["data"]["failed"] == 0, p_pg.stdout
+        assert pg["ok"] and pg["data"]["failed"] == 0, pg
         assert pg["data"]["results"][1]["result"]["pageGuarded"] == "color"
-        assert "NodeIndex->node" in pg["data"]["results"][2]["result"]["repairedParams"]
-        assert "cdl.slope->cdl.Slope" in pg["data"]["results"][2]["result"]["repairedParams"]
-        assert "cdl.Saturation->float" in pg["data"]["results"][2]["result"]["repairedParams"]
-        # Verify actual CDL & fades written to mock AND page restored to edit!
-        p_val_chk, _ = run_cli(["exec", "--code", """
+        repaired = pg["data"]["results"][2]["result"]["repairedParams"]
+        assert "NodeIndex->node" in repaired and "cdl.slope->cdl.Slope" in repaired and "cdl.Saturation->float" in repaired
+        vc = s.exec("""
 v10 = timeline.GetItemListInTrack('video', 1)[0]
 result = {'cdl': v10._cdl, 'fades': v10.GetFades(), 'page': resolve.GetCurrentPage()}
-"""], env)
-        vc = json.loads(p_val_chk.stdout)["data"]["result"]
+""")
         assert vc["page"] == "edit"
         assert vc["cdl"]["NodeIndex"] == 2 and vc["cdl"]["Slope"] == "1.02 1.0 1.0" and vc["cdl"]["Saturation"] == 1.05
         assert vc["fades"] == {"FadeIn": 6, "FadeOut": 8}
 
-        # PageGuard failure on invalid page must raise PAGE_SWITCH_FAILED (not silently proceed!)
-        p_pg_fail, _ = run_cli(["do", "--stdin"], env, stdin_text=json.dumps([
-            {"op": "set_clip_color", "target": "V1:0", "color": "Lime", "requirePage": "invalid_page"},
-        ]))
-        pgf = json.loads(p_pg_fail.stdout)
-        assert pgf["data"]["failed"] == 1 and pgf["data"]["results"][0]["errorDetail"]["code"] == "PAGE_SWITCH_FAILED"
+        s.fails({"op": "set_clip_color", "target": "V1:0", "color": "Lime", "requirePage": "invalid_page"}, "PAGE_SWITCH_FAILED")
 
-        # Audit log exists with 0600 mode and includes both `do` and `exec` entries
-        assert os.path.isfile(env["SERVAL_AUDIT_LOG"])
+        assert os.path.isfile(s.env["SERVAL_AUDIT_LOG"])
         if sys.platform != "win32":
-            assert (os.stat(env["SERVAL_AUDIT_LOG"]).st_mode & 0o777) == 0o600
-        p_hist, _ = run_cli(["audit", "--history", "5"], env)
-        hist = json.loads(p_hist.stdout)
-        assert p_hist.returncode == 0 and hist["ok"] and 1 <= hist["data"]["count"] <= 5
-        print("[PASS] set_color_space_batch + doctor + PageGuard (ok + PAGE_SWITCH_FAILED) + CDL/fade repair verify + audit log")
+            assert (os.stat(s.env["SERVAL_AUDIT_LOG"]).st_mode & 0o777) == 0o600
+        hist = s.call("audit", "--history", "5")
+        assert hist["ok"] and 1 <= hist["data"]["count"] <= 5
 
-        # 12. `exec`: stderr capture, sys.exit() does not kill daemon, thread-local stdout safety
-        pid_before_exit = json.loads(run_cli(["daemon", "status"], env)[0].stdout)["data"]["pid"]
-        p_ex, _ = run_cli(["exec", "--code", "import sys; print('out_ok'); print('err_ok', file=sys.stderr); result = 42"], env)
-        ex = json.loads(p_ex.stdout)
+
+def test_exec_stderr_and_sys_exit_isolation():
+    with Serval() as s:
+        ex = s.call("exec", "--code", "import sys; print('out_ok'); print('err_ok', file=sys.stderr); result = 42")
         assert ex["ok"] and ex["data"]["output"].strip() == "out_ok" and ex["data"]["stderr"].strip() == "err_ok" and ex["data"]["result"] == 42
-        p_se, _ = run_cli(["exec", "--code", "import sys; sys.exit(1)"], env)
-        assert p_se.returncode != 0 and json.loads(p_se.stdout)["errorDetail"]["code"] == "EXEC_ERROR"
-        pid_after_exit = json.loads(run_cli(["daemon", "status"], env)[0].stdout)["data"]["pid"]
-        assert pid_after_exit == pid_before_exit, "sys.exit() inside exec must NOT kill the daemon!"
-        print("[PASS] exec stderr capture + sys.exit() isolation")
+        pid = s.pid
+        res = s.call("exec", "--code", "import sys; sys.exit(1)")
+        assert res["ok"] is False and res["errorDetail"]["code"] == "EXEC_ERROR", res
+        assert s.pid == pid, "sys.exit() inside exec must not kill the daemon"
 
-        # 13. Socket hardening: client timeout, immediate EOF, oversize >8 MiB PAYLOAD_TOO_LARGE — daemon survives!
-        pid_sock_before = json.loads(run_cli(["daemon", "status"], env)[0].stdout)["data"]["pid"]
-        # 13a. Immediate EOF
-        raw_socket_send(env["SERVAL_SOCKET"], b"", expect_reply=False)
-        # 13b2. On Windows TCP loopback, missing/wrong token MUST be rejected with UNAUTHORIZED
+
+def test_socket_hardening():
+    with Serval() as s:
+        s.call("status")
+        pid = s.pid
+        raw_socket_send(s.env["SERVAL_SOCKET"], b"", expect_reply=False)
         if sys.platform == "win32":
-            unauth_resp = json.loads(raw_socket_send(env["SERVAL_SOCKET"], b'{"id":1,"cmd":"ping","args":{}}\n').decode("utf-8"))
-            assert unauth_resp["ok"] is False and unauth_resp["errorDetail"]["code"] == "UNAUTHORIZED", unauth_resp
-        big_env = _mock_env(tmp, "big", MOCK_DVR_CODE)
-        run_cli(["status"], big_env)
+            unauth = json.loads(raw_socket_send(s.env["SERVAL_SOCKET"], b'{"id":1,"cmd":"ping","args":{}}\n').decode("utf-8"))
+            assert unauth["ok"] is False and unauth["errorDetail"]["code"] == "UNAUTHORIZED", unauth
         big_payload = b'{"id":1,"cmd":"ping","args":{"pad":"' + (b"x" * (8 * 1024 * 1024 + 128)) + b'"}}\n'
-        big_resp = json.loads(raw_socket_send(big_env["SERVAL_SOCKET"], big_payload).decode("utf-8"))
-        assert big_resp["ok"] is False and big_resp["errorDetail"]["code"] == "PAYLOAD_TOO_LARGE", big_resp
-        assert json.loads(run_cli(["daemon", "status"], big_env)[0].stdout)["ok"], "oversize must NOT crash the daemon"
-        run_cli(["daemon", "stop"], big_env)
-        # Verify same daemon PID is still healthy!
-        pid_sock_after = json.loads(run_cli(["daemon", "status"], env)[0].stdout)["data"]["pid"]
-        assert pid_sock_after == pid_sock_before, "Socket EOF/timeout/oversize must NOT crash the daemon!"
-        print("[PASS] socket hardening (EOF + timeout + >8 MiB PAYLOAD_TOO_LARGE, daemon survived)")
+        big = json.loads(raw_socket_send(s.env["SERVAL_SOCKET"], big_payload).decode("utf-8"))
+        assert big["ok"] is False and big["errorDetail"]["code"] == "PAYLOAD_TOO_LARGE", big
+        assert s.pid == pid, "EOF and oversize requests must not crash the daemon"
 
-        # 14. `inspect --all-clips --rich` + track ops (`set_track_name`/`enabled`/`locked`, `move_items`, batch `set_clip_color` mapping) + `serval diff`
-        p_ir, _ = run_cli(["inspect", "--all-clips", "--rich"], env)
-        ir = json.loads(p_ir.stdout)
-        assert p_ir.returncode == 0 and ir["ok"], p_ir.stdout
+
+def test_inspect_track_ops_and_diff():
+    with Serval() as s:
+        ir = s.call("inspect", "--all-clips", "--rich")
+        assert ir["ok"], ir
         tl_ir = ir["data"]["timeline"]
         assert tl_ir["clipsTruncated"] is False and len(tl_ir["clips"]) == tl_ir["totalClips"]
         assert "trackDetails" in tl_ir and tl_ir["trackDetails"]["audio"][0]["subType"] == "mono"
         first_non_tr = next(c for c in tl_ir["clips"] if c["type"] != "transition")
         assert "mpiType" in first_non_tr and "linkedCount" in first_non_tr
 
-        p_tr_ops, _ = run_cli(["do", "--stdin"], env, stdin_text=json.dumps([
+        tr_ops = s.do([
             {"op": "set_track_name", "tracks": [
                 {"trackType": "video", "trackIndex": 1, "name": "V01_Main"},
                 {"trackType": "audio", "trackIndex": 1, "name": "A01_DX"},
@@ -1128,72 +839,63 @@ result = {'cdl': v10._cdl, 'fades': v10.GetFades(), 'page': resolve.GetCurrentPa
             {"op": "set_track_locked", "trackType": "video", "trackIndex": 2, "locked": True},
             {"op": "move_items", "target": {"ids": ["v1-0", "v1-1"]}, "trackIndex": 2},
             {"op": "set_clip_color", "mapping": {"v1-0": "Blue", "v1-gen": "Beige"}},
-        ]))
-        tr_ops = json.loads(p_tr_ops.stdout)
-        assert p_tr_ops.returncode == 0 and tr_ops["ok"] and tr_ops["data"]["failed"] == 0, p_tr_ops.stdout
-        assert tr_ops["data"]["results"][0]["result"]["updated"] == 2
-        assert tr_ops["data"]["results"][3]["result"]["moveLinkedItems"] is False
-        assert tr_ops["data"]["results"][4]["result"]["updated"] == 1
-        assert tr_ops["data"]["results"][4]["result"]["skippedGenerators"] == 1
+        ])
+        assert tr_ops["ok"] and tr_ops["data"]["failed"] == 0, tr_ops
+        results = [r["result"] for r in tr_ops["data"]["results"]]
+        assert results[0]["updated"] == 2
+        assert results[3]["moveLinkedItems"] is False
+        assert results[4]["updated"] == 1 and results[4]["skippedGenerators"] == 1
 
-        # Verify trackDetails reflect updated names/enabled/locked
-        p_ir2, _ = run_cli(["inspect"], env)
-        td2 = json.loads(p_ir2.stdout)["data"]["timeline"]["trackDetails"]
-        assert td2["video"][0]["name"] == "V01_Main"
-        assert td2["video"][2]["enabled"] is False
-        assert td2["video"][1]["locked"] is True
-        assert td2["audio"][0]["name"] == "A01_DX"
+        td = s.call("inspect")["data"]["timeline"]["trackDetails"]
+        assert td["video"][0]["name"] == "V01_Main"
+        assert td["video"][2]["enabled"] is False
+        assert td["video"][1]["locked"] is True
+        assert td["audio"][0]["name"] == "A01_DX"
 
-        # `serval diff` compares two timelines and restores the original active timeline
-        p_diff_setup, _ = run_cli(["do", "--stdin"], env, stdin_text=json.dumps([
-            {"op": "duplicate_timeline", "name": "Diff_Target_v2"},
-            {"op": "set_timeline", "name": "Main Cut"},
-        ]))
-        assert p_diff_setup.returncode == 0
-        p_diff, _ = run_cli(["diff", "--a", "Main Cut", "--b", "Diff_Target_v2", "--frames", "0,24", "--max-dim", "640"], env)
-        diff_res = json.loads(p_diff.stdout)
-        assert p_diff.returncode == 0 and diff_res["ok"], p_diff.stdout
-        assert diff_res["data"]["allBitExact"] is True and diff_res["data"]["allIdentical"] is True
-        assert diff_res["data"]["restoredTimeline"] == "Main Cut"
-        assert len(diff_res["data"]["frames"]) == 2
-        print("[PASS] inspect --all-clips --rich + trackDetails + track/move_items/batch-color ops + serval diff")
+        s.do([{"op": "duplicate_timeline", "name": "Diff_Target_v2"}, {"op": "set_timeline", "name": "Main Cut"}])
+        diff = s.call("diff", "--a", "Main Cut", "--b", "Diff_Target_v2", "--frames", "0,24", "--max-dim", "640")
+        assert diff["ok"], diff
+        assert diff["data"]["allBitExact"] is True and diff["data"]["allIdentical"] is True
+        assert diff["data"]["restoredTimeline"] == "Main Cut"
+        assert len(diff["data"]["frames"]) == 2
 
-        # 15. `frame`, `thumbs`, 20x warm latency, `exec` timeout inside `do` (aborts batch + recycles daemon), clean stop
-        frame_out = os.path.join(tmp, "preview.jpg")
-        p_fr, _ = run_cli(["frame", "--out", frame_out, "--offset", "24", "--max-dim", "1280", "--roi", "0.1,0.2,0.5,0.5"], env)
-        assert p_fr.returncode == 0 and os.path.isfile(frame_out)
-        thumbs_out = os.path.join(tmp, "sheet.jpg")
-        p_th, _ = run_cli(["thumbs", "--out", thumbs_out, "--frames", "0,24,48,72"], env)
-        assert p_th.returncode == 0 and os.path.isfile(thumbs_out)
+
+def test_frame_thumbs_and_exec_timeout_recycle():
+    with Serval() as s:
+        frame_out = s.path("preview.jpg")
+        assert s.call("frame", "--out", frame_out, "--offset", "24", "--max-dim", "1280", "--roi", "0.1,0.2,0.5,0.5")["ok"]
+        assert os.path.isfile(frame_out)
+        thumbs_out = s.path("sheet.jpg")
+        assert s.call("thumbs", "--out", thumbs_out, "--frames", "0,24,48,72")["ok"]
+        assert os.path.isfile(thumbs_out)
 
         latencies = []
         for _ in range(20):
-            p_w, dt_w = run_cli(["status"], env)
-            assert p_w.returncode == 0
-            latencies.append(dt_w)
+            res, ms = s.timed("status")
+            assert res["ok"]
+            latencies.append(ms)
         print(f"[BENCH] 20x warm `serval status`: median={statistics.median(latencies):.2f} ms (min={min(latencies):.2f})")
 
-        # Exec timeout INSIDE `do`: must abort batch (op #1 save_project must NOT run!) and recycle daemon!
-        pid1 = json.loads(run_cli(["daemon", "status"], env)[0].stdout)["data"]["pid"]
-        p_do_to, _ = run_cli(["do", "--stdin"], env, stdin_text=json.dumps([
+        pid1 = s.pid
+        res = s.do([
             {"op": "exec", "timeout": 0.5, "code": "import time; time.sleep(4)"},
             {"op": "save_project"},
-        ]))
-        do_to = json.loads(p_do_to.stdout)
-        assert p_do_to.returncode != 0 and do_to["ok"] is False
-        assert do_to["errorDetail"]["code"] == "TIMEOUT", do_to
-        # Immediately issue next request (no sleep mask!) — ownership-safe cleanup & flock spawn handle recycle cleanly
-        p_next, _ = run_cli(["status"], env)
-        assert p_next.returncode == 0
-        pid2 = json.loads(run_cli(["daemon", "status"], env)[0].stdout)["data"]["pid"]
+        ])
+        assert res["ok"] is False and res["errorDetail"]["code"] == "TIMEOUT", res
+        assert s.call("status")["ok"]
+        pid2 = s.pid
         assert pid2 != pid1, f"Daemon must recycle after exec timeout inside do ({pid1} == {pid2})"
-        # Verify op #1 (save_project) did NOT run after timed-out exec
-        p_sv, _ = run_cli(["exec", "--code", "result = pm.save_calls"], env)
-        assert json.loads(p_sv.stdout)["data"]["result"] == 0
+        assert s.exec("result = pm.save_calls") == 0, "save_project ran after the timed-out exec"
+        assert run_cli(["daemon", "stop"], s.env)[0].returncode == 0
 
-        assert run_cli(["daemon", "stop"], env)[0].returncode == 0
-        print(f"[PASS] frame/thumbs + exec-timeout-inside-do recycle ({pid1} -> {pid2}) + clean stop")
 
+def main():
+    assert os.path.isfile(BIN), f"Binary not built: {BIN}"
+    tests = [f for name, f in globals().items() if name.startswith("test_")]
+    for test in tests:
+        if not sys.argv[1:] or any(arg in test.__name__ for arg in sys.argv[1:]):
+            test()
+            print(f"[PASS] {test.__name__}")
     print("\nALL SERVAL E2E + CONFORM GUARDRAIL TESTS PASSED.")
 
 
