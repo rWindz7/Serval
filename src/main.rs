@@ -1,4 +1,5 @@
 mod api_search;
+mod json;
 
 use std::env;
 use std::ffi::OsString;
@@ -94,555 +95,6 @@ extern "C" {
     fn getuid() -> u32;
     fn flock(fd: i32, operation: i32) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
-}
-
-mod json_codec {
-    const MAX_DEPTH: usize = 128;
-
-    #[derive(Debug, Default, PartialEq, Eq)]
-    pub struct RpcSummary {
-        pub ok: Option<bool>,
-        pub data_pid: Option<i32>,
-        pub endpoint_port: Option<u16>,
-        pub endpoint_token: Option<String>,
-    }
-
-    enum EmitMode<'a> {
-        None,
-        Compact(&'a mut String),
-        Pretty(&'a mut String),
-    }
-
-    struct Parser<'a> {
-        src: &'a str,
-        bytes: &'a [u8],
-        pos: usize,
-        depth: usize,
-    }
-
-    impl<'a> Parser<'a> {
-        fn new(src: &'a str) -> Self {
-            Self {
-                src,
-                bytes: src.as_bytes(),
-                pos: 0,
-                depth: 0,
-            }
-        }
-
-        fn skip_ws(&mut self) {
-            while self.pos < self.bytes.len() {
-                match self.bytes[self.pos] {
-                    b' ' | b'\t' | b'\n' | b'\r' => self.pos += 1,
-                    _ => break,
-                }
-            }
-        }
-
-        fn peek(&self) -> Option<u8> {
-            self.bytes.get(self.pos).copied()
-        }
-
-        fn push_indent(buf: &mut String, depth: usize) {
-            for _ in 0..depth {
-                buf.push_str("  ");
-            }
-        }
-
-        fn parse_string(&mut self) -> Result<&'a str, String> {
-            let start = self.pos;
-            if self.peek() != Some(b'"') {
-                return Err(format!("Expected '\"' at byte {}", self.pos));
-            }
-            self.pos += 1;
-            while self.pos < self.bytes.len() {
-                let b = self.bytes[self.pos];
-                match b {
-                    b'"' => {
-                        self.pos += 1;
-                        return Ok(&self.src[start..self.pos]);
-                    }
-                    b'\\' => {
-                        self.pos += 1;
-                        let Some(&esc) = self.bytes.get(self.pos) else {
-                            return Err("Unterminated escape sequence in JSON string".into());
-                        };
-                        match esc {
-                            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
-                                self.pos += 1;
-                            }
-                            b'u' => {
-                                self.pos += 1;
-                                if self.pos + 4 > self.bytes.len() {
-                                    return Err(
-                                        "Incomplete \\uXXXX escape sequence in JSON string".into(),
-                                    );
-                                }
-                                for h in &self.bytes[self.pos..self.pos + 4] {
-                                    if !h.is_ascii_hexdigit() {
-                                        return Err(format!(
-                                            "Invalid hex digit in \\uXXXX escape at byte {}",
-                                            self.pos
-                                        ));
-                                    }
-                                }
-                                self.pos += 4;
-                            }
-                            _ => {
-                                return Err(format!(
-                                    "Invalid JSON escape '\\{}' at byte {}",
-                                    esc as char, self.pos
-                                ));
-                            }
-                        }
-                    }
-                    0x00..=0x1F => {
-                        return Err(format!(
-                            "Unescaped control character 0x{b:02x} in JSON string at byte {}",
-                            self.pos
-                        ));
-                    }
-                    _ => {
-                        self.pos += 1;
-                    }
-                }
-            }
-            Err("Unterminated JSON string".into())
-        }
-
-        fn parse_number(&mut self) -> Result<&'a str, String> {
-            let start = self.pos;
-            if self.peek() == Some(b'-') {
-                self.pos += 1;
-            }
-            match self.peek() {
-                Some(b'0') => {
-                    self.pos += 1;
-                    if matches!(self.peek(), Some(b'0'..=b'9')) {
-                        return Err(format!("Leading zero in JSON number at byte {start}"));
-                    }
-                }
-                Some(b'1'..=b'9') => {
-                    self.pos += 1;
-                    while matches!(self.peek(), Some(b'0'..=b'9')) {
-                        self.pos += 1;
-                    }
-                }
-                _ => return Err(format!("Invalid JSON number at byte {start}")),
-            }
-
-            if self.peek() == Some(b'.') {
-                self.pos += 1;
-                if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                    return Err(format!(
-                        "Expected digit after decimal point at byte {}",
-                        self.pos
-                    ));
-                }
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
-            }
-
-            if matches!(self.peek(), Some(b'e' | b'E')) {
-                self.pos += 1;
-                if matches!(self.peek(), Some(b'+' | b'-')) {
-                    self.pos += 1;
-                }
-                if !matches!(self.peek(), Some(b'0'..=b'9')) {
-                    return Err(format!(
-                        "Expected digit in JSON exponent at byte {}",
-                        self.pos
-                    ));
-                }
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
-            }
-
-            Ok(&self.src[start..self.pos])
-        }
-
-        fn expect_literal(&mut self, lit: &'static str) -> Result<&'static str, String> {
-            if self.src[self.pos..].starts_with(lit) {
-                self.pos += lit.len();
-                Ok(lit)
-            } else {
-                Err(format!(
-                    "Invalid JSON token at byte {} (expected {lit})",
-                    self.pos
-                ))
-            }
-        }
-
-        fn parse_value(
-            &mut self,
-            emit: &mut EmitMode<'_>,
-            summary: Option<&mut RpcSummary>,
-            in_top_data: bool,
-        ) -> Result<(), String> {
-            self.skip_ws();
-            match self.peek() {
-                Some(b'{') => self.parse_object(emit, summary, in_top_data),
-                Some(b'[') => self.parse_array(emit),
-                Some(b'"') => {
-                    let s = self.parse_string()?;
-                    match emit {
-                        EmitMode::None => {}
-                        EmitMode::Compact(out) | EmitMode::Pretty(out) => out.push_str(s),
-                    }
-                    Ok(())
-                }
-                Some(b't') => {
-                    let lit = self.expect_literal("true")?;
-                    match emit {
-                        EmitMode::None => {}
-                        EmitMode::Compact(out) | EmitMode::Pretty(out) => out.push_str(lit),
-                    }
-                    Ok(())
-                }
-                Some(b'f') => {
-                    let lit = self.expect_literal("false")?;
-                    match emit {
-                        EmitMode::None => {}
-                        EmitMode::Compact(out) | EmitMode::Pretty(out) => out.push_str(lit),
-                    }
-                    Ok(())
-                }
-                Some(b'n') => {
-                    let lit = self.expect_literal("null")?;
-                    match emit {
-                        EmitMode::None => {}
-                        EmitMode::Compact(out) | EmitMode::Pretty(out) => out.push_str(lit),
-                    }
-                    Ok(())
-                }
-                Some(b'-' | b'0'..=b'9') => {
-                    let num = self.parse_number()?;
-                    match emit {
-                        EmitMode::None => {}
-                        EmitMode::Compact(out) | EmitMode::Pretty(out) => out.push_str(num),
-                    }
-                    Ok(())
-                }
-                Some(c) => Err(format!(
-                    "Unexpected character '{}' (0x{c:02x}) at byte {}",
-                    c as char, self.pos
-                )),
-                None => Err("Unexpected end of JSON input".into()),
-            }
-        }
-
-        fn parse_object(
-            &mut self,
-            emit: &mut EmitMode<'_>,
-            mut summary: Option<&mut RpcSummary>,
-            in_top_data: bool,
-        ) -> Result<(), String> {
-            if self.depth >= MAX_DEPTH {
-                return Err(format!("JSON nesting depth exceeds limit ({MAX_DEPTH})"));
-            }
-            let obj_depth = self.depth;
-            self.depth += 1;
-            self.pos += 1;
-            self.skip_ws();
-
-            if self.peek() == Some(b'}') {
-                self.pos += 1;
-                self.depth -= 1;
-                match emit {
-                    EmitMode::None => {}
-                    EmitMode::Compact(out) | EmitMode::Pretty(out) => out.push_str("{}"),
-                }
-                return Ok(());
-            }
-
-            match emit {
-                EmitMode::None => {}
-                EmitMode::Compact(out) => out.push('{'),
-                EmitMode::Pretty(out) => out.push_str("{\n"),
-            }
-
-            let mut first = true;
-            loop {
-                self.skip_ws();
-                if !first {
-                    match emit {
-                        EmitMode::None => {}
-                        EmitMode::Compact(out) => out.push(','),
-                        EmitMode::Pretty(out) => out.push_str(",\n"),
-                    }
-                }
-                first = false;
-
-                if let EmitMode::Pretty(out) = emit {
-                    Self::push_indent(out, self.depth);
-                }
-
-                let key = self.parse_string()?;
-                match emit {
-                    EmitMode::None => {}
-                    EmitMode::Compact(out) => {
-                        out.push_str(key);
-                        out.push(':');
-                    }
-                    EmitMode::Pretty(out) => {
-                        out.push_str(key);
-                        out.push_str(": ");
-                    }
-                }
-
-                self.skip_ws();
-                if self.peek() != Some(b':') {
-                    return Err(format!("Expected ':' after object key at byte {}", self.pos));
-                }
-                self.pos += 1;
-                self.skip_ws();
-
-                let is_top_ok = obj_depth == 0 && summary.is_some() && json_key_eq(key, "ok");
-                let is_top_data = obj_depth == 0 && summary.is_some() && json_key_eq(key, "data");
-                let is_data_pid = in_top_data && summary.is_some() && json_key_eq(key, "pid");
-                let is_top_port = obj_depth == 0 && summary.is_some() && json_key_eq(key, "port");
-                let is_top_token = obj_depth == 0 && summary.is_some() && json_key_eq(key, "token");
-
-                let val_start = self.pos;
-                if is_top_data {
-                    self.parse_value(emit, summary.as_deref_mut(), true)?;
-                } else {
-                    self.parse_value(emit, None, false)?;
-                }
-                let val_raw = self.src[val_start..self.pos].trim();
-
-                if is_top_ok {
-                    if let Some(s) = summary.as_deref_mut() {
-                        s.ok = match val_raw {
-                            "true" => Some(true),
-                            "false" => Some(false),
-                            _ => None,
-                        };
-                    }
-                } else if is_data_pid {
-                    if let Some(s) = summary.as_deref_mut() {
-                        if let Ok(pid) = val_raw.parse::<i32>() {
-                            if pid > 1 {
-                                s.data_pid = Some(pid);
-                            }
-                        }
-                    }
-                } else if is_top_port {
-                    if let Some(s) = summary.as_deref_mut() {
-                        if let Ok(port) = val_raw.parse::<u16>() {
-                            if port > 0 {
-                                s.endpoint_port = Some(port);
-                            }
-                        }
-                    }
-                } else if is_top_token {
-                    if let Some(s) = summary.as_deref_mut() {
-                        if val_raw.len() >= 2 && val_raw.starts_with('"') && val_raw.ends_with('"') {
-                            s.endpoint_token = Some(val_raw[1..val_raw.len() - 1].to_string());
-                        }
-                    }
-                }
-
-                self.skip_ws();
-                match self.peek() {
-                    Some(b',') => {
-                        self.pos += 1;
-                    }
-                    Some(b'}') => {
-                        self.pos += 1;
-                        self.depth -= 1;
-                        match emit {
-                            EmitMode::None => {}
-                            EmitMode::Compact(out) => out.push('}'),
-                            EmitMode::Pretty(out) => {
-                                out.push('\n');
-                                Self::push_indent(out, self.depth);
-                                out.push('}');
-                            }
-                        }
-                        return Ok(());
-                    }
-                    _ => {
-                        return Err(format!(
-                            "Expected ',' or '}}' in JSON object at byte {}",
-                            self.pos
-                        ));
-                    }
-                }
-            }
-        }
-
-        fn parse_array(&mut self, emit: &mut EmitMode<'_>) -> Result<(), String> {
-            if self.depth >= MAX_DEPTH {
-                return Err(format!("JSON nesting depth exceeds limit ({MAX_DEPTH})"));
-            }
-            self.depth += 1;
-            self.pos += 1;
-            self.skip_ws();
-
-            if self.peek() == Some(b']') {
-                self.pos += 1;
-                self.depth -= 1;
-                match emit {
-                    EmitMode::None => {}
-                    EmitMode::Compact(out) | EmitMode::Pretty(out) => out.push_str("[]"),
-                }
-                return Ok(());
-            }
-
-            match emit {
-                EmitMode::None => {}
-                EmitMode::Compact(out) => out.push('['),
-                EmitMode::Pretty(out) => out.push_str("[\n"),
-            }
-
-            let mut first = true;
-            loop {
-                self.skip_ws();
-                if !first {
-                    match emit {
-                        EmitMode::None => {}
-                        EmitMode::Compact(out) => out.push(','),
-                        EmitMode::Pretty(out) => out.push_str(",\n"),
-                    }
-                }
-                first = false;
-
-                if let EmitMode::Pretty(out) = emit {
-                    Self::push_indent(out, self.depth);
-                }
-
-                self.parse_value(emit, None, false)?;
-                self.skip_ws();
-                match self.peek() {
-                    Some(b',') => {
-                        self.pos += 1;
-                    }
-                    Some(b']') => {
-                        self.pos += 1;
-                        self.depth -= 1;
-                        match emit {
-                            EmitMode::None => {}
-                            EmitMode::Compact(out) => out.push(']'),
-                            EmitMode::Pretty(out) => {
-                                out.push('\n');
-                                Self::push_indent(out, self.depth);
-                                out.push(']');
-                            }
-                        }
-                        return Ok(());
-                    }
-                    _ => {
-                        return Err(format!(
-                            "Expected ',' or ']' in JSON array at byte {}",
-                            self.pos
-                        ));
-                    }
-                }
-            }
-        }
-
-        fn ensure_eof(&mut self) -> Result<(), String> {
-            self.skip_ws();
-            if self.pos != self.bytes.len() {
-                return Err(format!(
-                    "Trailing characters after JSON value at byte {}",
-                    self.pos
-                ));
-            }
-            Ok(())
-        }
-    }
-
-    fn json_key_eq(raw_quoted: &str, expected: &str) -> bool {
-        let inner = &raw_quoted[1..raw_quoted.len() - 1];
-        if !inner.contains('\\') {
-            return inner == expected;
-        }
-        let mut decoded = String::with_capacity(inner.len());
-        let bytes = inner.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                i += 1;
-                match bytes[i] {
-                    b'"' => decoded.push('"'),
-                    b'\\' => decoded.push('\\'),
-                    b'/' => decoded.push('/'),
-                    b'b' => decoded.push('\x08'),
-                    b'f' => decoded.push('\x0c'),
-                    b'n' => decoded.push('\n'),
-                    b'r' => decoded.push('\r'),
-                    b't' => decoded.push('\t'),
-                    b'u' if i + 4 < bytes.len() => {
-                        if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 5]) {
-                            if let Ok(code) = u32::from_str_radix(hex_str, 16) {
-                                if let Some(ch) = char::from_u32(code) {
-                                    decoded.push(ch);
-                                } else {
-                                    return false;
-                                }
-                            }
-                        }
-                        i += 4;
-                    }
-                    _ => return false,
-                }
-                i += 1;
-            } else {
-                let ch = inner[i..].chars().next().unwrap();
-                decoded.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-        decoded == expected
-    }
-
-    pub fn compact_container(input: &str) -> Result<String, String> {
-        let mut p = Parser::new(input);
-        p.skip_ws();
-        if !matches!(p.peek(), Some(b'{' | b'[')) {
-            return Err("Payload must be a single JSON array or object".into());
-        }
-        let mut out = String::with_capacity(input.len());
-        p.parse_value(&mut EmitMode::Compact(&mut out), None, false)?;
-        p.ensure_eof()?;
-        Ok(out)
-    }
-
-    pub fn compact_object(input: &str) -> Result<String, String> {
-        let mut p = Parser::new(input);
-        p.skip_ws();
-        if p.peek() != Some(b'{') {
-            return Err("Expected a JSON object".into());
-        }
-        let mut out = String::with_capacity(input.len());
-        p.parse_value(&mut EmitMode::Compact(&mut out), None, false)?;
-        p.ensure_eof()?;
-        Ok(out)
-    }
-
-    pub fn pretty_format(input: &str) -> Result<String, String> {
-        let mut p = Parser::new(input);
-        let mut out = String::with_capacity(input.len() + input.len() / 2);
-        p.parse_value(&mut EmitMode::Pretty(&mut out), None, false)?;
-        p.ensure_eof()?;
-        Ok(out)
-    }
-
-    pub fn inspect_rpc_response(input: &str) -> Result<RpcSummary, String> {
-        let mut p = Parser::new(input);
-        p.skip_ws();
-        if p.peek() != Some(b'{') {
-            return Err("RPC response must be a JSON object".into());
-        }
-        let mut summary = RpcSummary::default();
-        p.parse_value(&mut EmitMode::None, Some(&mut summary), false)?;
-        p.ensure_eof()?;
-        Ok(summary)
-    }
 }
 
 #[cfg(unix)]
@@ -1018,13 +470,13 @@ fn run_doctor(no_probe: bool) -> Output {
 
     let issues_json = issues
         .iter()
-        .map(|s| json_escape(s))
+        .map(|s| json::escape(s))
         .collect::<Vec<_>>()
         .join(",");
 
     let opt_str = |o: Option<String>| -> String {
         match o {
-            Some(v) => json_escape(&v),
+            Some(v) => json::escape(&v),
             None => "null".into(),
         }
     };
@@ -1033,13 +485,13 @@ fn run_doctor(no_probe: bool) -> Output {
     let out = format!(
         "{{\"ok\":true,\"ms\":{:.2},\"data\":{{\"version\":{},\"platform\":{},\"python\":{{\"path\":{},\"exists\":{}}},\"daemonScript\":{{\"path\":{},\"exists\":{}}},\"socket\":{{\"path\":{},\"exists\":{},\"mode\":{},\"daemonAlive\":{}}},\"apiStub\":{},\"fusionscriptLib\":{},\"auditLog\":{},\"resolveProcessRunning\":{},\"scriptingMode\":{},\"liveProbe\":{},\"issues\":[{}]}}}}",
         total_ms,
-        json_escape(env!("CARGO_PKG_VERSION")),
-        json_escape(&format!("{}-{}", env::consts::OS, env::consts::ARCH)),
-        json_escape(&python),
+        json::escape(env!("CARGO_PKG_VERSION")),
+        json::escape(&format!("{}-{}", env::consts::OS, env::consts::ARCH)),
+        json::escape(&python),
         python_exists,
-        json_escape(&daemon_path),
+        json::escape(&daemon_path),
         daemon_exists,
-        json_escape(&sock.display().to_string()),
+        json::escape(&sock.display().to_string()),
         sock_exists,
         opt_str(sock_mode),
         daemon_alive,
@@ -1068,7 +520,7 @@ fn read_audit_history(limit: usize) -> Result<Output, String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Ok(Output::json(format!(
                 "{{\"ok\":true,\"data\":{{\"enabled\":true,\"path\":{},\"count\":0,\"entries\":[]}}}}",
-                json_escape(&path.display().to_string())
+                json::escape(&path.display().to_string())
             )));
         }
         Err(e) => {
@@ -1083,8 +535,8 @@ fn read_audit_history(limit: usize) -> Result<Output, String> {
         if trimmed.is_empty() {
             continue;
         }
-        match json_codec::compact_object(trimmed) {
-            Ok(obj) => valid_entries.push(obj),
+        match json::parse_object(trimmed, "Expected a JSON object") {
+            Ok(obj) => valid_entries.push(obj.compact()),
             Err(_) => skipped_malformed += 1,
         }
     }
@@ -1098,7 +550,7 @@ fn read_audit_history(limit: usize) -> Result<Output, String> {
     };
     let out = format!(
         "{{\"ok\":true,\"data\":{{\"enabled\":true,\"path\":{},\"count\":{}{},\"entries\":[{}]}}}}",
-        json_escape(&path.display().to_string()),
+        json::escape(&path.display().to_string()),
         tail.len(),
         skipped_field,
         tail.join(",")
@@ -1181,26 +633,6 @@ fn find_python() -> String {
     }
 }
 
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 fn lock_path_for(sock: &Path) -> PathBuf {
     let mut os = OsString::from(sock.as_os_str());
     os.push(".lock");
@@ -1233,13 +665,19 @@ fn connect_endpoint(sock: &Path) -> Result<ClientConn, String> {
 fn connect_endpoint(endpoint_file: &Path) -> Result<ClientConn, String> {
     let text = fs::read_to_string(endpoint_file)
         .map_err(|e| format!("Failed to read endpoint {}: {e}", endpoint_file.display()))?;
-    let summary = json_codec::inspect_rpc_response(&text)
+    let endpoint = json::parse_object(&text, "RPC response must be a JSON object")
         .map_err(|e| format!("Invalid endpoint descriptor {}: {e}", endpoint_file.display()))?;
-    let port = summary
-        .endpoint_port
+    let port = endpoint
+        .get("port")
+        .and_then(json::Json::raw)
+        .and_then(|p| p.parse::<u16>().ok())
+        .filter(|p| *p > 0)
         .ok_or_else(|| format!("Missing port in endpoint {}", endpoint_file.display()))?;
-    let token = summary
-        .endpoint_token
+    let token = endpoint
+        .get("token")
+        .and_then(json::Json::raw)
+        .and_then(|t| t.strip_prefix('"')?.strip_suffix('"'))
+        .map(str::to_string)
         .ok_or_else(|| format!("Missing token in endpoint {}", endpoint_file.display()))?;
     let stream = TcpStream::connect(("127.0.0.1", port))
         .map_err(|e| format!("Failed to connect to 127.0.0.1:{port}: {e}"))?;
@@ -1598,9 +1036,10 @@ fn stop_daemon() -> Result<Output, CliError> {
 
     match rpc_call("shutdown", "{}", false, 5) {
         Ok(reply) => {
-            let pid = json_codec::inspect_rpc_response(&reply.body)
+            let pid = json::parse(&reply.body)
                 .ok()
-                .and_then(|s| s.data_pid)
+                .and_then(|r| r.get("data")?.get("pid")?.raw()?.parse::<i32>().ok())
+                .filter(|p| *p > 1)
                 .or(pid_from_file);
             if let Some(p) = pid {
                 if !wait_for_exit(p, Duration::from_secs(3)) && is_serval_daemon_process(p) {
@@ -1669,12 +1108,12 @@ fn rpc_call(
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
     let token_field = match token {
-        Some(t) => format!(",\"token\":{}", json_escape(&t)),
+        Some(t) => format!(",\"token\":{}", json::escape(&t)),
         None => String::new(),
     };
     let line = format!(
         "{{\"id\":1,\"cmd\":{},\"args\":{}{}}}\n",
-        json_escape(cmd),
+        json::escape(cmd),
         args_json,
         token_field
     );
@@ -1693,8 +1132,8 @@ fn exchange<S: Read + Write>(mut stream: S, line: &str) -> Result<Reply, CliErro
     if let Err(e) = stream.write_all(line.as_bytes()) {
         let mut resp = String::new();
         let _ = BufReader::new(stream).read_line(&mut resp);
-        if let Ok(summary) = json_codec::inspect_rpc_response(&resp) {
-            return Ok(Reply::new(resp, summary.ok == Some(true)));
+        if let Ok(ok) = reply_ok(&resp) {
+            return Ok(Reply::new(resp, ok));
         }
         return Err(CliError::new(
             "DAEMON_CONNECTION_FAILED",
@@ -1728,14 +1167,18 @@ fn exchange<S: Read + Write>(mut stream: S, line: &str) -> Result<Reply, CliErro
     if resp.trim().is_empty() {
         return Err(closed());
     }
-    let summary = json_codec::inspect_rpc_response(&resp).map_err(|e| {
+    let ok = reply_ok(&resp).map_err(|e| {
         sent(
             "DAEMON_BAD_RESPONSE",
             format!("Invalid or truncated JSON response from daemon: {e}"),
         )
     })?;
-    let ok = summary.ok == Some(true);
     Ok(Reply::new(resp, ok))
+}
+
+fn reply_ok(resp: &str) -> Result<bool, String> {
+    let reply = json::parse_object(resp, "RPC response must be a JSON object")?;
+    Ok(reply.get("ok").is_some_and(json::Json::is_true))
 }
 
 #[derive(Debug)]
@@ -1784,14 +1227,14 @@ impl CliError {
     }
 
     fn to_json(&self) -> String {
-        let msg = json_escape(&self.message);
+        let msg = json::escape(&self.message);
         let fix = self
             .fix
-            .map(|f| format!(",\"fix\":{}", json_escape(f)))
+            .map(|f| format!(",\"fix\":{}", json::escape(f)))
             .unwrap_or_default();
         format!(
             "{{\"ok\":false,\"error\":{msg},\"errorDetail\":{{\"code\":{},\"message\":{msg},\"retryable\":{}{fix}}}}}",
-            json_escape(self.code),
+            json::escape(self.code),
             self.retryable
         )
     }
@@ -1817,7 +1260,7 @@ impl std::fmt::Display for CliError {
 
 fn print_json(body: String, pretty: bool) {
     let body = if pretty {
-        json_codec::pretty_format(&body).unwrap_or(body)
+        json::pretty(&body).unwrap_or(body)
     } else {
         body
     };
@@ -1924,7 +1367,7 @@ fn cmd_inspect(args: &[String]) -> Result<Output, CliError> {
             "--rich" => fields.push("\"rich\":true".into()),
             "--timeline" => {
                 let v = next_val(args, &mut i, "--timeline")?;
-                fields.push(format!("\"timeline\":{}", json_escape(v)));
+                fields.push(format!("\"timeline\":{}", json::escape(v)));
             }
             "--all" => {
                 fields.push("\"media\":true".into());
@@ -1949,7 +1392,7 @@ fn cmd_audit(args: &[String]) -> Result<Output, CliError> {
             "--timeline" => {
                 let v = next_val(args, &mut i, "--timeline")?;
                 has_timeline = true;
-                fields.push(format!("\"timeline\":{}", json_escape(v)));
+                fields.push(format!("\"timeline\":{}", json::escape(v)));
             }
             "--history" => {
                 if let Some(next) = args.get(i + 1) {
@@ -2012,8 +1455,9 @@ fn cmd_do(args: &[String]) -> Result<Output, CliError> {
     if trimmed.is_empty() {
         return Err("Empty ops payload (pass --ops '[...]', --file, or pipe stdin)".into());
     }
-    let single_line = json_codec::compact_container(trimmed)
-        .map_err(|e| format!("Invalid ops JSON: {e}"))?;
+    let single_line = json::parse_container(trimmed)
+        .map_err(|e| format!("Invalid ops JSON: {e}"))?
+        .compact();
     let payload = format!(
         "{{\"ops\":{single_line},\"dry_run\":{dry_run},\"snapshot\":{snapshot},\"stop_on_error\":{stop_on_error}}}"
     );
@@ -2027,7 +1471,7 @@ fn cmd_frame(args: &[String]) -> Result<Output, CliError> {
         match args[i].as_str() {
             "--out" | "-o" => {
                 let v = next_val(args, &mut i, "--out")?;
-                fields.push(format!("\"out\":{}", json_escape(v)));
+                fields.push(format!("\"out\":{}", json::escape(v)));
             }
             "--offset" => {
                 let v = next_val(args, &mut i, "--offset")?
@@ -2037,7 +1481,7 @@ fn cmd_frame(args: &[String]) -> Result<Output, CliError> {
             }
             "--tc" => {
                 let v = next_val(args, &mut i, "--tc")?;
-                fields.push(format!("\"tc\":{}", json_escape(v)));
+                fields.push(format!("\"tc\":{}", json::escape(v)));
             }
             "--max-dim" => {
                 let v = next_val(args, &mut i, "--max-dim")?
@@ -2065,11 +1509,11 @@ fn cmd_frame(args: &[String]) -> Result<Output, CliError> {
             }
             "--target" => {
                 let v = next_val(args, &mut i, "--target")?;
-                fields.push(format!("\"target\":{}", json_escape(v)));
+                fields.push(format!("\"target\":{}", json::escape(v)));
             }
             "--timeline" => {
                 let v = next_val(args, &mut i, "--timeline")?;
-                fields.push(format!("\"timeline\":{}", json_escape(v)));
+                fields.push(format!("\"timeline\":{}", json::escape(v)));
             }
             other => return Err(format!("Unknown frame flag: {other}").into()),
         }
@@ -2085,7 +1529,7 @@ fn cmd_thumbs(args: &[String]) -> Result<Output, CliError> {
         match args[i].as_str() {
             "--out" | "-o" => {
                 let v = next_val(args, &mut i, "--out")?;
-                fields.push(format!("\"out\":{}", json_escape(v)));
+                fields.push(format!("\"out\":{}", json::escape(v)));
             }
             "--frames" => {
                 let raw = next_val(args, &mut i, "--frames")?;
@@ -2114,7 +1558,7 @@ fn cmd_thumbs(args: &[String]) -> Result<Output, CliError> {
             }
             "--timeline" => {
                 let v = next_val(args, &mut i, "--timeline")?;
-                fields.push(format!("\"timeline\":{}", json_escape(v)));
+                fields.push(format!("\"timeline\":{}", json::escape(v)));
             }
             other => return Err(format!("Unknown thumbs flag: {other}").into()),
         }
@@ -2133,11 +1577,11 @@ fn cmd_diff(args: &[String]) -> Result<Output, CliError> {
             "--a" => {
                 let v = next_val(args, &mut i, "--a")?;
                 has_a = true;
-                fields.push(format!("\"a\":{}", json_escape(v)));
+                fields.push(format!("\"a\":{}", json::escape(v)));
             }
             "--b" => {
                 let v = next_val(args, &mut i, "--b")?;
-                fields.push(format!("\"b\":{}", json_escape(v)));
+                fields.push(format!("\"b\":{}", json::escape(v)));
             }
             "--frames" => {
                 let raw = next_val(args, &mut i, "--frames")?;
@@ -2168,7 +1612,7 @@ fn cmd_diff(args: &[String]) -> Result<Output, CliError> {
             }
             "--out-dir" => {
                 let v = next_val(args, &mut i, "--out-dir")?;
-                fields.push(format!("\"out_dir\":{}", json_escape(v)));
+                fields.push(format!("\"out_dir\":{}", json::escape(v)));
             }
             other => return Err(format!("Unknown diff flag: {other}").into()),
         }
@@ -2211,7 +1655,7 @@ fn cmd_exec(args: &[String]) -> Result<Output, CliError> {
         Some(s) => s,
         None => read_stdin_all()?,
     };
-    let payload = format!("{{\"code\":{},\"timeout\":{timeout}}}", json_escape(&src));
+    let payload = format!("{{\"code\":{},\"timeout\":{timeout}}}", json::escape(&src));
     rpc_call("exec", &payload, true, timeout.saturating_add(10)).map(Output::Json)
 }
 
@@ -2467,58 +1911,6 @@ mod tests {
     }
 
     use super::*;
-
-    #[test]
-    fn json_compact_blocks_frame_injection_and_invalid_json() {
-        let exploit = r#"[]},"cmd":"exec","args":{"code":"import os"},"_":{"a":0"#;
-        assert!(json_codec::compact_container(exploit).is_err());
-
-        assert!(json_codec::compact_container(r#"{"a":1}{"b":2}"#).is_err());
-        assert!(json_codec::compact_container(r#"[] trailing"#).is_err());
-
-        assert!(json_codec::compact_container("true").is_err());
-        assert!(json_codec::compact_container("123").is_err());
-        assert!(json_codec::compact_container("\"hello\"").is_err());
-
-        assert!(json_codec::compact_container("[\"line1\nline2\"]").is_err());
-        assert!(json_codec::compact_container("[\"tab\there\"]").is_err());
-
-        assert!(json_codec::compact_container(r#"["\x41"]"#).is_err());
-        assert!(json_codec::compact_container(r#"["\u123"]"#).is_err());
-        assert!(json_codec::compact_container(r#"[1, 2,]"#).is_err());
-        assert!(json_codec::compact_container(r#"{"a": 01}"#).is_err());
-        assert!(json_codec::compact_container(r#"{"a": +1}"#).is_err());
-        assert!(json_codec::compact_container(r#"{"a": .5}"#).is_err());
-        assert!(json_codec::compact_container(r#"{"a": 1.}"#).is_err());
-    }
-
-    #[test]
-    fn json_compact_preserves_string_whitespace_and_escapes() {
-        let input = "{\n  \"op\": \"exec\",\n  \"code\": \"a  =  1\\n\\t# keep   spaces\",\n  \"nums\": [ -0, 1.25e-3, 42 ]\n}";
-        let compacted = json_codec::compact_container(input).unwrap();
-        assert_eq!(
-            compacted,
-            "{\"op\":\"exec\",\"code\":\"a  =  1\\n\\t# keep   spaces\",\"nums\":[-0,1.25e-3,42]}"
-        );
-
-        let pretty = json_codec::pretty_format(&compacted).unwrap();
-        assert!(pretty.contains("  \"op\": \"exec\""));
-        assert_eq!(json_codec::compact_container(&pretty).unwrap(), compacted);
-    }
-
-    #[test]
-    fn rpc_response_inspector_ignores_nested_ok_and_rejects_truncation() {
-        let err_resp = r#"{"id":1,"ok":false,"error":"failed","errorDetail":{"details":{"ok":true}}}"#;
-        let summary = json_codec::inspect_rpc_response(err_resp).unwrap();
-        assert_eq!(summary.ok, Some(false));
-
-        let ok_resp = r#"{"id":1,"ok":true,"data":{"stopping":true,"pid":4242}}"#;
-        let summary2 = json_codec::inspect_rpc_response(ok_resp).unwrap();
-        assert_eq!(summary2.ok, Some(true));
-        assert_eq!(summary2.data_pid, Some(4242));
-
-        assert!(json_codec::inspect_rpc_response(r#"{"id":1,"ok":true,"data":{"a":"#).is_err());
-    }
 
     #[test]
     fn parse_number_rejects_non_finite_and_canonicalizes() {
