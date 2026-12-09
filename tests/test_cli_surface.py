@@ -5,6 +5,7 @@ import os
 import re
 import statistics
 import sys
+import tempfile
 import textwrap
 import time
 
@@ -105,6 +106,22 @@ def test_frame_thumbs_and_exec_timeout_recycle():
         assert pid2 != pid1, f"Daemon must recycle after exec timeout inside do ({pid1} == {pid2})"
         assert s.exec("result = pm.save_calls") == 0, "save_project ran after the timed-out exec"
         assert run_cli(["daemon", "stop"], s.env)[0].returncode == 0
+
+
+def test_audit_history_reads_rotated_archives():
+    with tempfile.TemporaryDirectory() as d:
+        log = os.path.join(d, "audit.jsonl")
+        for suffix, seqs in (("", (7, 8)), (".1", (4, 5, 6)), (".2", (1, 2, 3))):
+            with open(log + suffix, "w", encoding="utf-8") as fh:
+                fh.writelines(json.dumps({"seq": n}) + "\n" for n in seqs)
+        env = {**os.environ, "SERVAL_AUDIT_LOG": log}
+        p, _ = run_cli(["audit", "--history", "5"], env)
+        assert p.returncode == 0, p.stdout + p.stderr
+        data = json.loads(p.stdout)["data"]
+        assert data["path"] == log and data["count"] == 5, data
+        assert [e["seq"] for e in data["entries"]] == [4, 5, 6, 7, 8], data
+        p, _ = run_cli(["audit", "--history", "50"], env)
+        assert [e["seq"] for e in json.loads(p.stdout)["data"]["entries"]] == list(range(1, 9))
 
 
 def test_pretty_output():
