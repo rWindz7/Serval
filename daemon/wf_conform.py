@@ -526,12 +526,12 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
             "dryRun": True,
             "timeline": safe(tl.GetName),
             "wouldConform": len(planned),
-            "skipped": len(skipped),
-            "errors": len(failed),
+            "skippedCount": len(skipped),
+            "failedCount": len(failed),
             "transitionsBefore": transitions_before,
             "plan": planned,
-            "skippedItems": skipped,
-            "errorItems": failed,
+            "skipped": skipped,
+            "failed": failed,
         }
 
     transitions_after = _count_transitions(tl)
@@ -588,7 +588,7 @@ def op_finalize_takes(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> D
             if color_after:
                 safe(lambda x=it: x.SetClipColor(str(color_after)))
         else:
-            failed.append({"id": safe(it.GetUniqueId), "name": safe(it.GetName)})
+            failed.append({"id": safe(it.GetUniqueId), "name": safe(it.GetName), "error": "FinalizeTake returned False"})
 
     restored_groups = 0
     if restore_groups:
@@ -606,6 +606,7 @@ def op_finalize_takes(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> D
         "dryRun": False,
         "timeline": safe(tl.GetName),
         "finalized": finalized,
+        "failedCount": len(failed),
         "failed": failed,
         "restoredLinkGroups": restored_groups,
     }

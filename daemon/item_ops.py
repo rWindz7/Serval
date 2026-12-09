@@ -197,7 +197,7 @@ def op_set_clip_color(resolve: Any, spec: Dict[str, Any]) -> Any:
         updated = 0
         skipped_generators = 0
         missing: List[str] = []
-        failed_ids: List[str] = []
+        failed_rows: List[Dict[str, Any]] = []
         for cid, color in mapping.items():
             it = id_to_item.get(str(cid))
             if it is None:
@@ -209,17 +209,18 @@ def op_set_clip_color(resolve: Any, spec: Dict[str, Any]) -> Any:
             if bool(it.SetClipColor(str(color))):
                 updated += 1
             else:
-                failed_ids.append(str(cid))
+                failed_rows.append({"id": str(cid), "error": "SetClipColor returned False"})
         out_col: Dict[str, Any] = {
-            "ok": not missing and not failed_ids,
+            "ok": not missing and not failed_rows,
             "updated": updated,
             "total": len(mapping),
             "skippedGenerators": skipped_generators,
         }
         if missing:
             out_col["missing"] = missing
-        if failed_ids:
-            out_col["failed"] = failed_ids
+        if failed_rows:
+            out_col["failedCount"] = len(failed_rows)
+            out_col["failed"] = failed_rows
         if skipped_generators:
             out_col["note"] = "DaVinci Resolve generators (e.g. Solid Color, Text) do not support SetClipColor and were skipped."
         return out_col

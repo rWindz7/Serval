@@ -173,7 +173,8 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
             "dryRun": True,
             "timeline": safe(tl.GetName),
             "wouldAppend": len(plan),
-            "skipped": len(skipped),
+            "skippedCount": len(skipped),
+            "skipped": skipped,
             "collisions": collisions,
             "plan": plan[:100],
         }
@@ -201,7 +202,8 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
         "dryRun": False,
         "timeline": safe(tl.GetName),
         "appended": len(appended_report),
-        "skipped": len(skipped),
+        "skippedCount": len(skipped),
+        "skipped": skipped,
         "items": appended_report[:100],
     }
 
@@ -433,11 +435,13 @@ def op_decompose_compound(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) 
                 already_decomposed.update(linked_uids)
         results.append({"id": uid, "name": name, "ok": ok})
 
+    failed = [{"id": r["id"], "name": r["name"], "error": "DecomposeInPlace returned False"} for r in results if not r["ok"]]
     return {
         "dryRun": False,
         "timeline": safe(tl.GetName),
-        "decomposed": sum(1 for r in results if r["ok"]),
-        "failed": sum(1 for r in results if not r["ok"]),
+        "decomposed": len(results) - len(failed),
+        "failedCount": len(failed),
+        "failed": failed,
         "results": results,
         **skipped_report,
     }

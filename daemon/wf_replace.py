@@ -177,10 +177,16 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
     snap_after = _video_track_snapshot(cur_tl) if cur_tl is not None else {}
     drifts = _snapshot_drifts(snap_before, snap_after)
 
+    failed = [
+        {"mediaId": r["mediaId"], "name": r["name"], "newPath": r["newPath"], "error": "ReplaceClip returned False"}
+        for r in results
+        if not r["ok"]
+    ]
     return {
         "dryRun": False,
-        "replaced": sum(1 for r in results if r["ok"]),
-        "failed": sum(1 for r in results if not r["ok"]),
+        "replaced": len(results) - len(failed),
+        "failedCount": len(failed),
+        "failed": failed,
         "results": results,
         "videoTrackDrifts": drifts,
     }

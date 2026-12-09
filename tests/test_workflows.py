@@ -189,7 +189,7 @@ result = {'cur': project.GetCurrentTimeline().GetName(), 'secV1': len(sec.GetIte
             {"mediaName": "A001_RAW.MOV", "trackIndex": 1, "recordFrame": 87100, "startFrame": 0, "endFrame": 48, "mediaType": 1},
             {"mediaName": "A001_RAW.MOV", "trackIndex": 1, "startFrame": 48, "endFrame": 96, "mediaType": 1},
         ]})
-        assert ga["skipped"] == 1 and ga["appended"] == 2 and ga["items"][1]["start"] == ga["items"][0]["end"] == 87148
+        assert ga["skippedCount"] == 1 and ga["appended"] == 2 and ga["items"][1]["start"] == ga["items"][0]["end"] == 87148
 
 
 def test_bins_render_and_timeline_roundtrip():
@@ -256,7 +256,7 @@ def test_bins_render_and_timeline_roundtrip():
         assert tr_r["start"] is True and tr_r["end"] is True and tr_r["startAfter"] == 86850 and tr_r["endAfter"] == 86950
         assert r21["data"]["results"][1]["result"]["verified"] is True
         dec_r = r21["data"]["results"][2]["result"]
-        assert dec_r["decomposed"] == 1 and dec_r["failed"] == 0
+        assert dec_r["decomposed"] == 1 and dec_r["failedCount"] == 0 and dec_r["failed"] == []
         assert dec_r["results"][0] == {"id": "v2-comp", "name": "Compound_01", "ok": True}
         assert len(dec_r["skippedNonCompounds"]) == 1 and dec_r["skippedNonCompounds"][0]["id"] == "v1-0"
         assert r21["data"]["results"][3]["result"]["timeline"] == "Reimported"
@@ -285,6 +285,54 @@ def test_batch_render_ranges_restores_current_timeline():
         assert len(rn["queuedJobIds"]) == 2 and rn["started"] is True and rn["timelineRestored"] is True, rn
         chk = s.exec("result = {'cur': project.GetCurrentTimeline().GetName(), 'jobs': project.render_job_timelines, 'start': project.start_render_timelines}")
         assert chk == {"cur": "Main Cut", "jobs": ["Secondary Cut", "Secondary Cut"], "start": ["Main Cut"]}, chk
+
+
+def _assert_report_types(res, *, failed, skipped):
+    for key, count in (("failed", failed), ("skipped", skipped)):
+        if count is None:
+            continue
+        rows = res[key]
+        assert isinstance(rows, list) and res[f"{key}Count"] == len(rows) == count, (key, res)
+        assert all(isinstance(r, dict) and (r.get("error") or r.get("reason")) for r in rows), (key, res)
+    assert not {"errors", "errorItems", "skippedItems"} & set(res), res
+
+
+def test_workflow_failed_skipped_types():
+    with Serval() as s:
+        conform = {"op": "add_take_conform", "mappings": [
+            "bad",
+            {"target": "V1:0", "newMediaName": "A004_LATE_RAW.MOV"},
+            {"target": "V2:0", "newMediaName": "Title_Old.png"},
+        ]}
+        _assert_report_types(s.op(conform, "--dry-run"), failed=1, skipped=1)
+        _assert_report_types(s.op(conform), failed=2, skipped=1)
+
+        append = {"op": "batch_append", "skipExistingStarts": True, "checkCollisions": False, "clips": [
+            {"mediaName": "A001_RAW.MOV", "trackIndex": 1, "recordFrame": 86400, "startFrame": 0, "endFrame": 48, "mediaType": 1},
+            {"mediaName": "A001_RAW.MOV", "trackIndex": 1, "recordFrame": 90000, "startFrame": 0, "endFrame": 48, "mediaType": 1},
+        ]}
+        _assert_report_types(s.op(append, "--dry-run"), failed=None, skipped=1)
+        _assert_report_types(s.op(append), failed=None, skipped=1)
+
+        new_rev = s.path("A002_REV_NEW.mov")
+        with open(new_rev, "wb") as fh:
+            fh.write(b"new")
+        s.exec("mpi = [c for c in mp.GetRootFolder().GetClipList() if c.GetName() == 'A002_REV.mov'][0]\nmpi.ReplaceClipPreserveSubClip = lambda p: False")
+        rep = s.op({"op": "replace_clip_safe", "checkFfprobe": False, "replacements": [{"mediaName": "A002_REV.mov", "newPath": new_rev}]})
+        _assert_report_types(rep, failed=1, skipped=None)
+        assert rep["failed"][0]["mediaId"] == "mpi-rev-0003" and rep["replaced"] == 0, rep
+
+        s.exec("comp = [i for i in timeline.GetItemListInTrack('video', 2) if i.GetUniqueId() == 'v2-comp'][0]\ncomp.DecomposeInPlace = lambda linked=False: False")
+        dec = s.op({"op": "decompose_compound", "target": {"ids": ["v2-comp"]}})
+        _assert_report_types(dec, failed=1, skipped=None)
+        assert dec["failed"][0]["id"] == "v2-comp" and dec["decomposed"] == 0, dec
+
+        fin = s.op({"op": "finalize_takes"})
+        _assert_report_types(fin, failed=0, skipped=None)
+
+        col = s.op({"op": "set_clip_color", "mapping": {"tr-0": "Blue", "v1-0": "Blue"}})
+        _assert_report_types(col, failed=1, skipped=None)
+        assert col["failed"][0]["id"] == "tr-0", col
 
 
 def test_eager_multi_item_ops():
