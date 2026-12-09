@@ -2402,10 +2402,42 @@ mod tests {
             .expect("skills/serval/SKILL.md must exist");
         assert!(
             meta.file_type().is_file(),
-            "skills/serval/SKILL.md must be a regular file, not a symlink"
+            "skills/serval/SKILL.md must be a regular file, not a symlink (Codex plugin cache validation rejects symlinks)"
         );
         let a = fs::read(&root_skill).unwrap();
         let b = fs::read(&plugin_skill).unwrap();
         assert_eq!(a, b, "SKILL.md and skills/serval/SKILL.md must be byte-identical");
+    }
+
+    #[test]
+    fn cargo_manifest_declares_no_dependencies() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+        let mut in_deps = false;
+        let mut offending = Vec::new();
+        for raw in manifest.lines() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.starts_with('[') {
+                let table = line.trim_matches(|c| c == '[' || c == ']');
+                let parts: Vec<&str> = table.split('.').collect();
+                let names_deps = parts.iter().any(|p| p.ends_with("dependencies"));
+                in_deps = names_deps && parts.last().map_or(false, |p| p.ends_with("dependencies"));
+                if names_deps && !in_deps {
+                    offending.push(line.to_string());
+                }
+            } else if in_deps && !line.is_empty() {
+                offending.push(line.to_string());
+            }
+        }
+        assert!(
+            offending.is_empty(),
+            "serval ships with zero crate dependencies. Remove from Cargo.toml: {offending:?}"
+        );
+        let lock = fs::read_to_string(root.join("Cargo.lock")).unwrap();
+        assert_eq!(
+            lock.matches("[[package]]").count(),
+            1,
+            "Cargo.lock must list only serval itself (zero crate dependencies)"
+        );
     }
 }

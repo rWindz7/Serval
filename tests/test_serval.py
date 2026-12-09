@@ -745,7 +745,7 @@ def test_skill_sync_and_tc_math():
     root_skill = os.path.join(ROOT, "SKILL.md")
     pkg_skill = os.path.join(ROOT, "skills", "serval", "SKILL.md")
     assert os.path.isfile(root_skill) and os.path.isfile(pkg_skill)
-    assert not os.path.islink(pkg_skill), "skills/serval/SKILL.md must be a regular file, not a symlink"
+    assert not os.path.islink(pkg_skill), "skills/serval/SKILL.md must be a regular file, not a symlink (Codex plugin cache validation rejects symlinks)"
     with open(root_skill, "rb") as f1, open(pkg_skill, "rb") as f2:
         assert f1.read() == f2.read(), "SKILL.md and skills/serval/SKILL.md must be byte-identical"
 
@@ -760,6 +760,36 @@ def test_skill_sync_and_tc_math():
     assert wf_mod._tc_to_frames("01:00:00;00", 59.94) == 215784
     assert ops_mod._tc_to_frames("01:00:00:00", 29.97) == 108000
     print("[PASS] SKILL.md byte-equality + regular file + drop-frame TC math")
+
+
+def test_daemon_stdlib_only():
+    import ast
+
+    stdlib = getattr(sys, "stdlib_module_names", None)
+    if stdlib is None:
+        print("[SKIP] daemon stdlib-only check needs Python 3.10+")
+        return
+    daemon_dir = os.path.join(ROOT, "daemon")
+    local = {n[:-3] for n in os.listdir(daemon_dir) if n.endswith(".py")}
+    allowed = set(stdlib) | local | {"DaVinciResolveScript"}
+    bad = []
+    for name in sorted(local):
+        path = os.path.join(daemon_dir, name + ".py")
+        with open(path, encoding="utf-8") as fh:
+            tree = ast.parse(fh.read(), path)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                mods = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                mods = [node.module or ""]
+            else:
+                continue
+            bad += [f"daemon/{name}.py:{node.lineno} imports {m}" for m in mods if m.split(".")[0] not in allowed]
+    assert not bad, (
+        "The daemon runs inside Resolve's bundled ResolvePython, which has no third-party packages. "
+        "Use the standard library only: " + "; ".join(bad)
+    )
+    print("[PASS] daemon imports are stdlib-only")
 
 
 def test_wedged_and_stale_handles():
@@ -816,6 +846,7 @@ def test_wedged_and_stale_handles():
 def main():
     assert os.path.isfile(BIN), f"Binary not built: {BIN}"
     test_skill_sync_and_tc_math()
+    test_daemon_stdlib_only()
     test_wedged_and_stale_handles()
 
     with tempfile.TemporaryDirectory(prefix="serval-test-") as tmp:
