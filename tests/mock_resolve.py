@@ -1,0 +1,595 @@
+import os
+
+_STILL_TYPES = {"Still", "静帧", "静止画", "Standbild", "Image fixe", "Imagen fija"}
+_COMPOUND_TYPES = {"Compound", "Compound Clip", "复合", "复合片段", "複合", "複合クリップ"}
+
+class MockGraph:
+    def __init__(self):
+        self.luts = {}
+        self.labels = {}
+        self.enabled = {1: True}
+        self.drx = []
+        self.reset_count = 0
+
+    def GetNumNodes(self): return 2
+    def SetLUT(self, idx, path): self.luts[idx] = path; return True
+    def GetLUT(self, idx): return self.luts.get(idx, "")
+    def SetNodeLabel(self, idx, label): self.labels[idx] = label; return True
+    def GetNodeLabel(self, idx): return self.labels.get(idx, "")
+    def SetNodeEnabled(self, idx, en): self.enabled[idx] = bool(en); return True
+    def GetNodeEnabled(self, idx): return self.enabled.get(idx, True)
+    def ApplyGradeFromDRX(self, path, mode): self.drx.append((path, mode)); return True
+    def ResetAllGrades(self): self.reset_count += 1; return True
+
+class MockMediaPoolItem:
+    def __init__(self, uid, name, file_path, clip_type="Video", fps="24", res="1920x1080",
+                 start_tc="01:00:00:00", frames="240", usage="1", online_status=None):
+        self._uid = uid
+        self._name = name
+        self._props = {
+            "File Path": file_path,
+            "Type": clip_type,
+            "FPS": fps,
+            "Frames": frames,
+            "Resolution": res,
+            "Start TC": start_tc,
+            "Duration": "00:00:10:00",
+            "Usage": usage,
+            "Input Color Space": "Rec.709 (Scene)",
+            "IDT": "",
+        }
+        if online_status is not None:
+            self._props["Online Status"] = online_status
+        self.replace_calls = []
+
+    def GetUniqueId(self): return self._uid
+    def GetName(self): return self._name
+    def GetClipProperty(self, k=None):
+        if k is None:
+            return dict(self._props)
+        return self._props.get(k, "")
+    def SetClipProperty(self, k, v):
+        if v == "DJI D-Gamut/DJI D-Log":
+            return False
+        self._props[k] = v
+        return True
+    def ReplaceClip(self, path):
+        self.replace_calls.append(("replace", path))
+        self._props["File Path"] = path
+        return True
+    def ReplaceClipPreserveSubClip(self, path):
+        self.replace_calls.append(("preserve", path))
+        self._props["File Path"] = path
+        return True
+
+class MockItem:
+    def __init__(self, uid, name, start, end, track_type="video", track_index=1, mpi=None,
+                 left_offset=10, src_start=10, src_end=130, speed=100.0):
+        self._uid = uid
+        self._name = name
+        self._start = start
+        self._end = end
+        self._tt = track_type
+        self._ti = track_index
+        self._mpi = mpi
+        self._left = left_offset
+        self._right = 0
+        self._src_start = src_start
+        self._src_end = src_end
+        self._enabled = True
+        self._color = "Blue"
+        self._speed = {"Percentage": speed}
+        self._fades = {"FadeIn": 0, "FadeOut": 0}
+        self._props = {"ZoomX": 1.0, "ZoomY": 1.0, "Pan": 0.0, "Tilt": 0.0, "Opacity": 100.0}
+        self._graph = None if (track_type == "transition" or mpi is None) else MockGraph()
+        self._transitions = []
+        self._effects = []
+        self._markers = {}
+        self._cdl = {}
+        self._auto_color = 0
+        self._linked = []
+        self._takes = []
+        self._selected_take = 0
+        self._invalidated = False
+        self._decomposed = None
+
+    def _check_valid(self):
+        if self._invalidated:
+            raise RuntimeError(f"TimelineItem handle {self._uid} was invalidated by DecomposeInPlace")
+
+    def GetUniqueId(self):
+        self._check_valid()
+        return self._uid
+    def GetName(self):
+        self._check_valid()
+        return self._name
+    def SetName(self, n):
+        self._check_valid()
+        if self._tt == "transition":
+            return False
+        self._name = n
+        return True
+    def GetType(self):
+        self._check_valid()
+        return self._tt
+    def GetMediaPoolItem(self):
+        self._check_valid()
+        return self._mpi
+    def GetStart(self): return self._start
+    def GetEnd(self): return self._end
+    def GetDuration(self): return self._end - self._start
+    def GetLeftOffset(self): return self._left
+    def GetRightOffset(self): return self._right
+    def GetSourceStartFrame(self): return self._src_start
+    def GetSourceEndFrame(self): return self._src_end
+    def GetClipEnabled(self): return self._enabled
+    def SetClipEnabled(self, v):
+        if self._tt == "transition":
+            return False
+        self._enabled = bool(v)
+        return True
+    def GetClipColor(self): return self._color
+    def SetClipColor(self, c):
+        if self._tt == "transition":
+            return False
+        self._color = c
+        return True
+    def SetLeftOffset(self, o, sf=False, lk=True):
+        # Target handle offset (matches Resolve 21.2.1 semantics, not relative delta)
+        self._left = int(o)
+        return True
+    def SetRightOffset(self, o, sf=False, lk=True):
+        self._right = int(o)
+        return True
+    def SetStart(self, s, sf=False, lk=True):
+        ns = int(s)
+        if ns >= self._end:
+            return False
+        self._start = ns
+        return True
+    def SetEnd(self, e, sf=False, lk=True):
+        ne = int(e)
+        if ne <= self._start:
+            return False
+        self._end = ne
+        return True
+    def DecomposeInPlace(self, linked=False):
+        self._check_valid()
+        if self._mpi is None or self._mpi.GetClipProperty("Type") not in _COMPOUND_TYPES:
+            return False
+        self._decomposed = (True, bool(linked))
+        self._invalidated = True
+        if linked:
+            for lk in list(self._linked):
+                lk._decomposed = (True, True)
+                lk._invalidated = True
+        return True
+    def SetPosition(self, pos, lk=True, sf=False):
+        if "startFrame" in pos:
+            d = self._end - self._start
+            self._start = int(pos["startFrame"])
+            self._end = self._start + d
+        if "trackIndex" in pos:
+            self._ti = int(pos["trackIndex"])
+        return True
+    def SetSpeed(self, opts):
+        if self._tt == "transition":
+            return False
+        self._speed = dict(opts)
+        return True
+    def GetSpeed(self): return self._speed
+    def SetFades(self, f):
+        if self._tt == "transition":
+            return False
+        self._fades.update(f)
+        return True
+    def GetFades(self): return self._fades
+    def AddTransition(self, opts):
+        tr = MockItem(f"tr-{len(self._transitions)+1}", opts.get("type", "Cross Dissolve"), self._end - 6, self._end + 6, "transition", self._ti, mpi=None)
+        self._transitions.append((opts, tr))
+        return tr
+    def AddEffect(self, cat, eid):
+        self._effects.append((cat, eid))
+        return object()
+    def SetProperties(self, p):
+        if self._tt == "transition":
+            return False
+        self._props.update(p)
+        return True
+    def GetProperties(self): return dict(self._props)
+    def AddMarker(self, frame, color, name, note, dur, custom=None):
+        if self._tt == "transition":
+            return False
+        self._markers[frame] = {"color": color, "name": name, "note": note, "duration": dur}
+        return True
+    def DeleteMarkerAtFrame(self, frame):
+        if self._tt == "transition":
+            return False
+        return self._markers.pop(frame, None) is not None
+    def GetNodeGraph(self, layer=None): return self._graph
+    def SetCDL(self, cdl):
+        if self._tt == "transition":
+            return False
+        self._cdl = dict(cdl)
+        return True
+    def ApplyAutoColor(self):
+        if self._tt == "transition":
+            return False
+        self._auto_color += 1
+        self._auto_color_page = _INSTANCE.GetCurrentPage()
+        return self._auto_color_page == "color"
+    def RippleDeleteSilence(self, opts=None):
+        return self._tt != "transition"
+    def GetLinkedItems(self): return list(self._linked)
+    def AddTake(self, mpi, start_frame=None, end_frame=None):
+        if self._tt == "transition":
+            return False
+        is_still = mpi.GetClipProperty("Type") in _STILL_TYPES
+        pct = float(self._speed.get("Percentage", 100.0))
+        if not is_still and abs(pct - 100.0) > 1e-3:
+            # Real Resolve refuses AddTake on retimed clips!
+            return False
+        if is_still and (start_frame is None or end_frame is None):
+            self._end = self._start + 250
+        if not self._takes:
+            self._takes.append((self._mpi, self._left, self._left + self.GetDuration()))
+        self._takes.append((mpi, start_frame, end_frame))
+        return True
+    def GetTakesCount(self): return len(self._takes)
+    def GetSelectedTakeIndex(self): return self._selected_take
+    def SelectTakeByIndex(self, idx):
+        if idx < 1 or idx > len(self._takes):
+            return False
+        self._selected_take = idx
+        mpi, sf, _ef = self._takes[idx - 1]
+        self._mpi = mpi
+        self._name = mpi.GetName()
+        self._color = ""
+        if mpi.GetClipProperty("Type") in _STILL_TYPES:
+            self._start += 1
+            self._end = self._start + 1
+        return True
+    def FinalizeTake(self):
+        if not self._takes:
+            return False
+        self._takes = []
+        self._selected_take = 0
+        return True
+    def ExportFrame(self, offset, opts=None):
+        fp = opts["filePath"]
+        with open(fp, "wb") as fh:
+            fh.write(b"FAKEJPG_CLIP")
+        return {"success": True, "width": 640, "height": 360}
+
+class MockTimeline:
+    def __init__(self, name="Main Cut", mpis=None, proj=None, empty=False):
+        self._name = name
+        self._uid = f"tl-{name}"
+        self._proj = proj
+        self._tc = "01:00:02:00"
+        self._markers = {48: {"color": "Green", "name": "Intro"}}
+        mpis = mpis or {}
+        if empty:
+            self._tracks = {"video": {1: []}, "audio": {1: []}, "subtitle": {}}
+        else:
+            v1_0 = MockItem("v1-0", "A001_PROXY.mov", 86400, 86520, "video", 1, mpi=mpis.get("proxy"), left_offset=24, src_start=24, src_end=144)
+            v1_tr = MockItem("tr-0", "Cross Dissolve", 86514, 86526, "transition", 1, mpi=None)
+            v1_1 = MockItem("v1-1", "A002_REV.mov", 86520, 86640, "video", 1, mpi=mpis.get("rev"), left_offset=0, src_start=200, src_end=80, speed=150.0)
+            v1_2 = MockItem("v1-2", "VFX: Shot 01", 86640, 86760, "video", 1, mpi=mpis.get("vfx_seq"), left_offset=0, src_start=0, src_end=120, speed=100.0)
+            v1_gen = MockItem("v1-gen", "Solid Color", 86760, 86800, "generator", 1, mpi=None)
+            v2_still = MockItem("v2-0", "Title_Old.png", 86400, 86800, "video", 2, mpi=mpis.get("still_old"), left_offset=0, src_start=0, src_end=400, speed=0.0)
+            v2_comp = MockItem("v2-comp", "Compound_01", 86800, 86900, "video", 2, mpi=mpis.get("compound"), left_offset=0, src_start=0, src_end=100)
+            v2_freeze = MockItem("v2-frz", "Freeze_Clip.mov", 86900, 86950, "video", 2, mpi=mpis.get("raw"), left_offset=0, src_start=0, src_end=50, speed=0.0)
+            v2_neg = MockItem("v2-neg", "NegSpeed_Clip.mov", 86950, 87000, "video", 2, mpi=mpis.get("raw"), left_offset=0, src_start=0, src_end=50, speed=-50.0)
+            v3_50p = MockItem("v3-50p", "A003_50P_PROXY.mov", 86400, 86460, "video", 3, mpi=mpis.get("proxy_50p"), left_offset=12, src_start=24, src_end=144)
+            a1_0 = MockItem("a1-0", "A001_PROXY.mov", 86400, 86520, "audio", 1, mpi=mpis.get("proxy"), left_offset=24)
+            a1_comp = MockItem("a1-comp", "Compound_01", 86800, 86900, "audio", 1, mpi=mpis.get("compound"), left_offset=0)
+            v1_0._linked = [a1_0]
+            a1_0._linked = [v1_0]
+            v2_comp._linked = [a1_comp]
+            a1_comp._linked = [v2_comp]
+            self._tracks = {
+                "video": {
+                    1: [v1_0, v1_tr, v1_1, v1_2, v1_gen],
+                    2: [v2_still, v2_comp, v2_freeze, v2_neg],
+                    3: [v3_50p],
+                },
+                "audio": {1: [a1_0, a1_comp]},
+                "subtitle": {},
+            }
+        self._track_names = {
+            "video": {1: "Video 1", 2: "Video 2", 3: "Video 3"},
+            "audio": {1: "Audio 1"},
+            "subtitle": {},
+        }
+        self._track_enabled = {"video": {1: True, 2: True, 3: True}, "audio": {1: True}, "subtitle": {}}
+        self._track_locked = {"video": {1: False, 2: False, 3: False}, "audio": {1: False}, "subtitle": {}}
+        self._track_subtypes = {1: "mono"}
+        self.moved_groups = []
+        self.duplicates = []
+        self.gaps_deleted = 0
+        self.link_calls = []
+        self.exports = []
+        self.deleted_clips = []
+
+    def GetUniqueId(self): return self._uid
+    def GetName(self): return self._name
+    def GetStartFrame(self): return 86400
+    def GetEndFrame(self): return 87000
+    def GetCurrentTimecode(self): return self._tc
+    def SetCurrentTimecode(self, tc): self._tc = tc; return True
+    def GetSetting(self, k):
+        return {"timelineFrameRate": "24", "timelineResolutionWidth": "1920", "timelineResolutionHeight": "1080"}.get(k)
+    def GetSettings(self):
+        return {"timelineFrameRate": "24", "timelineResolutionWidth": "1920", "timelineResolutionHeight": "1080"}
+    def GetTrackCount(self, tt): return len(self._tracks.get(tt, {}))
+    def GetTrackName(self, tt, idx): return self._track_names.get(tt, {}).get(idx, f"{tt.title()} {idx}")
+    def SetTrackName(self, tt, idx, name):
+        if idx not in self._tracks.get(tt, {}):
+            return False
+        self._track_names.setdefault(tt, {})[idx] = name
+        return True
+    def GetIsTrackEnabled(self, tt, idx): return self._track_enabled.get(tt, {}).get(idx, True)
+    def SetTrackEnable(self, tt, idx, en):
+        if idx not in self._tracks.get(tt, {}):
+            return False
+        self._track_enabled.setdefault(tt, {})[idx] = bool(en)
+        return True
+    def GetIsTrackLocked(self, tt, idx): return self._track_locked.get(tt, {}).get(idx, False)
+    def SetTrackLock(self, tt, idx, lk):
+        if idx not in self._tracks.get(tt, {}):
+            return False
+        self._track_locked.setdefault(tt, {})[idx] = bool(lk)
+        return True
+    def GetTrackSubType(self, tt, idx): return self._track_subtypes.get(idx, "stereo") if tt == "audio" else ""
+    def GetItemListInTrack(self, tt, idx): return list(self._tracks.get(tt, {}).get(idx, []))
+    def GetCurrentVideoItem(self): return self._tracks["video"][1][0] if self._tracks["video"].get(1) else None
+    def GetSelectedClips(self): return [self._tracks["video"][1][2]] if len(self._tracks["video"].get(1, [])) > 2 else []
+    def GetMarkers(self): return dict(self._markers)
+    def AddMarker(self, frame, color, name, note, dur, custom=None):
+        self._markers[frame] = {"color": color, "name": name, "note": note, "duration": dur}
+        return True
+    def DeleteMarkerAtFrame(self, frame):
+        return self._markers.pop(frame, None) is not None
+    def DeleteGaps(self): self.gaps_deleted += 1; return True
+    def DeleteClips(self, items, ripple=False):
+        self.deleted_clips.extend([it.GetUniqueId() for it in items])
+        return True
+    def MoveItems(self, items, pos, lk=True, sf=False):
+        self.moved_groups.append(([it.GetUniqueId() for it in items], dict(pos), bool(lk), bool(sf)))
+        return True
+    def SetClipsLinked(self, items, linked):
+        self.link_calls.append(([it.GetUniqueId() for it in items], bool(linked)))
+        if not linked:
+            for it in items:
+                it._linked = []
+        else:
+            for it in items:
+                it._linked = [x for x in items if x is not it]
+        return True
+    def AddTrack(self, tt, sub=None):
+        d = self._tracks.setdefault(tt, {})
+        new_idx = len(d) + 1
+        d[new_idx] = []
+        self._track_names.setdefault(tt, {})[new_idx] = f"{tt.title()} {new_idx}"
+        self._track_enabled.setdefault(tt, {})[new_idx] = True
+        self._track_locked.setdefault(tt, {})[new_idx] = False
+        if tt == "audio":
+            self._track_subtypes[new_idx] = sub or "stereo"
+        return True
+    def DuplicateTimeline(self, name):
+        if self._proj is not None and any(t.GetName() == name for t in self._proj._timelines):
+            return None  # Real Resolve rejects duplicate timeline names!
+        dup = MockTimeline(name, proj=self._proj, empty=True)
+        self.duplicates.append(dup)
+        if self._proj is not None:
+            self._proj._timelines.append(dup)
+            self._proj._current = dup
+        return dup
+    def Export(self, path, etype, esub):
+        with open(path, "w") as fh:
+            fh.write(f"EXPORT:{self._name}:{etype}:{esub}")
+        self.exports.append((path, etype, esub))
+        return True
+    def ExportFrame(self, offset, opts=None):
+        fp = opts["filePath"]
+        with open(fp, "wb") as fh:
+            fh.write(f"FAKEJPG:{offset}:{opts.get('maxDimension')}:{opts.get('roiX')}".encode())
+        return {"success": True, "width": opts.get("maxDimension") or 1920, "height": 720}
+    def ExportThumbnails(self, frames, opts=None):
+        fp = opts["filePath"]
+        with open(fp, "wb") as fh:
+            fh.write(f"FAKESHEET:{frames}".encode())
+        return {"success": True, "width": 1280, "height": 720, "columns": 2, "rows": 2, "cellWidth": 640, "cellHeight": 360}
+
+class MockFolder:
+    def __init__(self, name="Master", clips=None, subs=None):
+        self._name = name
+        self._clips = list(clips or [])
+        self._subs = list(subs or [])
+    def GetName(self): return self._name
+    def SetName(self, name): self._name = name; return True
+    def GetClipList(self): return list(self._clips)
+    def GetSubFolderList(self): return list(self._subs)
+
+class MockMediaPool:
+    def __init__(self, proj, mpis):
+        self._proj = proj
+        self._all_folders = []
+        self._root = MockFolder("Master", clips=list(mpis.values()))
+        self._all_folders.append(self._root)
+        self._current_folder = self._root
+        self.last_import = None
+        self.last_import_media = None
+    def GetRootFolder(self): return self._root
+    def GetCurrentFolder(self): return self._current_folder
+    def SetCurrentFolder(self, f): self._current_folder = f; return True
+    def AddSubFolder(self, parent, name):
+        sub = MockFolder(name)
+        parent._subs.append(sub)
+        self._all_folders.append(sub)
+        return sub
+    def ImportMedia(self, items):
+        self.last_import_media = list(items)
+        imported = []
+        for idx, entry in enumerate(items):
+            if isinstance(entry, dict):
+                # Real Resolve 21.2.1 returns [] for dict entries without StartIndex/EndIndex!
+                if "StartIndex" not in entry or "EndIndex" not in entry:
+                    continue
+                fp = entry["FilePath"]
+            else:
+                fp = str(entry)
+            mpi = MockMediaPoolItem(f"mpi-imp-{idx}", os.path.basename(fp), fp)
+            self._current_folder._clips.append(mpi)
+            imported.append(mpi)
+        return imported
+    def MoveClips(self, clips, target_folder):
+        for c in clips:
+            for f in self._all_folders:
+                if c in f._clips:
+                    f._clips.remove(c)
+            if c not in target_folder._clips:
+                target_folder._clips.append(c)
+        return True
+    def AppendToTimeline(self, infos):
+        tl = self._proj.GetCurrentTimeline()
+        out = []
+        for idx, info in enumerate(infos):
+            mpi = info["mediaPoolItem"]
+            ti = int(info.get("trackIndex", 1))
+            rec = int(info.get("recordFrame", tl.GetEndFrame()))
+            dur = int(info.get("endFrame", 48) - info.get("startFrame", 0))
+            mtype = info.get("mediaType")
+            if mtype == 2:
+                it = MockItem(f"app-a-{len(tl._tracks['audio'].get(ti, []))}-{idx}", mpi.GetName(), rec, rec + dur, "audio", ti, mpi=mpi)
+                tl._tracks["audio"].setdefault(ti, []).append(it)
+                out.append(it)
+            elif mtype == 1:
+                it = MockItem(f"app-v-{len(tl._tracks['video'].get(ti, []))}-{idx}", mpi.GetName(), rec, rec + dur, "video", ti, mpi=mpi)
+                tl._tracks["video"].setdefault(ti, []).append(it)
+                out.append(it)
+            else:
+                # Unset mediaType appends BOTH video and audio!
+                itv = MockItem(f"app-v-{len(tl._tracks['video'].get(ti, []))}-{idx}", mpi.GetName(), rec, rec + dur, "video", ti, mpi=mpi)
+                tl._tracks["video"].setdefault(ti, []).append(itv)
+                ita = MockItem(f"app-a-{len(tl._tracks['audio'].get(ti, []))}-{idx}", mpi.GetName(), rec, rec + dur, "audio", ti, mpi=mpi)
+                tl._tracks["audio"].setdefault(ti, []).append(ita)
+                out.append(itv)
+        return out
+    def CreateEmptyTimeline(self, name, tc=None):
+        tl = MockTimeline(name, proj=self._proj, empty=True)
+        self._proj._timelines.append(tl)
+        self._proj._current = tl
+        return tl
+    def ImportTimelineFromFile(self, path, opts=None):
+        self.last_import = (path, dict(opts or {}))
+        tl = MockTimeline((opts or {}).get("timelineName", "Imported"), proj=self._proj, empty=True)
+        self._proj._timelines.append(tl)
+        return tl
+
+class MockProject:
+    def __init__(self):
+        self._name = "Conform_Test_Project"
+        tmp_dir = os.environ.get("SERVAL_TEST_TMP", "/tmp")
+        raw_file = os.path.join(tmp_dir, "A001_RAW.MOV")
+        still_old_file = os.path.join(tmp_dir, "Title_Old.png")
+        still_new_file = os.path.join(tmp_dir, "Title_v2.png")
+        rev_file = os.path.join(tmp_dir, "A002_REV.mov")
+        seq_first = os.path.join(tmp_dir, "VFX_Plate.0001.exr")
+        seq_pattern = os.path.join(tmp_dir, "VFX_Plate.[0001-0050].exr")
+        proxy_50p_file = os.path.join(tmp_dir, "A003_50P_PROXY.mov")
+        raw_50p_file = os.path.join(tmp_dir, "A003_50P_RAW.MOV")
+        late_raw_file = os.path.join(tmp_dir, "A004_LATE_RAW.MOV")
+        for fp in (raw_file, still_old_file, still_new_file, rev_file, seq_first, proxy_50p_file, raw_50p_file, late_raw_file):
+            if not os.path.exists(fp):
+                with open(fp, "wb") as fh: fh.write(b"media")
+        self._mpis = {
+            "proxy": MockMediaPoolItem("mpi-proxy-0001", "A001_PROXY.mov", "/nonexistent/offline/A001_PROXY.mov", "Video", "24", "1280x720", "01:00:00:00", frames="240"),
+            "raw": MockMediaPoolItem("mpi-raw-0002", "A001_RAW.MOV", raw_file, "Video", "24", "3840x2160", "01:00:00:00", frames="240"),
+            "rev": MockMediaPoolItem("mpi-rev-0003", "A002_REV.mov", rev_file, "Video", "24", "1920x1080", "01:00:00:00", frames="240", usage="3"),
+            "still_old": MockMediaPoolItem("mpi-still-0004", "Title_Old.png", still_old_file, "Still", "24", "1920x1080", frames="1"),
+            "still_new": MockMediaPoolItem("mpi-still-0005", "Title_v2.png", still_new_file, "静帧", "24", "1920x1080", frames="1"),
+            "vfx_seq": MockMediaPoolItem("mpi-seq-0006", "VFX: Shot 01", seq_pattern, "Video", "24", "1920x1080", "01:00:00:00", frames="50"),
+            "compound": MockMediaPoolItem("mpi-comp-0007", "Compound_01", "", "Compound", "24", "1920x1080", "01:00:00:00", frames="100"),
+            "proxy_50p": MockMediaPoolItem("mpi-50p-p-0008", "A003_50P_PROXY.mov", proxy_50p_file, "Video", "48", "1920x1080", "01:00:00:00", frames="480"),
+            "raw_50p": MockMediaPoolItem("mpi-50p-r-0009", "A003_50P_RAW.MOV", raw_50p_file, "Video", "48", "3840x2160", "01:00:00:00", frames="480"),
+            "late_raw": MockMediaPoolItem("mpi-late-0010", "A004_LATE_RAW.MOV", late_raw_file, "Video", "24", "3840x2160", "02:00:00:00", frames="240"),
+        }
+        self._current = MockTimeline("Main Cut", self._mpis, proj=self)
+        self._secondary = MockTimeline("Secondary Cut", self._mpis, proj=self, empty=True)
+        self._timelines = [self._current, self._secondary]
+        self._mp = MockMediaPool(self, self._mpis)
+        self._rendering = False
+        self._render_mode = 1
+        self._last_render_settings = None
+        self.render_jobs = []
+        self.loaded_presets = []
+        self.start_render_calls = 0
+    def GetName(self): return self._name
+    def GetCurrentTimeline(self): return self._current
+    def SetCurrentTimeline(self, tl): self._current = tl; return True
+    def GetTimelineCount(self): return len(self._timelines)
+    def GetTimelineByIndex(self, i): return self._timelines[i - 1]
+    def GetMediaPool(self): return self._mp
+    def IsRenderingInProgress(self): return self._rendering
+    def GetRenderJobList(self): return list(self.render_jobs)
+    def LoadRenderPreset(self, name): self.loaded_presets.append(name); return True
+    def SetCurrentRenderMode(self, m): self._render_mode = m; return True
+    def SetRenderSettings(self, s):
+        if "ReplaceExistingFilesInPlace" in s:
+            return False
+        self._last_render_settings = dict(s)
+        return True
+    def AddRenderJob(self):
+        jid = f"job-{len(self.render_jobs)+1:03d}"
+        self.render_jobs.append({"id": jid, "mode": self._render_mode, "settings": dict(self._last_render_settings or {})})
+        return jid
+    def StartRendering(self, ids=None):
+        self.start_render_calls += 1
+        self._rendering = True
+        return True
+    def StopRendering(self): self._rendering = False
+
+class MockPM:
+    def __init__(self, proj):
+        self._proj = proj
+        self.save_calls = 0
+    def GetCurrentProject(self): return self._proj
+    def GetCurrentProjectLibrary(self): return {"ProjectLibraryType": "PostgreSQL", "ProjectLibraryName": "Studio_Shared_Lib", "IpAddress": "192.0.2.10"}
+    def SaveProject(self): self.save_calls += 1; return True
+
+class MockResolve:
+    # Match real Resolve 21.2.1 constants (NO EXPORT_FCPXML_1_11!)
+    EXPORT_FCP_7_XML = 1
+    EXPORT_FCPXML_1_8 = 20
+    EXPORT_FCPXML_1_9 = 21
+    EXPORT_FCPXML_1_10 = 2
+    EXPORT_AAF = 4
+    EXPORT_OTIO = 5
+    EXPORT_EDL = 6
+    EXPORT_DRT = 7
+    EXPORT_ALE = 8
+    EXPORT_NONE = 0
+    EXPORT_AAF_NEW = 1
+
+    def __init__(self):
+        self._page = "edit"
+        self._proj = MockProject()
+        self._pm = MockPM(self._proj)
+        self._valid_pages = {"media", "cut", "edit", "fusion", "color", "fairlight", "deliver"}
+    def GetProductName(self): return "DaVinci Resolve Studio"
+    def GetVersionString(self): return "21.2.1.0001"
+    def GetCurrentPage(self): return self._page
+    def OpenPage(self, p):
+        if str(p).lower() not in self._valid_pages:
+            return False
+        self._page = str(p).lower()
+        return True
+    def GetProjectManager(self): return self._pm
+    def Fusion(self): return None
+    def ValidateDCTL(self, src): return None if "DEFINE_DCTL" in src else "syntax error"
+
+_INSTANCE = MockResolve()
+def scriptapp(name):
+    return _INSTANCE if name == "Resolve" else None
