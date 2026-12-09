@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import os
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List
 
-from media_pool import append_info, iter_clips
+from media_pool import MediaPoolIndex, append_info
 from resolve_core import (
     ServalError,
     StaleHandleError,
@@ -14,16 +14,6 @@ from resolve_core import (
     iter_values,
     safe,
 )
-
-
-def _find_media_pool_items(mp: Any, names: Optional[List[str]] = None, ids: Optional[List[str]] = None) -> List[Any]:
-    wanted_names = set(names or [])
-    wanted_ids = set(ids or [])
-    return [
-        clip
-        for clip in iter_clips(mp.GetRootFolder())
-        if (wanted_names and safe(clip.GetName) in wanted_names) or (wanted_ids and safe(clip.GetUniqueId) in wanted_ids)
-    ]
 
 
 def op_open_page(resolve: Any, spec: Dict[str, Any]) -> Any:
@@ -134,18 +124,12 @@ def op_create_bin(resolve: Any, spec: Dict[str, Any]) -> Any:
 def op_append_clips(resolve: Any, spec: Dict[str, Any]) -> Any:
     proj = get_project(resolve)
     mp = proj.GetMediaPool()
+    mp_index = MediaPoolIndex(mp)
     clip_infos = []
     for entry in spec["clips"]:
         if isinstance(entry, str):
             entry = {"name": entry}
-        matches = _find_media_pool_items(
-            mp,
-            names=[entry["name"]] if entry.get("name") else None,
-            ids=[entry["id"]] if entry.get("id") else None,
-        )
-        if not matches:
-            raise ServalError(f"MediaPoolItem not found: {entry!r}", code="TARGET_NOT_FOUND")
-        clip_infos.append(append_info(matches[0], entry))
+        clip_infos.append(append_info(mp_index.find_entry(entry), entry))
 
     target_tl_name = spec.get("timeline")
     if target_tl_name:

@@ -79,6 +79,20 @@ def test_missing_param_fix_is_uniform():
         assert standard == workflow == "Provide parameter 'name'.", (standard, workflow)
 
 
+def test_append_clips_rejects_ambiguous_media_name():
+    with Serval(SERVAL_AUDIT_LOG="off") as s:
+        uid = s.exec(
+            "root = project.GetMediaPool().GetRootFolder()\n"
+            "clip = [c for c in root.GetClipList() if c.GetName() == 'A001_RAW.MOV'][0]\n"
+            "root._clips.append(type(clip)('dup-a001', 'A001_RAW.MOV', '/media/other/A001_RAW.MOV'))\n"
+            "result = clip.GetUniqueId()"
+        )
+        err = s.fails({"op": "append_clips", "clips": ["A001_RAW.MOV"]}, "AMBIGUOUS_TARGET")
+        assert "mediaId" in err["error"] and "mediaPath" in err["error"], err
+        assert s.op({"op": "append_clips", "clips": [{"mediaId": uid}]})["appended"] == 1
+        assert s.op({"op": "append_clips", "clips": [{"id": "dup-a001"}]})["appended"] == 1
+
+
 def test_exec_base_exceptions_and_streams():
     with Serval() as s:
         res, ms = s.timed("exec", "--timeout", "3", "--code", "raise KeyboardInterrupt('stop')")
