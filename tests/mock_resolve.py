@@ -526,6 +526,8 @@ class MockProject:
         self.render_jobs = []
         self.loaded_presets = []
         self.start_render_calls = 0
+        self.render_job_timelines = []
+        self.start_render_timelines = []
     def GetName(self): return self._name
     def GetCurrentTimeline(self): return self._current
     def SetCurrentTimeline(self, tl): self._current = tl; return True
@@ -543,10 +545,12 @@ class MockProject:
         return True
     def AddRenderJob(self):
         jid = f"job-{len(self.render_jobs)+1:03d}"
+        self.render_job_timelines.append(self._current.GetName())
         self.render_jobs.append({"id": jid, "mode": self._render_mode, "settings": dict(self._last_render_settings or {})})
         return jid
     def StartRendering(self, ids=None):
         self.start_render_calls += 1
+        self.start_render_timelines.append(self._current.GetName())
         self._rendering = True
         return True
     def StopRendering(self): self._rendering = False

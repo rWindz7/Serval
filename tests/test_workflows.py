@@ -276,6 +276,17 @@ result = {
         assert "both 'end' and 'duration'" in r0["error"], r0
 
 
+def test_batch_render_ranges_restores_current_timeline():
+    with Serval() as s:
+        rn = s.op({
+            "op": "batch_render_ranges", "timeline": "Secondary Cut", "targetDir": s.path("renders_sec"),
+            "jobs": [{"markIn": 0, "markOut": 10}, {"markIn": 20, "markOut": 30}], "startRender": True,
+        })
+        assert len(rn["queuedJobIds"]) == 2 and rn["started"] is True and rn["timelineRestored"] is True, rn
+        chk = s.exec("result = {'cur': project.GetCurrentTimeline().GetName(), 'jobs': project.render_job_timelines, 'start': project.start_render_timelines}")
+        assert chk == {"cur": "Main Cut", "jobs": ["Secondary Cut", "Secondary Cut"], "start": ["Main Cut"]}, chk
+
+
 def test_eager_multi_item_ops():
     with Serval() as s:
         eag = s.do([

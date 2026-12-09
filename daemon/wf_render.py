@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from typing import Any, Dict, List, Optional
 
-from resolve_core import ServalError, get_project, get_timeline, require, require_object, safe
+from resolve_core import ServalError, as_current_timeline, get_project, get_timeline, obj_key, require, require_object, safe
 
 
 EXPORT_FORMAT_MAP = {
@@ -186,35 +186,32 @@ def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool)
         })
 
     os.makedirs(target_dir, exist_ok=True)
-    if not proj.SetCurrentTimeline(tl):
-        raise ServalError(
-            f"SetCurrentTimeline({safe(tl.GetName)!r}) returned False",
-            code="TIMELINE_SWITCH_FAILED",
-            retryable=True,
-        )
-    if preset:
-        if not proj.LoadRenderPreset(str(preset)):
-            raise ServalError(f"LoadRenderPreset({preset!r}) returned False", code="RENDER_PRESET_FAILED")
-    if render_mode is not None:
-        if not proj.SetCurrentRenderMode(int(render_mode)):
-            raise ServalError(f"SetCurrentRenderMode({render_mode!r}) returned False", code="RENDER_MODE_FAILED")
-
+    prev_tl = safe(proj.GetCurrentTimeline)
     queued_ids: List[str] = []
-    for idx, s in enumerate(normalized_jobs):
-        if not proj.SetRenderSettings(s):
-            raise ServalError(
-                f"SetRenderSettings failed for job #{idx} settings={s}",
-                code="RENDER_SETTINGS_FAILED",
-                details={"jobIndex": idx, "queuedJobIds": queued_ids},
-            )
-        jid = proj.AddRenderJob()
-        if not jid:
-            raise ServalError(
-                f"AddRenderJob failed for job #{idx} settings={s}",
-                code="ADD_RENDER_JOB_FAILED",
-                details={"jobIndex": idx, "queuedJobIds": queued_ids},
-            )
-        queued_ids.append(str(jid))
+    with as_current_timeline(proj, tl):
+        if preset:
+            if not proj.LoadRenderPreset(str(preset)):
+                raise ServalError(f"LoadRenderPreset({preset!r}) returned False", code="RENDER_PRESET_FAILED")
+        if render_mode is not None:
+            if not proj.SetCurrentRenderMode(int(render_mode)):
+                raise ServalError(f"SetCurrentRenderMode({render_mode!r}) returned False", code="RENDER_MODE_FAILED")
+        for idx, s in enumerate(normalized_jobs):
+            if not proj.SetRenderSettings(s):
+                raise ServalError(
+                    f"SetRenderSettings failed for job #{idx} settings={s}",
+                    code="RENDER_SETTINGS_FAILED",
+                    details={"jobIndex": idx, "queuedJobIds": queued_ids},
+                )
+            jid = proj.AddRenderJob()
+            if not jid:
+                raise ServalError(
+                    f"AddRenderJob failed for job #{idx} settings={s}",
+                    code="ADD_RENDER_JOB_FAILED",
+                    details={"jobIndex": idx, "queuedJobIds": queued_ids},
+                )
+            queued_ids.append(str(jid))
+    cur_tl = safe(proj.GetCurrentTimeline)
+    timeline_restored = prev_tl is not None and cur_tl is not None and obj_key(cur_tl) == obj_key(prev_tl)
 
     started = False
     if start_render and queued_ids:
@@ -225,5 +222,6 @@ def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool)
         "timeline": safe(tl.GetName),
         "queuedJobIds": queued_ids,
         "started": started,
+        "timelineRestored": timeline_restored,
         "warnings": warnings,
     })
