@@ -893,6 +893,58 @@ def _resolve_mpi_probe_fallback(mpi: Any, tl_fps: float = 24.0) -> Optional[Dict
     }
 
 
+def _media_usage(tl: Any) -> Tuple[Dict[str, int], Dict[str, List[Dict[str, Any]]]]:
+    usage: Dict[str, int] = {}
+    reversed_clips: Dict[str, List[Dict[str, Any]]] = {}
+    if tl is None:
+        return usage, reversed_clips
+    for tt, ti, track_items in _tracks(tl, ("video", "audio")):
+        for it in track_items:
+            m = _safe(it.GetMediaPoolItem)
+            mid = str(_safe(m.GetUniqueId) or "") if m is not None else ""
+            if not mid:
+                continue
+            usage[mid] = usage.get(mid, 0) + 1
+            src_s = _safe(it.GetSourceStartFrame)
+            src_e = _safe(it.GetSourceEndFrame)
+            if src_s is not None and src_e is not None and src_s > src_e:
+                reversed_clips.setdefault(mid, []).append({
+                    "id": _safe(it.GetUniqueId),
+                    "track": _track_label(tt, ti),
+                    "sourceStart": src_s,
+                    "sourceEnd": src_e,
+                })
+    return usage, reversed_clips
+
+
+def _probe_mismatches(old: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
+    out: List[str] = []
+    if old.get("fps") and new.get("fps") and abs(old["fps"] - new["fps"]) > 0.05:
+        out.append(f"fps_mismatch:{old['fps']}->{new['fps']}")
+    if old.get("nbFrames") and new.get("nbFrames") and old["nbFrames"] != new["nbFrames"]:
+        out.append(f"frame_count_mismatch:{old['nbFrames']}->{new['nbFrames']}")
+    elif old.get("duration") is not None and new.get("duration") is not None and abs(float(old["duration"]) - float(new["duration"])) > 0.1:
+        out.append(f"duration_mismatch:{round(float(old['duration']), 3)}s->{round(float(new['duration']), 3)}s")
+    return out
+
+
+def _snapshot_drifts(before_snap: Dict[str, Dict[str, Any]], after_snap: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
+    drifts: List[Dict[str, Any]] = []
+    for uid, before in before_snap.items():
+        after = after_snap.get(uid)
+        if after is None:
+            drifts.append({"id": uid, "kind": "missing_after"})
+            continue
+        diffs = {
+            k: (before[k], after[k])
+            for k in ("start", "end", "leftOffset", "sourceStart", "sourceEnd", "ZoomX", "ZoomY", "Pan", "Tilt")
+            if before.get(k) != after.get(k)
+        }
+        if diffs:
+            drifts.append({"id": uid, "name": before.get("name"), "diffs": diffs})
+    return drifts
+
+
 def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
     proj = _get_project(resolve)
     mp = proj.GetMediaPool()
@@ -905,34 +957,7 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
     allow_mismatch = bool(spec.get("allowMismatch", False))
     mp_index = MediaPoolIndex(mp)
 
-    usage_by_mpi_id: Dict[str, List[Dict[str, Any]]] = {}
-    reversed_by_mpi_id: Dict[str, List[Dict[str, Any]]] = {}
-    if cur_tl is not None:
-        tl_name = _safe(cur_tl.GetName)
-        for tt, ti, track_items in _tracks(cur_tl, ("video", "audio")):
-            for it in track_items:
-                m = _safe(it.GetMediaPoolItem)
-                if m is None:
-                    continue
-                mid = str(_safe(m.GetUniqueId) or "")
-                if not mid:
-                    continue
-                usage_by_mpi_id.setdefault(mid, []).append({
-                    "timeline": tl_name,
-                    "track": _track_label(tt, ti),
-                    "id": _safe(it.GetUniqueId),
-                    "start": _safe(it.GetStart),
-                    "end": _safe(it.GetEnd),
-                })
-                src_s = _safe(it.GetSourceStartFrame)
-                src_e = _safe(it.GetSourceEndFrame)
-                if src_s is not None and src_e is not None and src_s > src_e:
-                    reversed_by_mpi_id.setdefault(mid, []).append({
-                        "id": _safe(it.GetUniqueId),
-                        "track": _track_label(tt, ti),
-                        "sourceStart": src_s,
-                        "sourceEnd": src_e,
-                    })
+    usage_by_mpi_id, reversed_by_mpi_id = _media_usage(cur_tl)
 
     validated: List[Tuple[Any, str, bool, Dict[str, Any]]] = []
     for idx, r in enumerate(replacements):
@@ -960,20 +985,9 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
             new_info = _ffprobe_info(new_path)
             probe_cmp = {"old": old_info, "new": new_info}
             if old_info and new_info:
-                if old_info.get("fps") and new_info.get("fps") and abs(old_info["fps"] - new_info["fps"]) > 0.05:
-                    warnings.append(f"fps_mismatch:{old_info['fps']}->{new_info['fps']}")
-                if old_info.get("nbFrames") and new_info.get("nbFrames") and old_info["nbFrames"] != new_info["nbFrames"]:
-                    warnings.append(f"frame_count_mismatch:{old_info['nbFrames']}->{new_info['nbFrames']}")
-                elif (
-                    old_info.get("duration") is not None
-                    and new_info.get("duration") is not None
-                    and abs(float(old_info["duration"]) - float(new_info["duration"])) > 0.1
-                ):
-                    warnings.append(
-                        f"duration_mismatch:{round(float(old_info['duration']), 3)}s->{round(float(new_info['duration']), 3)}s"
-                    )
+                warnings.extend(_probe_mismatches(old_info, new_info))
 
-        cur_usage = len(usage_by_mpi_id.get(mid, []))
+        cur_usage = usage_by_mpi_id.get(mid, 0)
         raw_usage = _clip_prop(mpi, "Usage")
         global_usage: Optional[int] = None
         if raw_usage is not None and str(raw_usage).strip().isdigit():
@@ -1026,19 +1040,7 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
         results.append({**item_report, "ok": ok, "pathAfter": _clip_prop(mpi, "File Path")})
 
     snap_after = _video_track_snapshot(cur_tl) if cur_tl is not None else {}
-    drifts = []
-    for uid, before in snap_before.items():
-        after = snap_after.get(uid)
-        if after is None:
-            drifts.append({"id": uid, "kind": "missing_after"})
-            continue
-        diffs = {
-            k: (before[k], after[k])
-            for k in ("start", "end", "leftOffset", "sourceStart", "sourceEnd", "ZoomX", "ZoomY", "Pan", "Tilt")
-            if before.get(k) != after.get(k)
-        }
-        if diffs:
-            drifts.append({"id": uid, "name": before.get("name"), "diffs": diffs})
+    drifts = _snapshot_drifts(snap_before, snap_after)
 
     return {
         "dryRun": False,
@@ -1059,6 +1061,63 @@ def _estimate_append_duration_tl(entry: Dict[str, Any], mpi: Any, tl_fps: float)
     return max(1.0, float(frames) * scale) if frames else 1.0
 
 
+def _track_occupancy(tl: Any) -> Tuple[Dict[Tuple[str, int], List[Tuple[float, float]]], Dict[Tuple[str, int], Set[int]]]:
+    occupied: Dict[Tuple[str, int], List[Tuple[float, float]]] = {}
+    existing_starts: Dict[Tuple[str, int], Set[int]] = {}
+    for tt, ti, track_items in _tracks(tl, ("video", "audio")):
+        ivals = []
+        starts = set()
+        for it in track_items:
+            s = _safe(it.GetStart)
+            e = _safe(it.GetEnd)
+            if s is not None and e is not None:
+                ivals.append((float(s), float(e)))
+                starts.add(int(round(float(s))))
+        occupied[(tt, ti)] = ivals
+        existing_starts[(tt, ti)] = starts
+    return occupied, existing_starts
+
+
+def _append_tracks(media_type: Any, mpi: Any, ti: int) -> Tuple[str, List[Tuple[str, int]]]:
+    if media_type is not None:
+        tt = "audio" if int(media_type) == 2 else "video"
+        return tt, [(tt, ti)]
+    clip_type = str(_clip_prop(mpi, "Type") or "").strip().lower()
+    if clip_type == "audio":
+        return "audio", [("audio", ti)]
+    if _is_still_clip(clip_type, str(_clip_prop(mpi, "File Path") or ""), _clip_prop(mpi, "Frames")):
+        return "video", [("video", ti)]
+    # Unset mediaType appends both video and audio in Resolve — check BOTH tracks!
+    return "video", [("video", ti), ("audio", ti)]
+
+
+def _appended_row(it: Any) -> Dict[str, Any]:
+    return {
+        "id": _safe(it.GetUniqueId),
+        "name": _safe(it.GetName),
+        "start": _safe(it.GetStart),
+        "end": _safe(it.GetEnd),
+        "duration": _safe(it.GetDuration),
+    }
+
+
+def _append_chained(mp: Any, resolved_infos: List[Tuple[Dict[str, Any], Tuple[str, int]]]) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    live_cursors: Dict[Tuple[str, int], float] = {}
+    for info, track_key in resolved_infos:
+        cur_info = dict(info)
+        if cur_info.get("recordFrame") is None and track_key in live_cursors:
+            cur_info["recordFrame"] = live_cursors[track_key]
+        added = _iter_values(mp.AppendToTimeline([cur_info]))
+        if not added:
+            raise ServalError("AppendToTimeline returned empty while chaining", code="WORKFLOW_ERROR")
+        row = _appended_row(added[0])
+        if row["end"] is not None:
+            live_cursors[track_key] = float(row["end"])
+        rows.append(row)
+    return rows
+
+
 def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
     proj = _get_project(resolve)
     mp = proj.GetMediaPool()
@@ -1073,19 +1132,7 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
 
     mp_index = MediaPoolIndex(mp)
 
-    occupied: Dict[Tuple[str, int], List[Tuple[float, float]]] = {}
-    existing_starts: Dict[Tuple[str, int], set] = {}
-    for tt, ti, track_items in _tracks(tl, ("video", "audio")):
-        ivals = []
-        starts = set()
-        for it in track_items:
-            s = _safe(it.GetStart)
-            e = _safe(it.GetEnd)
-            if s is not None and e is not None:
-                ivals.append((float(s), float(e)))
-                starts.add(int(round(float(s))))
-        occupied[(tt, ti)] = ivals
-        existing_starts[(tt, ti)] = starts
+    occupied, existing_starts = _track_occupancy(tl)
 
     tl_end_default = float(_safe(tl.GetEndFrame, 0) or 0)
     plan_cursors: Dict[Tuple[str, int], float] = {}
@@ -1102,27 +1149,7 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
             raise ServalError(f"Clip entry #{idx} must be a JSON object or string", code="INVALID_PARAMS")
         mpi = mp_index.find_entry(entry)
         ti = int(entry.get("trackIndex", 1))
-        raw_mtype = entry.get("mediaType")
-        clip_type = str(_clip_prop(mpi, "Type") or "").strip().lower()
-        clip_path = str(_clip_prop(mpi, "File Path") or "")
-        clip_frames = _clip_prop(mpi, "Frames")
-
-        if raw_mtype is not None:
-            mtype = int(raw_mtype)
-            tt = "audio" if mtype == 2 else "video"
-            check_tracks = [(tt, ti)]
-        else:
-            if clip_type == "audio":
-                tt = "audio"
-                check_tracks = [("audio", ti)]
-            elif _is_still_clip(clip_type, clip_path, clip_frames):
-                tt = "video"
-                check_tracks = [("video", ti)]
-            else:
-                # Unset mediaType appends both video and audio in Resolve — check BOTH tracks!
-                tt = "video"
-                check_tracks = [("video", ti), ("audio", ti)]
-
+        tt, check_tracks = _append_tracks(entry.get("mediaType"), mpi, ti)
         track_key = (tt, ti)
         rec = entry.get("recordFrame")
         if rec is None and chain_from_end:
@@ -1192,37 +1219,16 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
             details={"collisions": collisions[:25]},
         )
 
-    appended_report: List[Dict[str, Any]] = []
     with _as_current_timeline(proj, tl):
         if chain_from_end:
-            live_cursors: Dict[Tuple[str, int], float] = {}
-            for info, track_key in resolved_infos:
-                cur_info = dict(info)
-                if cur_info.get("recordFrame") is None and track_key in live_cursors:
-                    cur_info["recordFrame"] = live_cursors[track_key]
-                added = _iter_values(mp.AppendToTimeline([cur_info]))
-                if not added:
-                    raise ServalError("AppendToTimeline returned empty while chaining", code="WORKFLOW_ERROR")
-                it = added[0]
-                s = _safe(it.GetStart)
-                e = _safe(it.GetEnd)
-                d = _safe(it.GetDuration)
-                if e is not None:
-                    live_cursors[track_key] = float(e)
-                appended_report.append({"id": _safe(it.GetUniqueId), "name": _safe(it.GetName), "start": s, "end": e, "duration": d})
+            appended_report = _append_chained(mp, resolved_infos)
         else:
             raw_infos = [info for info, _ in resolved_infos]
-            for i in range(0, len(raw_infos), chunk_size):
-                chunk = raw_infos[i : i + chunk_size]
-                added = _iter_values(mp.AppendToTimeline(chunk))
-                for it in added:
-                    appended_report.append({
-                        "id": _safe(it.GetUniqueId),
-                        "name": _safe(it.GetName),
-                        "start": _safe(it.GetStart),
-                        "end": _safe(it.GetEnd),
-                        "duration": _safe(it.GetDuration),
-                    })
+            appended_report = [
+                _appended_row(it)
+                for i in range(0, len(raw_infos), chunk_size)
+                for it in _iter_values(mp.AppendToTimeline(raw_infos[i : i + chunk_size]))
+            ]
 
     return {
         "dryRun": False,
@@ -1383,6 +1389,61 @@ def _mark_frame(job_idx: int, key: str, value: Any) -> Optional[int]:
     return frame
 
 
+def _base_render_settings(spec: Dict[str, Any], target_dir: str, warnings: List[str]) -> Dict[str, Any]:
+    settings = dict(spec.get("settings") or {})
+    _strip_replace_in_place(settings, warnings, "")
+    if spec.get("formatWidth") is not None:
+        settings["FormatWidth"] = int(spec["formatWidth"])
+    if spec.get("formatHeight") is not None:
+        settings["FormatHeight"] = int(spec["formatHeight"])
+    if spec.get("renderAtSourceResolution") is not None:
+        settings["RenderAtSourceResolution"] = bool(spec["renderAtSourceResolution"])
+    if spec.get("disableSizingAndBlanking") is not None:
+        settings["DisableSizingAndBlankingOutput"] = bool(spec["disableSizingAndBlanking"])
+    if spec.get("flatPass") is not None:
+        settings["FlatPass"] = int(spec["flatPass"])
+    settings["TargetDir"] = target_dir
+    return settings
+
+
+def _render_job_settings(idx: int, job: Any, base_settings: Dict[str, Any], warnings: List[str]) -> Dict[str, Any]:
+    _require_object(job, f"Render job #{idx}")
+    s = dict(base_settings)
+    if job.get("name"):
+        s["CustomName"] = str(job["name"])
+    mark_out = job.get("markOut")
+    end_frame = job.get("endFrame")
+    if end_frame is not None:
+        ef_int = int(end_frame)
+        if ef_int <= 0:
+            raise ServalError(
+                f"Render job #{idx}: endFrame must be > 0 (got {ef_int})",
+                code="INVALID_PARAMS",
+            )
+        if mark_out is None:
+            mark_out = ef_int - 1  # Resolve MarkOut is inclusive while GetEnd() is exclusive
+    mark_in = _mark_frame(idx, "markIn", job.get("markIn"))
+    mark_out = _mark_frame(idx, "markOut", mark_out)
+    if mark_in is not None and mark_out is not None and mark_in > mark_out:
+        raise ServalError(
+            f"Render job #{idx}: markIn ({mark_in}) > markOut ({mark_out})",
+            code="INVALID_PARAMS",
+        )
+    if mark_in is None and mark_out is None:
+        s.setdefault("SelectAllFrames", True)
+    else:
+        s["SelectAllFrames"] = False
+        if mark_in is not None:
+            s["MarkIn"] = mark_in
+        if mark_out is not None:
+            s["MarkOut"] = mark_out
+    if job.get("settings"):
+        extra = dict(job["settings"])
+        _strip_replace_in_place(extra, warnings, f"_from_job_{idx}")
+        s.update(extra)
+    return s
+
+
 def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
     proj = _get_project(resolve)
     tl = _get_timeline(resolve, spec.get("timeline"))
@@ -1391,23 +1452,8 @@ def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool)
     target_dir = _require(spec, "targetDir", non_empty_str=True, where="")
     target_dir = os.path.abspath(os.path.expanduser(target_dir))
 
-    base_settings = dict(spec.get("settings") or {})
     warnings: List[str] = []
-    _strip_replace_in_place(base_settings, warnings, "")
-
-    fmt_w = spec.get("formatWidth")
-    fmt_h = spec.get("formatHeight")
-    if fmt_w is not None:
-        base_settings["FormatWidth"] = int(fmt_w)
-    if fmt_h is not None:
-        base_settings["FormatHeight"] = int(fmt_h)
-    if "renderAtSourceResolution" in spec and spec["renderAtSourceResolution"] is not None:
-        base_settings["RenderAtSourceResolution"] = bool(spec["renderAtSourceResolution"])
-    if "disableSizingAndBlanking" in spec and spec["disableSizingAndBlanking"] is not None:
-        base_settings["DisableSizingAndBlankingOutput"] = bool(spec["disableSizingAndBlanking"])
-    if "flatPass" in spec and spec["flatPass"] is not None:
-        base_settings["FlatPass"] = int(spec["flatPass"])
-    base_settings["TargetDir"] = target_dir
+    base_settings = _base_render_settings(spec, target_dir, warnings)
 
     jobs_raw = spec.get("jobs")
     if jobs_raw is None:
@@ -1424,44 +1470,7 @@ def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool)
         if "timeline" not in export_spec and spec.get("timeline") is not None:
             export_spec["timeline"] = spec.get("timeline")
 
-    normalized_jobs: List[Dict[str, Any]] = []
-    for idx, j in enumerate(jobs):
-        _require_object(j, f"Render job #{idx}")
-        s = dict(base_settings)
-        if j.get("name"):
-            s["CustomName"] = str(j["name"])
-        mark_in = j.get("markIn")
-        mark_out = j.get("markOut")
-        end_frame = j.get("endFrame")
-        if end_frame is not None:
-            ef_int = int(end_frame)
-            if ef_int <= 0:
-                raise ServalError(
-                    f"Render job #{idx}: endFrame must be > 0 (got {ef_int})",
-                    code="INVALID_PARAMS",
-                )
-            if mark_out is None:
-                mark_out = ef_int - 1  # Resolve MarkOut is inclusive while GetEnd() is exclusive
-        mark_in = _mark_frame(idx, "markIn", mark_in)
-        mark_out = _mark_frame(idx, "markOut", mark_out)
-        if mark_in is not None and mark_out is not None and mark_in > mark_out:
-            raise ServalError(
-                f"Render job #{idx}: markIn ({mark_in}) > markOut ({mark_out})",
-                code="INVALID_PARAMS",
-            )
-        if mark_in is not None or mark_out is not None:
-            s["SelectAllFrames"] = False
-            if mark_in is not None:
-                s["MarkIn"] = mark_in
-            if mark_out is not None:
-                s["MarkOut"] = mark_out
-        else:
-            s.setdefault("SelectAllFrames", True)
-        if j.get("settings"):
-            extra = dict(j["settings"])
-            _strip_replace_in_place(extra, warnings, f"_from_job_{idx}")
-            s.update(extra)
-        normalized_jobs.append(s)
+    normalized_jobs = [_render_job_settings(idx, j, base_settings, warnings) for idx, j in enumerate(jobs)]
 
     def with_export(out: Dict[str, Any]) -> Dict[str, Any]:
         if export_spec:
