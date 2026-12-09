@@ -93,6 +93,40 @@ def test_append_clips_rejects_ambiguous_media_name():
         assert s.op({"op": "append_clips", "clips": [{"id": "dup-a001"}]})["appended"] == 1
 
 
+def test_track_enumeration_errors_surface_as_connection_lost():
+    with Serval(SERVAL_AUDIT_LOG="off") as s:
+        s.exec(
+            "cls = type(project.GetCurrentTimeline())\n"
+            "cls.enum_calls = 0\n"
+            "def dead(self, *a):\n"
+            "    type(self).enum_calls += 1\n"
+            "    raise RuntimeError('remote handle gone')\n"
+            "cls.GetTrackCount = dead\n"
+            "cls.GetItemListInTrack = dead\n"
+            "result = True"
+        )
+        res = s.do([
+            {"op": "set_timecode", "tc": "01:00:01:00"},
+            {"op": "set_clip_color", "target": "V1:0", "color": "Blue"},
+        ])
+        assert res["ok"] is False and res["errorDetail"]["code"] == "CONNECTION_LOST", res
+        assert res["errorDetail"]["retryable"] is False and res["errorDetail"]["details"]["failedOpIndex"] == 1, res
+
+        res = s.do([{"op": "set_clip_color", "target": "all", "color": "Blue"}])
+        assert res["ok"] is False and res["errorDetail"]["code"] == "CONNECTION_LOST", res
+        assert res["errorDetail"]["details"]["failedOpIndex"] == 0, res
+
+        before = s.exec("result = type(project.GetCurrentTimeline()).enum_calls")
+        res = s.call("inspect")
+        assert res["ok"] is False and res["errorDetail"]["code"] == "CONNECTION_LOST", res
+        assert s.exec("result = type(project.GetCurrentTimeline()).enum_calls") == before + 2
+
+        s.exec("def gone(self, *a):\n    raise RuntimeError('remote handle gone')\ntype(resolve).OpenPage = gone\nresult = True")
+        res = s.do([{"op": "set_timecode", "tc": "01:00:02:00", "requirePage": "color"}])
+        assert res["ok"] is False and res["errorDetail"]["code"] == "CONNECTION_LOST", res
+        assert res["errorDetail"]["details"]["failedOpIndex"] == 0, res
+
+
 def test_exec_base_exceptions_and_streams():
     with Serval() as s:
         res, ms = s.timed("exec", "--timeout", "3", "--code", "raise KeyboardInterrupt('stop')")

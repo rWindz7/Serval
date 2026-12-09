@@ -4,7 +4,7 @@ import os
 import re
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from resolve_core import ServalError, iter_values, safe, subfolders, tc_to_frames_or_none
+from resolve_core import ServalError, iter_values, live, safe, subfolders, tc_to_frames_or_none
 
 
 _STILL_TYPES = {
@@ -116,7 +116,7 @@ def iter_folders(folder: Any, path: str = "Master") -> Iterator[Tuple[str, Any]]
 
 def iter_clips(root: Any) -> Iterator[Any]:
     for _, folder in iter_folders(root):
-        yield from iter_values(safe(folder.GetClipList))
+        yield from iter_values(live(folder.GetClipList, "Folder.GetClipList"))
 
 
 def append_info(mpi: Any, entry: Dict[str, Any]) -> Dict[str, Any]:
@@ -132,7 +132,7 @@ class MediaPoolIndex:
         self.by_id: Dict[str, Any] = {}
         self.by_name: Dict[str, List[Any]] = {}
         self.by_path: Dict[str, Any] = {}
-        for clip in iter_clips(safe(mp.GetRootFolder)):
+        for clip in iter_clips(live(mp.GetRootFolder, "MediaPool.GetRootFolder")):
             uid = safe(clip.GetUniqueId)
             name = safe(clip.GetName)
             fpath = clip_prop(clip, "File Path")

@@ -17,6 +17,7 @@ from resolve_core import (
     get_project,
     get_timeline,
     iter_values,
+    live,
     obj_key,
     resolve_target_items,
     safe,
@@ -174,8 +175,8 @@ def _inspect_timeline(tl: Any, proj: Any, *, window_seconds: Any, max_clips: int
 
 def _media_pool_folders(mp: Any) -> List[Dict[str, Any]]:
     folders: List[Dict[str, Any]] = []
-    for path, folder in itertools.islice(iter_folders(safe(mp.GetRootFolder)), 40):
-        fclips = iter_values(safe(folder.GetClipList))
+    for path, folder in itertools.islice(iter_folders(live(mp.GetRootFolder, "MediaPool.GetRootFolder")), 40):
+        fclips = iter_values(live(folder.GetClipList, "Folder.GetClipList"))
         folders.append({
             "path": path,
             "clipCount": len(fclips),
@@ -201,7 +202,7 @@ def cmd_inspect(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
 
     pm, version = _live_handles(resolve)
 
-    proj = safe(pm.GetCurrentProject)
+    proj = live(pm.GetCurrentProject, "ProjectManager.GetCurrentProject")
     out: Dict[str, Any] = {
         "product": safe(resolve.GetProductName),
         "version": version,
@@ -213,10 +214,10 @@ def cmd_inspect(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     if proj is None:
         return out
 
-    tl_count = int(safe(proj.GetTimelineCount, 0) or 0)
+    tl_count = int(live(proj.GetTimelineCount, "Project.GetTimelineCount") or 0)
     timelines = []
     for i in range(1, min(tl_count, 50) + 1):
-        t = safe(lambda idx=i: proj.GetTimelineByIndex(idx))
+        t = live(lambda idx=i: proj.GetTimelineByIndex(idx), "Project.GetTimelineByIndex")
         if t is not None:
             timelines.append(safe(t.GetName))
 
@@ -227,7 +228,7 @@ def cmd_inspect(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         "rendering": bool(safe(proj.IsRenderingInProgress, False)),
     }
 
-    tl = get_timeline(resolve, str(timeline_name)) if timeline_name else safe(proj.GetCurrentTimeline)
+    tl = get_timeline(resolve, str(timeline_name)) if timeline_name else live(proj.GetCurrentTimeline, "Project.GetCurrentTimeline")
     if tl is not None:
         out["timeline"] = _inspect_timeline(
             tl,
@@ -239,7 +240,7 @@ def cmd_inspect(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         )
 
     if args.get("media"):
-        mp = safe(proj.GetMediaPool)
+        mp = live(proj.GetMediaPool, "Project.GetMediaPool")
         if mp is not None:
             out["mediaPool"] = _media_pool_folders(mp)
 

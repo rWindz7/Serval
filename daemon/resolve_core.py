@@ -97,6 +97,13 @@ def safe(fn: Callable[[], Any], default: Any = None) -> Any:
         return default
 
 
+def live(fn: Callable[[], Any], what: str) -> Any:
+    try:
+        return fn()
+    except Exception as exc:
+        raise StaleHandleError(f"{what} raised {type(exc).__name__}: {exc}") from exc
+
+
 def iter_values(obj: Any) -> List[Any]:
     """Handle Resolve remote API quirk where GetClipList/GetSubFolders can return a dict."""
     if obj is None:
@@ -107,7 +114,7 @@ def iter_values(obj: Any) -> List[Any]:
 
 
 def subfolders(folder: Any) -> List[Any]:
-    subs = safe(lambda: folder.GetSubFolderList())
+    subs = live(folder.GetSubFolderList, "Folder.GetSubFolderList")
     if subs is None:
         subs = safe(lambda: folder.GetSubFolders())
     return iter_values(subs)
@@ -204,7 +211,7 @@ def tc_to_frames_or_none(tc: Any, fps: float) -> Optional[int]:
 
 def find_folder_by_path(mp: Any, folder_path: str, *, create: bool = False) -> Any:
     parts = [p for p in folder_path.strip("/").split("/") if p]
-    root = safe(mp.GetRootFolder)
+    root = live(mp.GetRootFolder, "MediaPool.GetRootFolder")
     if root is None:
         raise ServalError("Cannot access MediaPool root folder", code="WORKFLOW_ERROR")
     if not parts or (len(parts) == 1 and parts[0].lower() == "master"):
@@ -234,11 +241,11 @@ def track_label(track_type: str, track_index: int) -> str:
 
 
 def track_count(tl: Any, track_type: str) -> int:
-    return int(safe(lambda: tl.GetTrackCount(track_type), 0) or 0)
+    return int(live(lambda: tl.GetTrackCount(track_type), "Timeline.GetTrackCount") or 0)
 
 
 def track_items(tl: Any, track_type: str, track_index: int) -> List[Any]:
-    return iter_values(safe(lambda: tl.GetItemListInTrack(track_type, track_index)))
+    return iter_values(live(lambda: tl.GetItemListInTrack(track_type, track_index), "Timeline.GetItemListInTrack"))
 
 
 def iter_tracks(tl: Any, track_types: Sequence[str] = ALL_TRACK_TYPES) -> Iterator[Tuple[str, int, List[Any]]]:
@@ -278,11 +285,11 @@ def page_guard(resolve: Any, required_page: Optional[str]) -> Iterator[bool]:
         yield False
         return
     want = str(required_page).strip().lower()
-    prev = safe(resolve.GetCurrentPage)
+    prev = live(resolve.GetCurrentPage, "Resolve.GetCurrentPage")
     prev_lc = str(prev).strip().lower() if prev else ""
     switched = False
     if want and prev_lc != want:
-        switched = bool(safe(lambda: resolve.OpenPage(want), False))
+        switched = bool(live(lambda: resolve.OpenPage(want), "Resolve.OpenPage"))
         if not switched:
             raise ServalError(
                 f"Failed to switch Resolve page to {want!r} (current page: {prev_lc or 'unknown'})",
@@ -323,13 +330,13 @@ def _pick_index(items: List[Any], index: Any, out_of_range: str) -> List[Any]:
 
 def resolve_target_items(tl: Any, target: Any) -> List[Any]:
     if target is None or target == "playhead":
-        cur = safe(tl.GetCurrentVideoItem)
+        cur = live(tl.GetCurrentVideoItem, "Timeline.GetCurrentVideoItem")
         if cur is None:
             raise ServalError("No video item at playhead", code="TARGET_NOT_FOUND")
         return [cur]
 
     if target == "selected":
-        items = iter_values(safe(tl.GetSelectedClips))
+        items = iter_values(live(tl.GetSelectedClips, "Timeline.GetSelectedClips"))
         if not items:
             raise ServalError("No timeline items selected", code="TARGET_NOT_FOUND")
         return items
