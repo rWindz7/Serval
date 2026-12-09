@@ -28,6 +28,12 @@ class Op(NamedTuple):
 def _repair_op_spec(entry: Optional[Op], raw_spec: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
     spec = dict(raw_spec)
     repairs: List[str] = []
+    if "dryRun" in spec and "dry_run" in spec and bool(spec["dryRun"]) != bool(spec["dry_run"]):
+        raise ServalError(
+            f"Conflicting dry-run flags: dryRun={spec['dryRun']!r} but dry_run={spec['dry_run']!r}",
+            code="INVALID_PARAMS",
+            fix="Use only 'dryRun'; 'dry_run' is a deprecated alias.",
+        )
     for old, new in (("dry_run", "dryRun"),) + (entry.aliases if entry else ()):
         if new not in spec and old in spec:
             spec[new] = spec.pop(old)
@@ -173,7 +179,7 @@ def run_op(resolve: Any, spec: Dict[str, Any], *, dry_run: bool = False) -> Any:
 
     entry = OPS.get(op)
     spec, repairs = _repair_op_spec(entry, spec)
-    eff_dry = bool(dry_run or spec.get("dryRun", False) or spec.get("dry_run", False))
+    eff_dry = bool(dry_run or spec.get("dryRun", False))
     explicit_page = spec.get("requirePage")
     with page_guard(resolve, explicit_page if not eff_dry else None) as page_switched:
         if entry is None:

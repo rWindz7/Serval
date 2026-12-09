@@ -31,6 +31,19 @@ def test_unknown_command_rejected_without_resolve():
         assert resp["id"] == 1 and resp["ok"] is False and resp["errorDetail"]["code"] == "UNKNOWN_COMMAND", resp
 
 
+def test_conflicting_dry_run_flags_rejected():
+    with Serval() as s:
+        color = "result = timeline.GetItemListInTrack('video', 1)[0].GetClipColor()"
+        before = s.exec(color)
+        spec = {"op": "set_clip_color", "target": "V1:0", "color": "Pink"}
+        r0 = s.fails({**spec, "dryRun": False, "dry_run": True}, "INVALID_PARAMS")
+        assert "dryRun" in r0["error"] and "dry_run" in r0["error"] and "dryRun" in r0["errorDetail"]["fix"], r0
+        assert s.exec(color) == before
+        assert s.op({**spec, "dryRun": True, "dry_run": True})["dryRun"] is True
+        assert s.op({**spec, "dry_run": True})["repairedParams"] == ["dry_run->dryRun"]
+        assert s.exec(color) == before
+
+
 def test_param_and_wire_validation():
     with Serval(SERVAL_CONN_TIMEOUT="0.25") as s:
         for spec in (
