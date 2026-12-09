@@ -128,7 +128,7 @@ mod tests {
     fn audit_log_path_expands_tilde_and_respects_disable() {
         assert_eq!(
             audit_log_path_from_env(Some("~/serval.jsonl"), None, Some("/Users/tester")),
-            Some(PathBuf::from("/Users/tester/serval.jsonl"))
+            Some(absolute(PathBuf::from("/Users/tester/serval.jsonl")))
         );
         assert_eq!(
             audit_log_path_from_env(Some("off"), None, Some("/Users/tester")),
@@ -140,7 +140,7 @@ mod tests {
         );
         assert_eq!(
             audit_log_path_from_env(None, Some("/var/state"), Some("/Users/tester")),
-            Some(PathBuf::from("/var/state/serval/audit.jsonl"))
+            Some(absolute(PathBuf::from("/var/state/serval/audit.jsonl")))
         );
         let cwd = env::current_dir().unwrap();
         assert_eq!(
