@@ -40,8 +40,19 @@ pub fn connect_endpoint(sock: &Path) -> Result<ClientConn, String> {
 pub fn connect_endpoint(endpoint_file: &Path) -> Result<ClientConn, String> {
     let text = fs::read_to_string(endpoint_file)
         .map_err(|e| format!("Failed to read endpoint {}: {e}", endpoint_file.display()))?;
+    let (port, token) = parse_endpoint(&text, endpoint_file)?;
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .map_err(|e| format!("Failed to connect to 127.0.0.1:{port}: {e}"))?;
+    Ok(ClientConn {
+        stream,
+        token: Some(token),
+    })
+}
+
+#[cfg(any(windows, test))]
+fn parse_endpoint(text: &str, endpoint_file: &Path) -> Result<(u16, String), String> {
     let endpoint =
-        json::parse_object(&text, "RPC response must be a JSON object").map_err(|e| {
+        json::parse_object(text, "Endpoint descriptor must be a JSON object").map_err(|e| {
             format!(
                 "Invalid endpoint descriptor {}: {e}",
                 endpoint_file.display()
@@ -59,12 +70,7 @@ pub fn connect_endpoint(endpoint_file: &Path) -> Result<ClientConn, String> {
         .and_then(|t| t.strip_prefix('"')?.strip_suffix('"'))
         .map(str::to_string)
         .ok_or_else(|| format!("Missing token in endpoint {}", endpoint_file.display()))?;
-    let stream = TcpStream::connect(("127.0.0.1", port))
-        .map_err(|e| format!("Failed to connect to 127.0.0.1:{port}: {e}"))?;
-    Ok(ClientConn {
-        stream,
-        token: Some(token),
-    })
+    Ok((port, token))
 }
 
 pub fn call(
@@ -169,6 +175,27 @@ mod tests {
         let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, _) = listener.accept().unwrap();
         (client, server)
+    }
+
+    #[test]
+    fn parse_endpoint_reads_port_and_token_and_labels_bad_descriptors() {
+        let path = Path::new("endpoint.json");
+        assert_eq!(
+            parse_endpoint("{\"port\":4567,\"token\":\"abc\"}", path),
+            Ok((4567, "abc".to_string()))
+        );
+        assert_eq!(
+            parse_endpoint("[1]", path).unwrap_err(),
+            "Invalid endpoint descriptor endpoint.json: Endpoint descriptor must be a JSON object"
+        );
+        assert_eq!(
+            parse_endpoint("{\"port\":0,\"token\":\"abc\"}", path).unwrap_err(),
+            "Missing port in endpoint endpoint.json"
+        );
+        assert_eq!(
+            parse_endpoint("{\"port\":4567}", path).unwrap_err(),
+            "Missing token in endpoint endpoint.json"
+        );
     }
 
     fn request_line() -> String {
