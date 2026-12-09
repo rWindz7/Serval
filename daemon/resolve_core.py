@@ -273,6 +273,31 @@ def as_current_timeline(proj: Any, tl: Any) -> Iterator[None]:
 _TRACK_LETTERS = {"V": "video", "A": "audio", "S": "subtitle"}
 
 
+@contextlib.contextmanager
+def page_guard(resolve: Any, required_page: Optional[str]) -> Iterator[bool]:
+    if not required_page:
+        yield False
+        return
+    want = str(required_page).strip().lower()
+    prev = safe(resolve.GetCurrentPage)
+    prev_lc = str(prev).strip().lower() if prev else ""
+    switched = False
+    if want and prev_lc != want:
+        switched = bool(safe(lambda: resolve.OpenPage(want), False))
+        if not switched:
+            raise ServalError(
+                f"Failed to switch Resolve page to {want!r} (current page: {prev_lc or 'unknown'})",
+                code="PAGE_SWITCH_FAILED",
+                fix="Verify page name (media, cut, edit, fusion, color, fairlight, deliver) and ensure no modal dialog is blocking Resolve.",
+                retryable=True,
+            )
+    try:
+        yield switched
+    finally:
+        if switched and prev_lc:
+            safe(lambda: resolve.OpenPage(prev_lc))
+
+
 def _parse_track_label(label: str) -> Optional[Tuple[str, int]]:
     upper = label.upper()
     if len(upper) >= 2 and upper[0] in _TRACK_LETTERS and upper[1:].isdigit():

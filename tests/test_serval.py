@@ -585,11 +585,11 @@ result = len(mpi.replace_calls)
         assert any("reversed" in w for w in rd["plan"][0]["warnings"])
 
         # The mock reports FPS=24, Frames=240 for A002_REV.mov; ffprobe is faked to disagree.
-        s.exec(f"import wf_conform\nwf_conform._real_ffprobe_info = wf_conform._ffprobe_info\nwf_conform._ffprobe_info = lambda p: {{'fps': 60.0, 'nbFrames': 999, 'duration': 16.65}} if p == {new_rev!r} else None")
+        s.exec(f"import wf_replace\nwf_replace.real_ffprobe_info = wf_replace.ffprobe_info\nwf_replace.ffprobe_info = lambda p: {{'fps': 60.0, 'nbFrames': 999, 'duration': 16.65}} if p == {new_rev!r} else None")
         try:
             s.fails({**rep, "checkFfprobe": True}, "REPLACE_MISMATCH_BLOCKED")
         finally:
-            s.exec("import wf_conform\nwf_conform._ffprobe_info = wf_conform._real_ffprobe_info")
+            s.exec("import wf_replace\nwf_replace.ffprobe_info = wf_replace.real_ffprobe_info")
 
         rl = s.op(rep)
         assert rl["replaced"] == 1 and rl["videoTrackDrifts"] == []
