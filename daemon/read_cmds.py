@@ -249,14 +249,35 @@ def cmd_inspect(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def _prepare_out_path(raw: Any) -> str:
+    out_path = os.path.abspath(os.path.expanduser(str(raw)))
+    parent = os.path.dirname(out_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    return out_path
+
+
+def _export_opts(out_path: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    opts: Dict[str, Any] = {"outputType": "file", "filePath": out_path}
+    if args.get("max_dim"):
+        opts["maxDimension"] = int(args["max_dim"])
+    if args.get("quality"):
+        opts["quality"] = int(args["quality"])
+    return opts
+
+
+def _require_export(res: Any, method: str, where: str = "", *, file_path: Optional[str] = None) -> Dict[str, Any]:
+    if isinstance(res, dict) and res.get("success") and (file_path is None or os.path.isfile(file_path)):
+        return res
+    err = res.get("error") if isinstance(res, dict) else f"{method} returned {res!r}"
+    raise ServalError(f"{method} failed{where}: {err}")
+
+
 def cmd_frame(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     out_path = args.get("out")
     if not out_path:
         raise ServalError("Missing required 'out' file path")
-    out_path = os.path.abspath(os.path.expanduser(str(out_path)))
-    parent = os.path.dirname(out_path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
+    out_path = _prepare_out_path(out_path)
 
     tl = get_timeline(resolve, args.get("timeline"))
     proj = get_project(resolve)
@@ -272,14 +293,7 @@ def cmd_frame(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         tc = safe(tl.GetCurrentTimecode)
         frame_offset = max(0, tc_to_frames(tc, fps) - start_f) if tc else 0
 
-    opts: Dict[str, Any] = {
-        "outputType": "file",
-        "filePath": out_path,
-    }
-    if args.get("max_dim"):
-        opts["maxDimension"] = int(args["max_dim"])
-    if args.get("quality"):
-        opts["quality"] = int(args["quality"])
+    opts = _export_opts(out_path, args)
     roi = args.get("roi")
     if isinstance(roi, (list, tuple)) and len(roi) == 4:
         opts["roiX"] = float(roi[0])
@@ -293,10 +307,7 @@ def cmd_frame(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         res = item.ExportFrame(frame_offset, opts)
     else:
         res = tl.ExportFrame(frame_offset, opts)
-
-    if not isinstance(res, dict) or not res.get("success"):
-        err = res.get("error") if isinstance(res, dict) else f"ExportFrame returned {res!r}"
-        raise ServalError(f"ExportFrame failed: {err}")
+    _require_export(res, "ExportFrame")
 
     return {
         "path": out_path,
@@ -412,9 +423,7 @@ def cmd_diff(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
                 fr,
                 {"outputType": "file", "filePath": fp, "maxDimension": max_dim, "quality": quality},
             )
-            if not isinstance(res, dict) or not res.get("success") or not os.path.isfile(fp):
-                err = res.get("error") if isinstance(res, dict) else f"ExportFrame returned {res!r}"
-                raise ServalError(f"ExportFrame failed on {safe(tl_obj.GetName)!r} @ frame {fr}: {err}")
+            _require_export(res, "ExportFrame", f" on {safe(tl_obj.GetName)!r} @ frame {fr}", file_path=fp)
             paths[fr] = fp
         return paths
 
@@ -471,25 +480,10 @@ def cmd_thumbs(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         raise ServalError("Missing required 'out' file path")
     if not isinstance(frames, list) or not frames:
         raise ServalError("Missing required non-empty 'frames' list")
-    out_path = os.path.abspath(os.path.expanduser(str(out_path)))
-    parent = os.path.dirname(out_path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
+    out_path = _prepare_out_path(out_path)
 
     tl = get_timeline(resolve, args.get("timeline"))
-    opts: Dict[str, Any] = {
-        "outputType": "file",
-        "filePath": out_path,
-    }
-    if args.get("max_dim"):
-        opts["maxDimension"] = int(args["max_dim"])
-    if args.get("quality"):
-        opts["quality"] = int(args["quality"])
-
-    res = tl.ExportThumbnails(frames, opts)
-    if not isinstance(res, dict) or not res.get("success"):
-        err = res.get("error") if isinstance(res, dict) else f"ExportThumbnails returned {res!r}"
-        raise ServalError(f"ExportThumbnails failed: {err}")
+    res = _require_export(tl.ExportThumbnails(frames, _export_opts(out_path, args)), "ExportThumbnails")
 
     return {
         "path": out_path,

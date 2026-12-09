@@ -564,14 +564,19 @@ def _op_trim(resolve: Any, spec: Dict[str, Any]) -> Any:
     return {"results": results}
 
 
+def _move_position(spec: Dict[str, Any]) -> Dict[str, Any]:
+    pos: Dict[str, Any] = {}
+    if spec.get("trackIndex") is not None:
+        pos["trackIndex"] = int(spec["trackIndex"])
+    if spec.get("startFrame") is not None:
+        pos["startFrame"] = float(spec["startFrame"])
+    return pos
+
+
 def _op_move(resolve: Any, spec: Dict[str, Any]) -> Any:
     tl = get_timeline(resolve, spec.get("timeline"))
     items = resolve_target_items(tl, spec.get("target"))
-    pos: Dict[str, Any] = {}
-    if "trackIndex" in spec and spec["trackIndex"] is not None:
-        pos["trackIndex"] = int(spec["trackIndex"])
-    if "startFrame" in spec and spec["startFrame"] is not None:
-        pos["startFrame"] = float(spec["startFrame"])
+    pos = _move_position(spec)
     linked = bool(spec.get("linked", True))
     subframe = bool(spec.get("subframe", False))
     if len(items) == 1:
@@ -587,12 +592,8 @@ def _op_move_items(resolve: Any, spec: Dict[str, Any]) -> Any:
     items = [it for it in raw_items if safe(it.GetType) != "transition"]
     if not items:
         raise ServalError("move_items target resolved to no non-transition clips", code="TARGET_NOT_FOUND")
-    pos: Dict[str, Any] = {}
-    if "trackIndex" in spec and spec["trackIndex"] is not None:
-        pos["trackIndex"] = int(spec["trackIndex"])
-    if "startFrame" in spec and spec["startFrame"] is not None:
-        pos["startFrame"] = float(spec["startFrame"])
-    else:
+    pos = _move_position(spec)
+    if "startFrame" not in pos:
         starts = [float(safe(it.GetStart)) for it in items if safe(it.GetStart) is not None]
         if starts:
             pos["startFrame"] = min(starts)

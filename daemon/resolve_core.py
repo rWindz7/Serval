@@ -270,17 +270,21 @@ def as_current_timeline(proj: Any, tl: Any) -> Iterator[None]:
             safe(lambda: proj.SetCurrentTimeline(prev))
 
 
+_TRACK_LETTERS = {"V": "video", "A": "audio", "S": "subtitle"}
+
+
+def _parse_track_label(label: str) -> Optional[Tuple[str, int]]:
+    upper = label.upper()
+    if len(upper) >= 2 and upper[0] in _TRACK_LETTERS and upper[1:].isdigit():
+        return _TRACK_LETTERS[upper[0]], int(upper[1:])
+    return None
+
+
 def _parse_string_selector(selector: str) -> Dict[str, Any]:
     track_part, sep, idx_part = selector.partition(":")
-    if (
-        sep
-        and len(track_part) >= 2
-        and track_part[0].upper() in ("V", "A", "S")
-        and track_part[1:].isdigit()
-        and idx_part
-        and (idx_part.isdigit() or (idx_part[0] == "-" and idx_part[1:].isdigit()))
-    ):
-        return {"track": track_part, "index": int(idx_part)}
+    track = _parse_track_label(track_part) if sep else None
+    if track and idx_part and (idx_part.isdigit() or (idx_part[0] == "-" and idx_part[1:].isdigit())):
+        return {"trackType": track[0], "trackIndex": track[1], "index": int(idx_part)}
     return {"name": selector}
 
 
@@ -322,15 +326,10 @@ def resolve_target_items(tl: Any, target: Any) -> List[Any]:
     track_index = target.get("trackIndex")
     track_spec = target.get("track")
     if isinstance(track_spec, str) and track_spec:
-        upper = track_spec.upper()
-        if upper[0] in ("V", "A", "S") and upper[1:].isdigit():
-            track_type = {"V": "video", "A": "audio", "S": "subtitle"}[upper[0]]
-            track_index = int(upper[1:])
-        else:
-            track_type = track_spec.lower()
+        track_type, track_index = _parse_track_label(track_spec) or (track_spec.lower(), track_index)
 
     if track_type and track_index is not None:
-        items = iter_values(safe(lambda: tl.GetItemListInTrack(track_type, int(track_index))))
+        items = track_items(tl, track_type, int(track_index))
         if "index" in target and target["index"] is not None:
             return _pick_index(
                 items,
