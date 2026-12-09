@@ -88,10 +88,6 @@ def _parse_local_ipv4s(*, primary_only: bool = True) -> List[str]:
     return ips
 
 
-def _lan_ipv4s() -> List[str]:
-    return _parse_local_ipv4s(primary_only=True)
-
-
 def _local_host_identities() -> Tuple[Set[str], Set[str]]:
     local_ips: Set[str] = {"127.0.0.1", "::1"}
     local_ips.update(_parse_local_ipv4s(primary_only=False))
@@ -233,7 +229,7 @@ class ResolveSession:
         # 2. macOS LAN-IP fallback (Resolve occasionally binds scripting IPC to LAN IP)
         if not self._mock_module and sys.platform == "darwin":
             lan_timeout = min(2.0, handshake_timeout)
-            for ip in _lan_ipv4s():
+            for ip in _parse_local_ipv4s(primary_only=True):
                 h = _settled_value(_call_with_timeout(lambda addr=ip: dvr.scriptapp("Resolve", addr), timeout=lan_timeout))
                 if h is not None:
                     return h

@@ -363,15 +363,13 @@ def _find_media_pool_items(mp: Any, names: Optional[List[str]] = None, ids: Opti
 
 
 def _current_library(pm: Any) -> Any:
-    if pm is None:
-        return None
     lib = _safe(lambda: pm.GetCurrentProjectLibrary())
     if lib is not None:
         return lib
     return _safe(lambda: pm.GetCurrentDatabase())
 
 
-def _live_handles_or_force_reconnect(resolve: Any) -> Tuple[Any, str]:
+def _live_handles(resolve: Any) -> Tuple[Any, str]:
     pm = resolve.GetProjectManager()
     if pm is None:
         raise StaleHandleError("Resolve handle returned None for GetProjectManager() (stale or disconnected)")
@@ -382,7 +380,7 @@ def _live_handles_or_force_reconnect(resolve: Any) -> Tuple[Any, str]:
 
 
 def cmd_status(resolve: Any) -> Dict[str, Any]:
-    pm, version = _live_handles_or_force_reconnect(resolve)
+    pm, version = _live_handles(resolve)
     proj = _safe(pm.GetCurrentProject)
     tl = _safe(proj.GetCurrentTimeline) if proj else None
     return {
@@ -408,7 +406,7 @@ def cmd_inspect(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     include_render = bool(args.get("render", False))
     timeline_name = args.get("timeline")
 
-    pm, version = _live_handles_or_force_reconnect(resolve)
+    pm, version = _live_handles(resolve)
 
     proj = _safe(pm.GetCurrentProject)
     out: Dict[str, Any] = {

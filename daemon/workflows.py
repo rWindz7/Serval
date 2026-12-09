@@ -649,9 +649,7 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
                 restore_calls_ok = True
                 if end_before > end_after:
                     restore_calls_ok = bool(_safe(lambda: it.SetEnd(float(end_before), False, False), False)) and restore_calls_ok
-                if start_before < start_after:
-                    restore_calls_ok = bool(_safe(lambda: it.SetStart(float(start_before), False, False), False)) and restore_calls_ok
-                if start_before > start_after:
+                if start_before != start_after:
                     restore_calls_ok = bool(_safe(lambda: it.SetStart(float(start_before), False, False), False)) and restore_calls_ok
                 if end_before < end_after:
                     restore_calls_ok = bool(_safe(lambda: it.SetEnd(float(end_before), False, False), False)) and restore_calls_ok
@@ -1344,8 +1342,7 @@ def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool)
     base_settings["TargetDir"] = target_dir
 
     jobs_raw = spec.get("jobs")
-    jobs_given = jobs_raw is not None
-    if not jobs_given:
+    if jobs_raw is None:
         jobs: List[Dict[str, Any]] = [{}]
     elif not isinstance(jobs_raw, list):
         raise ServalError("'jobs' must be a list of render job objects", code="INVALID_PARAMS")
@@ -1411,8 +1408,13 @@ def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool)
             s.update(extra)
         normalized_jobs.append(s)
 
+    def with_export(out: Dict[str, Any]) -> Dict[str, Any]:
+        if export_spec:
+            out["exportTimeline"] = op_export_timeline(resolve, export_spec, dry_run=dry_run)
+        return out
+
     if dry_run:
-        out: Dict[str, Any] = {
+        return with_export({
             "dryRun": True,
             "timeline": _safe(tl.GetName),
             "preset": preset,
@@ -1422,22 +1424,16 @@ def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool)
             "startRender": start_render and len(normalized_jobs) > 0,
             "warnings": warnings,
             "jobs": normalized_jobs,
-        }
-        if export_spec:
-            out["exportTimeline"] = op_export_timeline(resolve, export_spec, dry_run=True)
-        return out
+        })
 
     if not normalized_jobs:
-        result_empty: Dict[str, Any] = {
+        return with_export({
             "dryRun": False,
             "timeline": _safe(tl.GetName),
             "queuedJobIds": [],
             "started": False,
             "warnings": warnings,
-        }
-        if export_spec:
-            result_empty["exportTimeline"] = op_export_timeline(resolve, export_spec, dry_run=False)
-        return result_empty
+        })
 
     os.makedirs(target_dir, exist_ok=True)
     if not proj.SetCurrentTimeline(tl):
@@ -1474,16 +1470,13 @@ def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool)
     if start_render and queued_ids:
         started = bool(proj.StartRendering(queued_ids))
 
-    result: Dict[str, Any] = {
+    return with_export({
         "dryRun": False,
         "timeline": _safe(tl.GetName),
         "queuedJobIds": queued_ids,
         "started": started,
         "warnings": warnings,
-    }
-    if export_spec:
-        result["exportTimeline"] = op_export_timeline(resolve, export_spec, dry_run=False)
-    return result
+    })
 
 
 def op_set_color_space_batch(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
@@ -1580,7 +1573,6 @@ def op_decompose_compound(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) 
 
     compounds: List[Tuple[Any, Any, Any, List[str]]] = []
     skipped_non_compounds: List[Dict[str, Any]] = []
-    warnings: List[str] = []
     for it in raw_items:
         uid = _safe(it.GetUniqueId)
         name = _safe(it.GetName)
@@ -1602,21 +1594,22 @@ def op_decompose_compound(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) 
                     linked_uids.append(str(luid))
         compounds.append((it, uid, name, linked_uids))
 
+    skipped_report: Dict[str, Any] = {}
     if skipped_non_compounds:
-        warnings.append(f"skipped_{len(skipped_non_compounds)}_non_compound_items")
+        skipped_report = {
+            "skippedNonCompounds": skipped_non_compounds,
+            "warnings": [f"skipped_{len(skipped_non_compounds)}_non_compound_items"],
+        }
 
     if dry_run:
-        out_dr: Dict[str, Any] = {
+        return {
             "dryRun": True,
             "timeline": _safe(tl.GetName),
             "decomposeLinked": decompose_linked,
             "wouldDecompose": len(compounds),
             "targets": [{"id": uid, "name": name} for _, uid, name, _ in compounds],
+            **skipped_report,
         }
-        if skipped_non_compounds:
-            out_dr["skippedNonCompounds"] = skipped_non_compounds
-            out_dr["warnings"] = warnings
-        return out_dr
 
     results = []
     already_decomposed: Set[str] = set()
@@ -1632,14 +1625,11 @@ def op_decompose_compound(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) 
                 already_decomposed.update(linked_uids)
         results.append({"id": uid, "name": name, "ok": ok})
 
-    out_live: Dict[str, Any] = {
+    return {
         "dryRun": False,
         "timeline": _safe(tl.GetName),
         "decomposed": sum(1 for r in results if r["ok"]),
         "failed": sum(1 for r in results if not r["ok"]),
         "results": results,
+        **skipped_report,
     }
-    if skipped_non_compounds:
-        out_live["skippedNonCompounds"] = skipped_non_compounds
-        out_live["warnings"] = warnings
-    return out_live
