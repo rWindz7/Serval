@@ -999,6 +999,14 @@ fn cleanup_stopped_daemon_files(sock: &Path, pid_file: &Path, expected_pid: i32)
     }
 }
 
+fn exited(pid: i32, grace: Duration) -> bool {
+    wait_for_exit(pid, grace) || !is_serval_daemon_process(pid)
+}
+
+fn daemon_running(sock: &Path, pid_file: &Path) -> bool {
+    connect_endpoint(sock).is_ok() || read_pid_file(pid_file).is_some_and(is_serval_daemon_process)
+}
+
 fn stop_daemon() -> Result<Output, CliError> {
     let sock = socket_path();
     let pid_file = pid_path();
@@ -1012,9 +1020,9 @@ fn stop_daemon() -> Result<Output, CliError> {
                 .filter(|p| *p > 1)
                 .or(pid_from_file);
             if let Some(p) = pid {
-                if !wait_for_exit(p, Duration::from_secs(3)) && is_serval_daemon_process(p) {
+                if !exited(p, Duration::from_secs(3)) {
                     terminate_process(p);
-                    if !wait_for_exit(p, Duration::from_secs(2)) && is_serval_daemon_process(p) {
+                    if !exited(p, Duration::from_secs(2)) {
                         return Err(format!(
                             "Serval daemon (pid {p}) did not exit after shutdown and terminate"
                         )
@@ -1026,23 +1034,24 @@ fn stop_daemon() -> Result<Output, CliError> {
             Ok(Output::Json(reply))
         }
         Err(rpc_err) => {
-            if let Some(p) = pid_from_file {
-                if is_serval_daemon_process(p) {
-                    terminate_process(p);
-                    if wait_for_exit(p, Duration::from_secs(3)) || !is_serval_daemon_process(p) {
-                        cleanup_stopped_daemon_files(&sock, &pid_file, p);
-                        return Ok(Output::json(format!(
-                            "{{\"ok\":true,\"data\":{{\"stopping\":true,\"pid\":{p},\"escalated\":\"SIGTERM\",\"exited\":true}}}}"
-                        )));
-                    }
-                    return Err(format!(
-                        "Serval daemon (pid {p}) did not exit after terminate (RPC error: {rpc_err})"
-                    )
-                    .into());
-                }
+            let Some(p) = pid_from_file else {
+                return Err(rpc_err);
+            };
+            if !is_serval_daemon_process(p) {
                 cleanup_stopped_daemon_files(&sock, &pid_file, p);
+                return Err(rpc_err);
             }
-            Err(rpc_err)
+            terminate_process(p);
+            if !exited(p, Duration::from_secs(3)) {
+                return Err(format!(
+                    "Serval daemon (pid {p}) did not exit after terminate (RPC error: {rpc_err})"
+                )
+                .into());
+            }
+            cleanup_stopped_daemon_files(&sock, &pid_file, p);
+            Ok(Output::json(format!(
+                "{{\"ok\":true,\"data\":{{\"stopping\":true,\"pid\":{p},\"escalated\":\"SIGTERM\",\"exited\":true}}}}"
+            )))
         }
     }
 }
@@ -1050,18 +1059,13 @@ fn stop_daemon() -> Result<Output, CliError> {
 fn restart_daemon() -> Result<Output, CliError> {
     let sock = socket_path();
     let pid_file = pid_path();
-    let pid_from_file = read_pid_file(&pid_file);
-    let has_running =
-        connect_endpoint(&sock).is_ok() || pid_from_file.is_some_and(is_serval_daemon_process);
-    if has_running {
+    if daemon_running(&sock, &pid_file) {
         if let Err(e) = stop_daemon() {
-            if connect_endpoint(&sock).is_ok()
-                || read_pid_file(&pid_file).is_some_and(is_serval_daemon_process)
-            {
+            if daemon_running(&sock, &pid_file) {
                 return Err(e);
             }
         }
-    } else if let Some(stale_pid) = pid_from_file {
+    } else if let Some(stale_pid) = read_pid_file(&pid_file) {
         cleanup_stopped_daemon_files(&sock, &pid_file, stale_pid);
     }
     rpc("ping", "{}", 10)
