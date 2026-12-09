@@ -5,7 +5,7 @@ import os
 import re
 import shutil
 import subprocess
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
 from resolve_core import (
     ServalError,
@@ -432,20 +432,272 @@ def op_conform_audit(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Di
     }
 
 
+class _TakeSource(NamedTuple):
+    mpi: Any
+    uid: Any
+    path: str
+    fps: float
+    start_tc: Any
+    is_still: bool
+
+
+def _take_source(mpi: Any, tl_fps: float) -> _TakeSource:
+    path = _clip_prop(mpi, "File Path") or ""
+    clip_type = _clip_prop(mpi, "Type") or ""
+    return _TakeSource(
+        mpi=mpi,
+        uid=_safe(mpi.GetUniqueId),
+        path=path,
+        fps=_parse_fps(_clip_prop(mpi, "FPS"), tl_fps),
+        start_tc=_clip_prop(mpi, "Start TC"),
+        is_still=_is_still_clip(clip_type, path, _clip_prop(mpi, "Frames")),
+    )
+
+
+class _TakeOptions(NamedTuple):
+    unlink_audio: bool
+    select_new: bool
+    allow_tail_fallback: bool
+    restore_still_range: bool
+    color_after: Any
+
+
+def _mapping_target(entry: Dict[str, Any]) -> Any:
+    if entry.get("target") is not None:
+        return entry["target"]
+    if entry.get("clipId"):
+        return {"id": entry["clipId"]}
+    if entry.get("clipName"):
+        return {"name": entry["clipName"], "track": entry.get("track", "video")}
+    return None
+
+
+def _already_conformed(cur_mpi: Any, src: _TakeSource) -> bool:
+    if (_safe(cur_mpi.GetUniqueId) if cur_mpi else None) == src.uid:
+        return True
+    cur_path = _clip_prop(cur_mpi, "File Path") or ""
+    return bool(src.path and cur_path and os.path.realpath(cur_path) == os.path.realpath(src.path))
+
+
+def _take_range(
+    entry: Dict[str, Any],
+    cur_mpi: Any,
+    src: _TakeSource,
+    tl_fps: float,
+    dur_before: Any,
+    left_offset: Any,
+) -> Tuple[Any, Any, Optional[int]]:
+    sf = entry.get("startFrame")
+    ef = entry.get("endFrame")
+    if src.is_still:
+        # Stills must pass explicit (start, end) or Resolve truncates them to 250 frames
+        # (including when caller provided startFrame without endFrame).
+        if sf is None:
+            sf = 0
+        if ef is None:
+            ef = int(sf) + int(round(dur_before))
+        return sf, ef, None
+    if sf is not None or ef is not None:
+        return sf, ef, None
+    cur_start_tc = _clip_prop(cur_mpi, "Start TC")
+    cur_fps = _parse_fps(_clip_prop(cur_mpi, "FPS"), tl_fps)
+    cur_tc_frames = _tc_to_frames_or_none(cur_start_tc, cur_fps)
+    new_tc_frames = _tc_to_frames_or_none(src.start_tc, src.fps)
+    if cur_tc_frames is not None and new_tc_frames is not None and abs(cur_fps - src.fps) < 0.05:
+        sf = int(round(cur_tc_frames + float(left_offset) * (cur_fps / tl_fps) - new_tc_frames))
+        if sf < 0:
+            return None, None, sf
+    elif entry.get("useLeftOffset"):
+        sf = int(round(float(left_offset) * (src.fps / tl_fps)))
+    else:
+        return None, None, None
+    return sf, sf + int(round(dur_before * (src.fps / tl_fps))), None
+
+
+def _link_group(it: Any) -> Tuple[List[Any], List[str]]:
+    seen: Set[str] = set()
+    objs: List[Any] = []
+    ids: List[str] = []
+    for obj in [it] + _iter_values(_safe(it.GetLinkedItems)):
+        uid = _safe(obj.GetUniqueId)
+        key = str(uid) if uid else f"obj:{id(obj)}"
+        if key in seen:
+            continue
+        seen.add(key)
+        objs.append(obj)
+        if uid:
+            ids.append(str(uid))
+    return objs, ids
+
+
+def _add_take(it: Any, mpi: Any, sf: Any, ef: Any, allow_tail_fallback: bool) -> bool:
+    if sf is None:
+        return bool(it.AddTake(mpi))
+    if ef is None:
+        return bool(it.AddTake(mpi, int(sf)))
+    if bool(it.AddTake(mpi, int(sf), int(ef))):
+        return True
+    return allow_tail_fallback and bool(it.AddTake(mpi, int(sf)))
+
+
+def _select_last_take(it: Any, warnings: List[str]) -> Optional[int]:
+    tcount = int(_safe(it.GetTakesCount, 0) or 0)
+    if tcount <= 0:
+        return None
+    if bool(_safe(lambda: it.SelectTakeByIndex(tcount), False)):
+        return tcount
+    warnings.append(f"SelectTakeByIndex({tcount}) returned False")
+    return None
+
+
+def _restore_still_range(it: Any, start_before: Any, end_before: Any, start_after: Any, end_after: Any) -> bool:
+    calls_ok = True
+    if end_before > end_after:
+        calls_ok = bool(_safe(lambda: it.SetEnd(float(end_before), False, False), False)) and calls_ok
+    if start_before != start_after:
+        calls_ok = bool(_safe(lambda: it.SetStart(float(start_before), False, False), False)) and calls_ok
+    if end_before < end_after:
+        calls_ok = bool(_safe(lambda: it.SetEnd(float(end_before), False, False), False)) and calls_ok
+    return calls_ok
+
+
+def _plan_take(
+    it: Any,
+    cur_mpi: Any,
+    entry: Dict[str, Any],
+    src: _TakeSource,
+    tl_fps: float,
+) -> Tuple[Dict[str, Any], Tuple[List[Any], List[str]], Optional[int]]:
+    start_before = _safe(it.GetStart)
+    end_before = _safe(it.GetEnd)
+    dur_before = _safe(it.GetDuration) or 0
+    left_offset = _safe(it.GetLeftOffset) or 0
+
+    # Warn on retimed clips (AddTake returns False when RetimeProcess != 0 or speed != 100%)
+    # Note: Resolve reports Percentage == 0.0 for stills; do not false-warn on stills,
+    # but DO warn on 0% freeze frames and <0% reversed non-still clips.
+    spd = _safe(it.GetSpeed)
+    pct = spd.get("Percentage") if isinstance(spd, dict) else None
+    warnings: List[str] = []
+    if not src.is_still and pct is not None and abs(float(pct) - 100.0) > 1e-3:
+        warnings.append(f"retimed_clip(percentage={pct}); AddTake may return False")
+
+    sf, ef, negative_offset = _take_range(entry, cur_mpi, src, tl_fps, dur_before, left_offset)
+    if negative_offset is not None:
+        warnings.append(f"negative_start_tc_offset(calc_left={negative_offset}); new media starts after proxy in-point")
+
+    link_group = _link_group(it)
+    row = {
+        "id": _safe(it.GetUniqueId),
+        "name": _safe(it.GetName),
+        "start": start_before,
+        "end": end_before,
+        "leftOffset": left_offset,
+        "newMediaName": _safe(src.mpi.GetName),
+        "newMediaId": src.uid,
+        "startFrame": sf,
+        "endFrame": ef,
+        "isStill": src.is_still,
+        "linkedGroupSize": len(link_group[1]),
+        "warnings": warnings,
+    }
+    return row, link_group, negative_offset
+
+
+def _apply_take(
+    tl: Any,
+    it: Any,
+    src: _TakeSource,
+    plan: Dict[str, Any],
+    link_group: Tuple[List[Any], List[str]],
+    options: _TakeOptions,
+) -> Tuple[bool, Dict[str, Any], Optional[List[str]]]:
+    link_objs, linked_ids = link_group
+    # Unlink the full audio link group before AddTake so linked audio is not overwritten
+    unlinked = False
+    if options.unlink_audio and len(link_objs) > 1:
+        unlinked = bool(_safe(lambda: tl.SetClipsLinked(link_objs, False), False))
+
+    if not _add_take(it, src.mpi, plan["startFrame"], plan["endFrame"], options.allow_tail_fallback):
+        if unlinked:
+            _safe(lambda: tl.SetClipsLinked(link_objs, True))
+        return False, {**plan, "error": "AddTake returned False"}, None
+
+    warnings = plan["warnings"]
+    selected_idx = _select_last_take(it, warnings) if options.select_new else None
+    if options.color_after:
+        _safe(lambda: it.SetClipColor(str(options.color_after)))
+
+    start_before, end_before = plan["start"], plan["end"]
+    start_after = _safe(it.GetStart)
+    end_after = _safe(it.GetEnd)
+
+    # Resolve 21.2.1 clamps 1-frame stills after AddTake/SelectTakeByIndex (e.g. to 1f);
+    # auto-restore original [start_before, end_before] via 21.2.1 SetStart/SetEnd
+    # using expand-first ordering so the interval never collapses to 0 length.
+    still_range_restored = False
+    if (
+        src.is_still
+        and options.restore_still_range
+        and None not in (start_before, end_before, start_after, end_after)
+        and (start_after != start_before or end_after != end_before)
+    ):
+        calls_ok = _restore_still_range(it, start_before, end_before, start_after, end_after)
+        start_after = _safe(it.GetStart)
+        end_after = _safe(it.GetEnd)
+        if start_after == start_before and end_after == end_before:
+            still_range_restored = True
+        else:
+            warnings.append(
+                f"still_range_restore_failed(wanted=[{start_before},{end_before}], got=[{start_after},{end_after}], apiOk={calls_ok})"
+            )
+
+    left_after = _safe(it.GetLeftOffset)
+    drift = []
+    if start_after != start_before:
+        drift.append(f"start:{start_before}->{start_after}")
+    if end_after != end_before:
+        drift.append(f"end:{end_before}->{end_after}")
+
+    row: Dict[str, Any] = {
+        "id": plan["id"],
+        "nameBefore": plan["name"],
+        "nameAfter": _safe(it.GetName),
+        "selectedTake": selected_idx,
+        "unlinkedAudio": unlinked,
+        "start": start_after,
+        "end": end_after,
+        "leftOffset": left_after,
+        "drift": drift,
+        "warnings": warnings,
+    }
+    if still_range_restored:
+        row["stillRangeRestored"] = True
+    return True, row, linked_ids if unlinked else None
+
+
+def _transitions_delta(before: Dict[str, int], after: Dict[str, int]) -> Dict[str, int]:
+    return {
+        k: after.get(k, 0) - before.get(k, 0)
+        for k in set(before) | set(after)
+        if after.get(k, 0) != before.get(k, 0)
+    }
+
+
 def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
     proj = _get_project(resolve)
     mp = proj.GetMediaPool()
     tl = _get_timeline(resolve, spec.get("timeline"))
     tl_fps = _timeline_fps(tl, proj)
-
     mappings = _require_list(spec, "mappings", "add_take_conform")
-
-    unlink_audio = bool(spec.get("unlinkAudio", True))
-    select_new = bool(spec.get("selectNewTake", True))
     skip_if_matched = bool(spec.get("skipIfMatched", True))
-    allow_tail_fallback = bool(spec.get("allowTailFallback", False))
-    restore_still_range = bool(spec.get("restoreStillRange", True))
-    color_after = spec.get("colorAfter")
+    options = _TakeOptions(
+        unlink_audio=bool(spec.get("unlinkAudio", True)),
+        select_new=bool(spec.get("selectNewTake", True)),
+        allow_tail_fallback=bool(spec.get("allowTailFallback", False)),
+        restore_still_range=bool(spec.get("restoreStillRange", True)),
+        color_after=spec.get("colorAfter"),
+    )
     limit = spec.get("limit")
 
     mp_index = MediaPoolIndex(mp)
@@ -469,17 +721,10 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
         if not isinstance(entry, dict):
             failed.append({"mappingIndex": m_idx, "error": "Mapping entry must be an object"})
             continue
-
-        target_sel = entry.get("target")
+        target_sel = _mapping_target(entry)
         if target_sel is None:
-            if entry.get("clipId"):
-                target_sel = {"id": entry["clipId"]}
-            elif entry.get("clipName"):
-                target_sel = {"name": entry["clipName"], "track": entry.get("track", "video")}
-            else:
-                failed.append({"mappingIndex": m_idx, "error": "Missing target / clipId / clipName"})
-                continue
-
+            failed.append({"mappingIndex": m_idx, "error": "Missing target / clipId / clipName"})
+            continue
         try:
             raw_items = _resolve_target_items(tl, target_sel)
         except Exception as exc:
@@ -501,208 +746,35 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
         except Exception as exc:
             failed.append({"mappingIndex": m_idx, "target": target_sel, "error": str(exc)})
             continue
-
-        new_uid = _safe(new_mpi.GetUniqueId)
-        new_path = _clip_prop(new_mpi, "File Path") or ""
-        new_type = _clip_prop(new_mpi, "Type") or ""
-        new_fps = _parse_fps(_clip_prop(new_mpi, "FPS"), tl_fps)
-        new_start_tc = _clip_prop(new_mpi, "Start TC")
+        src = _take_source(new_mpi, tl_fps)
 
         for it in items:
             if _take_limit_reached():
                 break
-
-            uid = _safe(it.GetUniqueId)
-            name = _safe(it.GetName)
             cur_mpi = _safe(it.GetMediaPoolItem)
-            cur_uid = _safe(cur_mpi.GetUniqueId) if cur_mpi else None
-            cur_path = (_clip_prop(cur_mpi, "File Path") if cur_mpi else "") or ""
-
-            already_conformed = cur_uid == new_uid or bool(
-                new_path and cur_path and os.path.realpath(cur_path) == os.path.realpath(new_path)
-            )
-            if skip_if_matched and already_conformed:
-                skipped.append({"id": uid, "name": name, "reason": "already_conformed"})
+            if skip_if_matched and _already_conformed(cur_mpi, src):
+                skipped.append({"id": _safe(it.GetUniqueId), "name": _safe(it.GetName), "reason": "already_conformed"})
                 continue
 
             takes_attempted += 1
-
-            start_before = _safe(it.GetStart)
-            end_before = _safe(it.GetEnd)
-            dur_before = _safe(it.GetDuration) or 0
-            left_offset_tl_frames = _safe(it.GetLeftOffset) or 0
-
-            sf = entry.get("startFrame")
-            ef = entry.get("endFrame")
-            new_frames = _clip_prop(new_mpi, "Frames")
-            is_still = _is_still_clip(new_type, new_path, new_frames)
-
-            # Warn on retimed clips (AddTake returns False when RetimeProcess != 0 or speed != 100%)
-            # Note: Resolve reports Percentage == 0.0 for stills; do not false-warn on stills,
-            # but DO warn on 0% freeze frames and <0% reversed non-still clips.
-            spd = _safe(it.GetSpeed)
-            pct = spd.get("Percentage") if isinstance(spd, dict) else None
-            warnings: List[str] = []
-            negative_offset: Optional[int] = None
-            if not is_still and pct is not None and abs(float(pct) - 100.0) > 1e-3:
-                warnings.append(f"retimed_clip(percentage={pct}); AddTake may return False")
-
-            if is_still:
-                # Stills must pass explicit (start, end) or Resolve truncates them to 250 frames
-                # (including when caller provided startFrame without endFrame).
-                if sf is None:
-                    sf = 0
-                if ef is None:
-                    ef = int(sf) + int(round(dur_before))
-            elif sf is None and ef is None:
-                cur_start_tc = _clip_prop(cur_mpi, "Start TC") if cur_mpi else None
-                cur_fps = _parse_fps(_clip_prop(cur_mpi, "FPS") if cur_mpi else None, tl_fps)
-                p_tc_f = _tc_to_frames_or_none(cur_start_tc, cur_fps)
-                n_tc_f = _tc_to_frames_or_none(new_start_tc, new_fps)
-                if p_tc_f is not None and n_tc_f is not None and abs(cur_fps - new_fps) < 0.05:
-                    left_in_src = float(left_offset_tl_frames) * (cur_fps / tl_fps)
-                    calc_left = int(round(p_tc_f + left_in_src - n_tc_f))
-                    if calc_left >= 0:
-                        sf = calc_left
-                        ef = calc_left + int(round(dur_before * (new_fps / tl_fps)))
-                    else:
-                        negative_offset = calc_left
-                        warnings.append(
-                            f"negative_start_tc_offset(calc_left={calc_left}); new media starts after proxy in-point"
-                        )
-                elif entry.get("useLeftOffset"):
-                    sf = int(round(float(left_offset_tl_frames) * (new_fps / tl_fps)))
-                    ef = sf + int(round(dur_before * (new_fps / tl_fps)))
-
-            linked = _iter_values(_safe(it.GetLinkedItems))
-            seen_link_keys: Set[str] = set()
-            link_group_objs: List[Any] = []
-            linked_ids: List[str] = []
-            for obj in [it] + linked:
-                ouid = _safe(obj.GetUniqueId)
-                k = str(ouid) if ouid else f"obj:{id(obj)}"
-                if k in seen_link_keys:
-                    continue
-                seen_link_keys.add(k)
-                link_group_objs.append(obj)
-                if ouid:
-                    linked_ids.append(str(ouid))
-
-            plan_row: Dict[str, Any] = {
-                "id": uid,
-                "name": name,
-                "start": start_before,
-                "end": end_before,
-                "leftOffset": left_offset_tl_frames,
-                "newMediaName": _safe(new_mpi.GetName),
-                "newMediaId": new_uid,
-                "startFrame": sf,
-                "endFrame": ef,
-                "isStill": is_still,
-                "linkedGroupSize": len(linked_ids),
-                "warnings": warnings,
-            }
-
+            plan, link_group, negative_offset = _plan_take(it, cur_mpi, entry, src, tl_fps)
             if dry_run:
-                planned.append(plan_row)
+                planned.append(plan)
                 continue
-
-            if negative_offset is not None and not allow_tail_fallback:
+            if negative_offset is not None and not options.allow_tail_fallback:
                 failed.append({
-                    **plan_row,
+                    **plan,
                     "error": f"Computed negative startFrame ({negative_offset}); new media starts after proxy in-point (pass allowTailFallback=true or explicit startFrame to override)",
                 })
                 continue
 
-            # Unlink the full audio link group before AddTake so linked audio is not overwritten
-            unlinked = False
-            if unlink_audio and len(link_group_objs) > 1:
-                unlinked = bool(_safe(lambda: tl.SetClipsLinked(link_group_objs, False), False))
-
-            if sf is not None and ef is not None:
-                ok = bool(it.AddTake(new_mpi, int(sf), int(ef)))
-                if not ok and allow_tail_fallback:
-                    ok = bool(it.AddTake(new_mpi, int(sf)))
-            elif sf is not None:
-                ok = bool(it.AddTake(new_mpi, int(sf)))
-            else:
-                ok = bool(it.AddTake(new_mpi))
-
+            ok, row, saved_ids = _apply_take(tl, it, src, plan, link_group, options)
             if not ok:
-                if unlinked:
-                    _safe(lambda: tl.SetClipsLinked(link_group_objs, True))
-                failed.append({**plan_row, "error": "AddTake returned False"})
+                failed.append(row)
                 continue
-
-            if unlinked:
-                saved_link_groups.append(linked_ids)
-
-            selected_idx = None
-            if select_new:
-                tcount = int(_safe(it.GetTakesCount, 0) or 0)
-                if tcount > 0:
-                    if bool(_safe(lambda: it.SelectTakeByIndex(tcount), False)):
-                        selected_idx = tcount
-                    else:
-                        warnings.append(f"SelectTakeByIndex({tcount}) returned False")
-
-            if color_after:
-                _safe(lambda: it.SetClipColor(str(color_after)))
-
-            start_after = _safe(it.GetStart)
-            end_after = _safe(it.GetEnd)
-
-            # Resolve 21.2.1 clamps 1-frame stills after AddTake/SelectTakeByIndex (e.g. to 1f);
-            # auto-restore original [start_before, end_before] via 21.2.1 SetStart/SetEnd
-            # using expand-first ordering so the interval never collapses to 0 length.
-            still_range_restored = False
-            if (
-                is_still
-                and restore_still_range
-                and start_before is not None
-                and end_before is not None
-                and start_after is not None
-                and end_after is not None
-                and (start_after != start_before or end_after != end_before)
-            ):
-                restore_calls_ok = True
-                if end_before > end_after:
-                    restore_calls_ok = bool(_safe(lambda: it.SetEnd(float(end_before), False, False), False)) and restore_calls_ok
-                if start_before != start_after:
-                    restore_calls_ok = bool(_safe(lambda: it.SetStart(float(start_before), False, False), False)) and restore_calls_ok
-                if end_before < end_after:
-                    restore_calls_ok = bool(_safe(lambda: it.SetEnd(float(end_before), False, False), False)) and restore_calls_ok
-                start_after = _safe(it.GetStart)
-                end_after = _safe(it.GetEnd)
-                if start_after == start_before and end_after == end_before:
-                    still_range_restored = True
-                else:
-                    warnings.append(
-                        f"still_range_restore_failed(wanted=[{start_before},{end_before}], got=[{start_after},{end_after}], apiOk={restore_calls_ok})"
-                    )
-
-            left_after = _safe(it.GetLeftOffset)
-            drift = []
-            if start_after != start_before:
-                drift.append(f"start:{start_before}->{start_after}")
-            if end_after != end_before:
-                drift.append(f"end:{end_before}->{end_after}")
-
-            row_out: Dict[str, Any] = {
-                "id": uid,
-                "nameBefore": name,
-                "nameAfter": _safe(it.GetName),
-                "selectedTake": selected_idx,
-                "unlinkedAudio": unlinked,
-                "start": start_after,
-                "end": end_after,
-                "leftOffset": left_after,
-                "drift": drift,
-                "warnings": warnings,
-            }
-            if still_range_restored:
-                row_out["stillRangeRestored"] = True
-            succeeded.append(row_out)
+            if saved_ids is not None:
+                saved_link_groups.append(saved_ids)
+            succeeded.append(row)
 
     if dry_run:
         return {
@@ -718,12 +790,6 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
         }
 
     transitions_after = _count_transitions(tl)
-    transitions_delta = {
-        k: transitions_after.get(k, 0) - transitions_before.get(k, 0)
-        for k in set(transitions_before) | set(transitions_after)
-        if transitions_after.get(k, 0) != transitions_before.get(k, 0)
-    }
-
     return {
         "dryRun": False,
         "timeline": _safe(tl.GetName),
@@ -732,7 +798,7 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
         "failedCount": len(failed),
         "transitionsBefore": transitions_before,
         "transitionsAfter": transitions_after,
-        "transitionsDelta": transitions_delta,
+        "transitionsDelta": _transitions_delta(transitions_before, transitions_after),
         "savedLinkGroups": saved_link_groups,
         "succeeded": succeeded,
         "skipped": skipped,
