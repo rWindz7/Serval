@@ -226,7 +226,7 @@ def op_batch_move_clips(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
     validated: List[_FolderMove] = []
     for idx, m in enumerate(moves):
         require_object(m, f"Move entry #{idx}")
-        target_path = require(m, "targetFolder", non_empty_str=True, where="")
+        target_path = require(m, "targetFolder", non_empty_str=True)
         create_folder = bool(m.get("createFolder", True))
         clip_objs = []
         for cid in m.get("clipIds") or []:
@@ -309,7 +309,7 @@ def op_set_color_space_batch(resolve: Any, spec: Dict[str, Any], *, dry_run: boo
     validated: List[Tuple[Any, str, Dict[str, Any]]] = []
     for idx, entry in enumerate(items):
         require_object(entry, f"Item #{idx}")
-        want = require(entry, "value", str, where="")
+        want = require(entry, "value", str)
         mpi = mp_index.find_entry(entry)
         before = clip_prop(mpi, prop)
         row = {
@@ -346,8 +346,8 @@ def op_set_color_space_batch(resolve: Any, spec: Dict[str, Any], *, dry_run: boo
 def op_rename_bin(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
     proj = get_project(resolve)
     mp = proj.GetMediaPool()
-    folder_path = require(spec, "path", non_empty_str=True, where="")
-    new_name = require(spec, "name", non_empty_str=True, where="").strip()
+    folder_path = require(spec, "path", non_empty_str=True)
+    new_name = require(spec, "name", non_empty_str=True).strip()
     if "/" in new_name or "\\" in new_name:
         raise ServalError(
             f"Folder name {new_name!r} must not contain path separators ('/' or '\\\\')",

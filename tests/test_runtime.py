@@ -72,6 +72,13 @@ def test_wedged_and_stale_handles():
         assert res["ok"] is False and res["errorDetail"]["code"] == "CONNECTION_LOST", res
 
 
+def test_missing_param_fix_is_uniform():
+    with Serval(SERVAL_AUDIT_LOG="off") as s:
+        standard = s.fails({"op": "set_timeline"}, "INVALID_PARAMS")["errorDetail"]["fix"]
+        workflow = s.fails({"op": "rename_bin", "path": "Master"}, "INVALID_PARAMS")["errorDetail"]["fix"]
+        assert standard == workflow == "Provide parameter 'name'.", (standard, workflow)
+
+
 def test_exec_base_exceptions_and_streams():
     with Serval() as s:
         res, ms = s.timed("exec", "--timeout", "3", "--code", "raise KeyboardInterrupt('stop')")

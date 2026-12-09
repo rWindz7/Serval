@@ -52,13 +52,12 @@ def require(
     *,
     non_empty_str: bool = False,
     fix: Optional[str] = None,
-    where: str = " in the operation object",
 ) -> Any:
     if key not in spec or spec[key] is None:
         raise ServalError(
             f"Missing required parameter {key!r}",
             code="INVALID_PARAMS",
-            fix=fix or f"Provide parameter {key!r}{where}.",
+            fix=fix or f"Provide parameter {key!r}.",
         )
     val = spec[key]
     if non_empty_str:

@@ -23,7 +23,7 @@ EXPORT_FORMAT_MAP = {
 
 def op_export_timeline(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
     tl = get_timeline(resolve, spec.get("timeline"))
-    out_path = os.path.abspath(os.path.expanduser(require(spec, "path", non_empty_str=True, where="")))
+    out_path = os.path.abspath(os.path.expanduser(require(spec, "path", non_empty_str=True)))
     fmt = str(spec.get("format", "otio")).lower()
     if fmt not in EXPORT_FORMAT_MAP:
         raise ServalError(
@@ -135,7 +135,7 @@ def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool)
     tl = get_timeline(resolve, spec.get("timeline"))
     preset = spec.get("preset")
     render_mode = spec.get("renderMode")  # 0=Individual clips, 1=Single clip
-    target_dir = require(spec, "targetDir", non_empty_str=True, where="")
+    target_dir = require(spec, "targetDir", non_empty_str=True)
     target_dir = os.path.abspath(os.path.expanduser(target_dir))
 
     warnings: List[str] = []
