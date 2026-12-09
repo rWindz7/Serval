@@ -361,29 +361,10 @@ fn run_doctor(no_probe: bool) -> Output {
         Err(e) => (e.clone(), false),
     };
 
-    let mut stub_candidates: Vec<PathBuf> = vec![
-        PathBuf::from("/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting/DaVinciResolveScript.pyi"),
-        PathBuf::from("/opt/resolve/Developer/Scripting/DaVinciResolveScript.pyi"),
-    ];
-    if cfg!(target_os = "windows") {
-        let prog_data = env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".into());
-        stub_candidates.insert(
-            0,
-            PathBuf::from(prog_data)
-                .join("Blackmagic Design")
-                .join("DaVinci Resolve")
-                .join("Support")
-                .join("Developer")
-                .join("Scripting")
-                .join("DaVinciResolveScript.pyi"),
-        );
-    }
-    let api_stub = if let Some(custom_dir) = api_search::resolve_api_dir_from_env() {
-        let candidate = custom_dir.join("DaVinciResolveScript.pyi");
-        candidate.exists().then_some(candidate)
-    } else {
-        stub_candidates.into_iter().find(|p| p.exists())
-    };
+    let api_stub = api_search::stub_sources(Some(api_search::Stub::Resolve))
+        .into_iter()
+        .next()
+        .map(|(_, p)| p);
 
     let mut lib_candidates: Vec<PathBuf> = vec![
         PathBuf::from("/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Libraries/Fusion/fusionscript.so"),
@@ -1296,6 +1277,13 @@ ENV:
     );
 }
 
+fn env_nonempty(name: &str) -> Option<String> {
+    env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn read_stdin_all() -> Result<String, String> {
     let mut s = String::new();
     io::stdin()
@@ -1589,7 +1577,7 @@ fn cmd_api(args: &[String]) -> Result<Output, CliError> {
     let out = api_search::search_api(
         &query_parts.join(" "),
         class_filter.as_deref(),
-        &stub_filter,
+        api_search::Stub::parse_filter(&stub_filter)?,
         limit,
     )?;
     Ok(Output::Text(format!("{out}\n")))

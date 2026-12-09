@@ -1,88 +1,103 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn default_stub_paths() -> Vec<(&'static str, PathBuf)> {
-    let mut paths: Vec<(&'static str, PathBuf)> = vec![
-        (
-            "resolve",
-            PathBuf::from("/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting/DaVinciResolveScript.pyi"),
-        ),
-        (
-            "resolve",
-            PathBuf::from("/opt/resolve/Developer/Scripting/DaVinciResolveScript.pyi"),
-        ),
-        (
-            "fusion",
-            PathBuf::from("/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Fusion/FusionTools.md"),
-        ),
-        (
-            "fusion",
-            PathBuf::from("/opt/resolve/Developer/Fusion/FusionTools.md"),
-        ),
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Stub {
+    Resolve,
+    Fusion,
+}
+
+const STUBS: [Stub; 2] = [Stub::Resolve, Stub::Fusion];
+
+impl Stub {
+    pub fn parse_filter(s: &str) -> Result<Option<Stub>, String> {
+        match s {
+            "all" => Ok(None),
+            "resolve" => Ok(Some(Stub::Resolve)),
+            "fusion" => Ok(Some(Stub::Fusion)),
+            _ => Err(format!("Invalid --stub value: {s} (expected resolve|fusion|all)")),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Stub::Resolve => "resolve",
+            Stub::Fusion => "fusion",
+        }
+    }
+
+    fn file_name(self) -> &'static str {
+        match self {
+            Stub::Resolve => "DaVinciResolveScript.pyi",
+            Stub::Fusion => "FusionTools.md",
+        }
+    }
+
+    fn developer_subdir(self) -> &'static str {
+        match self {
+            Stub::Resolve => "Scripting",
+            Stub::Fusion => "Fusion",
+        }
+    }
+}
+
+fn developer_dirs() -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer"),
+        PathBuf::from("/opt/resolve/Developer"),
     ];
     if cfg!(target_os = "windows") {
         let prog_data = std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".into());
-        let dev = PathBuf::from(prog_data)
-            .join("Blackmagic Design")
-            .join("DaVinci Resolve")
-            .join("Support")
-            .join("Developer");
-        paths.insert(0, ("resolve", dev.join("Scripting").join("DaVinciResolveScript.pyi")));
-        paths.insert(1, ("fusion", dev.join("Fusion").join("FusionTools.md")));
+        dirs.insert(
+            0,
+            PathBuf::from(prog_data)
+                .join("Blackmagic Design")
+                .join("DaVinci Resolve")
+                .join("Support")
+                .join("Developer"),
+        );
     }
-    paths
+    dirs
 }
 
-pub fn resolve_api_dir_from_env() -> Option<PathBuf> {
-    std::env::var("SERVAL_API_DIR")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
+pub fn stub_sources(filter: Option<Stub>) -> Vec<(Stub, PathBuf)> {
+    sources_in(crate::env_nonempty("SERVAL_API_DIR").map(PathBuf::from).as_deref(), filter)
+}
+
+fn sources_in(custom_dir: Option<&Path>, filter: Option<Stub>) -> Vec<(Stub, PathBuf)> {
+    let candidates: Vec<(Stub, PathBuf)> = match custom_dir {
+        Some(dir) => STUBS.iter().map(|&s| (s, dir.join(s.file_name()))).collect(),
+        None => STUBS
+            .iter()
+            .flat_map(|&s| {
+                developer_dirs()
+                    .into_iter()
+                    .map(move |d| (s, d.join(s.developer_subdir()).join(s.file_name())))
+            })
+            .collect(),
+    };
+    candidates
+        .into_iter()
+        .filter(|(s, p)| filter.map_or(true, |f| f == *s) && p.exists())
+        .collect()
 }
 
 pub fn search_api(
     query: &str,
     class_filter: Option<&str>,
-    stub_filter: &str,
+    filter: Option<Stub>,
     limit: Option<usize>,
 ) -> Result<String, String> {
-    let custom_dir = resolve_api_dir_from_env();
-    search_api_with_dir(query, class_filter, stub_filter, limit, custom_dir.as_deref())
+    search(query, class_filter, filter, limit, &stub_sources(filter))
 }
 
-fn search_api_with_dir(
+fn search(
     query: &str,
     class_filter: Option<&str>,
-    stub_filter: &str,
+    filter: Option<Stub>,
     limit: Option<usize>,
-    custom_dir: Option<&Path>,
+    sources: &[(Stub, PathBuf)],
 ) -> Result<String, String> {
-    if !matches!(stub_filter, "all" | "resolve" | "fusion") {
-        return Err(format!(
-            "Invalid --stub value: {stub_filter} (expected resolve|fusion|all)"
-        ));
-    }
-
-    let mut sources: Vec<(&str, PathBuf)> = Vec::new();
-
-    if let Some(dir) = custom_dir {
-        let p = dir.join("DaVinciResolveScript.pyi");
-        if p.exists() && (stub_filter == "all" || stub_filter == "resolve") {
-            sources.push(("resolve", p));
-        }
-        let f = dir.join("FusionTools.md");
-        if f.exists() && (stub_filter == "all" || stub_filter == "fusion") {
-            sources.push(("fusion", f));
-        }
-    } else {
-        for (name, path) in default_stub_paths() {
-            if (stub_filter == "all" || stub_filter == name) && path.exists() {
-                sources.push((name, path));
-            }
-        }
-    }
-
     if sources.is_empty() {
         return Err(
             "No DaVinci Resolve API stub files found (checked Developer/Scripting/DaVinciResolveScript.pyi)."
@@ -97,102 +112,100 @@ fn search_api_with_dir(
         .collect();
     let class_lower = class_filter.map(|c| c.to_lowercase());
 
-    if tokens.is_empty() {
-        if let Some(want_class) = &class_lower {
-            for (src_name, path) in &sources {
-                if *src_name != "resolve" {
-                    continue;
-                }
-                let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
-                if let Some(block) = extract_class_outline(&text, want_class, limit) {
-                    return Ok(format!("[{src_name}] class outline:\n{block}"));
-                }
-            }
-            return Err(format!("Class not found: {}", class_filter.unwrap_or("")));
-        }
-
-        if stub_filter == "fusion" {
-            let mut sections = Vec::new();
-            for (src_name, path) in &sources {
-                if *src_name != "fusion" {
-                    continue;
-                }
-                let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
-                for line in text.lines() {
-                    if let Some(rest) = line.strip_prefix('#') {
-                        let heading = rest.trim_start_matches(['#', ' ']).trim();
-                        if !heading.is_empty() {
-                            sections.push(heading.to_string());
-                        }
-                    }
-                }
-            }
-            let total = sections.len();
-            if let Some(max_n) = limit {
-                sections.truncate(max_n);
-            }
-            if total > sections.len() {
-                return Ok(format!(
-                    "Sections ({total}): {}\n... ({} more sections; pass --limit to view more)",
-                    sections.join(", "),
-                    total - sections.len()
-                ));
-            }
-            return Ok(format!("Sections ({total}): {}", sections.join(", ")));
-        }
-
-        let mut classes = Vec::new();
-        for (src_name, path) in &sources {
-            if *src_name != "resolve" {
-                continue;
-            }
-            let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
-            for line in text.lines() {
-                if let Some(TopLevelType { name: cname, .. }) = parse_toplevel_type_name(line) {
-                    classes.push(cname.to_string());
-                }
-            }
-        }
-        let total = classes.len();
-        if let Some(max_n) = limit {
-            classes.truncate(max_n);
-        }
-        if total > classes.len() {
-            return Ok(format!(
-                "Classes ({total}): {}\n... ({} more classes; pass --limit to view more)",
-                classes.join(", "),
-                total - classes.len()
-            ));
-        }
-        return Ok(format!("Classes ({total}): {}", classes.join(", ")));
+    if !tokens.is_empty() {
+        return search_lines(query, &tokens, class_lower.as_deref(), limit, sources);
     }
+    if let Some(want_class) = &class_lower {
+        for text in texts(sources, Stub::Resolve) {
+            if let Some(block) = extract_class_outline(&text?, want_class, limit) {
+                return Ok(format!("[resolve] class outline:\n{block}"));
+            }
+        }
+        return Err(format!("Class not found: {}", class_filter.unwrap_or("")));
+    }
+    if filter == Some(Stub::Fusion) {
+        let mut sections = Vec::new();
+        for text in texts(sources, Stub::Fusion) {
+            sections.extend(text?.lines().filter_map(heading).filter(|h| !h.is_empty()));
+        }
+        return Ok(summarize("Sections", "sections", sections, limit));
+    }
+    let mut classes = Vec::new();
+    for text in texts(sources, Stub::Resolve) {
+        classes.extend(
+            text?
+                .lines()
+                .filter_map(parse_toplevel_type_name)
+                .map(|ty| ty.name.to_string()),
+        );
+    }
+    Ok(summarize("Classes", "classes", classes, limit))
+}
 
+fn texts(sources: &[(Stub, PathBuf)], stub: Stub) -> impl Iterator<Item = Result<String, String>> + '_ {
+    sources
+        .iter()
+        .filter(move |(s, _)| *s == stub)
+        .map(|(_, path)| fs::read_to_string(path).map_err(|e| e.to_string()))
+}
+
+fn heading(line: &str) -> Option<String> {
+    let rest = line.strip_prefix('#')?;
+    Some(rest.trim_start_matches(['#', ' ']).trim().to_string())
+}
+
+fn summarize(label: &str, noun: &str, mut items: Vec<String>, limit: Option<usize>) -> String {
+    let total = items.len();
+    if let Some(max_n) = limit {
+        items.truncate(max_n);
+    }
+    let mut out = format!("{label} ({total}): {}", items.join(", "));
+    if total > items.len() {
+        out.push_str(&format!(
+            "\n... ({} more {noun}; pass --limit to view more)",
+            total - items.len()
+        ));
+    }
+    out
+}
+
+fn search_lines(
+    query: &str,
+    tokens: &[String],
+    class_lower: Option<&str>,
+    limit: Option<usize>,
+    sources: &[(Stub, PathBuf)],
+) -> Result<String, String> {
     let mut def_hits: Vec<String> = Vec::new();
     let mut other_hits: Vec<String> = Vec::new();
 
-    for (src_name, path) in &sources {
+    for (stub, path) in sources {
         let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
         let lines: Vec<&str> = text.lines().collect();
+        let label = stub.label();
         let mut current_class = String::new();
 
         for (i, line) in lines.iter().enumerate() {
-            if *src_name == "resolve" {
-                if let Some(TopLevelType { name: cname, .. }) = parse_toplevel_type_name(line) {
-                    current_class = cname.to_string();
-                } else if !line.is_empty()
-                    && !line.starts_with([' ', '\t'])
-                    && !line.starts_with('#')
-                    && !line.starts_with('@')
-                {
-                    current_class.clear();
+            match stub {
+                Stub::Resolve => {
+                    if let Some(ty) = parse_toplevel_type_name(line) {
+                        current_class = ty.name.to_string();
+                    } else if !line.is_empty()
+                        && !line.starts_with([' ', '\t'])
+                        && !line.starts_with('#')
+                        && !line.starts_with('@')
+                    {
+                        current_class.clear();
+                    }
                 }
-            } else if *src_name == "fusion" {
-                if let Some(rest) = line.strip_prefix('#') {
-                    current_class = rest.trim_start_matches(['#', ' ']).trim().to_string();
+                Stub::Fusion => {
+                    if let Some(h) = heading(line) {
+                        current_class = h;
+                    }
                 }
             }
 
-            if let Some(want_class) = &class_lower {
+            if let Some(want_class) = class_lower {
                 if !current_class.to_lowercase().contains(want_class) {
                     continue;
                 }
@@ -204,11 +217,11 @@ fn search_api_with_dir(
             }
             let lower = trimmed.to_lowercase();
             let is_def = trimmed.starts_with("def ")
-                || (*src_name == "resolve" && parse_toplevel_type_name(line).is_some());
+                || (*stub == Stub::Resolve && parse_toplevel_type_name(line).is_some());
             let class_lc = current_class.to_lowercase();
 
             let matched = if is_def && tokens.len() > 1 {
-                def_line_matches(&tokens, &lower, &class_lc)
+                def_line_matches(tokens, &lower, &class_lc)
             } else {
                 tokens.iter().all(|tok| lower.contains(tok))
             };
@@ -223,13 +236,13 @@ fn search_api_with_dir(
                     .filter(|l| l.starts_with("\"\"\"") || l.starts_with("'''"))
                     .unwrap_or("");
                 let snippet = if doc.is_empty() {
-                    format!("[{src_name}:{current_class}:{}] {trimmed}", i + 1)
+                    format!("[{label}:{current_class}:{}] {trimmed}", i + 1)
                 } else {
-                    format!("[{src_name}:{current_class}:{}] {trimmed}\n  {doc}", i + 1)
+                    format!("[{label}:{current_class}:{}] {trimmed}\n  {doc}", i + 1)
                 };
                 def_hits.push(snippet);
             } else {
-                other_hits.push(format!("[{src_name}:{current_class}:{}] {trimmed}", i + 1));
+                other_hits.push(format!("[{label}:{current_class}:{}] {trimmed}", i + 1));
             }
         }
     }
@@ -239,10 +252,9 @@ fn search_api_with_dir(
         return Ok(format!("No matches for \"{query}\"."));
     }
 
-    let effective_limit = limit.unwrap_or(30);
     let mut hits = def_hits;
     hits.extend(other_hits);
-    hits.truncate(effective_limit);
+    hits.truncate(limit.unwrap_or(30));
 
     if hits.is_empty() {
         return Ok(format!("... ({total} matches; pass --limit N to view)"));
@@ -383,6 +395,10 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    fn run(dir: &Path, query: &str, class: Option<&str>, filter: Option<Stub>, limit: Option<usize>) -> Result<String, String> {
+        search(query, class, filter, limit, &sources_in(Some(dir), filter))
+    }
+
     fn make_temp_stub_dir(pyi: &str, fusion_md: Option<&str>) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -470,17 +486,16 @@ class TimelineItem:
     fn search_validates_stub_and_handles_limit_zero_and_fusion() {
         let dir = make_temp_stub_dir(SAMPLE_PYI, Some(SAMPLE_FUSION));
 
-        let bad_stub = search_api_with_dir("GetStart", None, "bogus", None, Some(&dir));
-        assert!(bad_stub.is_err());
+        assert!(Stub::parse_filter("bogus").is_err());
 
-        let lim0 = search_api_with_dir("GetStart", None, "resolve", Some(0), Some(&dir)).unwrap();
+        let lim0 = run(&dir, "GetStart", None, Some(Stub::Resolve), Some(0)).unwrap();
         assert!(!lim0.contains("No matches"), "limit 0 lied: {lim0}");
         assert!(lim0.contains("matches; pass --limit"), "{lim0}");
 
-        let fusion_list = search_api_with_dir("", None, "fusion", None, Some(&dir)).unwrap();
+        let fusion_list = run(&dir, "", None, Some(Stub::Fusion), None).unwrap();
         assert!(fusion_list.contains("Sections (2): Blur, Color"), "{fusion_list}");
 
-        let classes_list = search_api_with_dir("", None, "resolve", None, Some(&dir)).unwrap();
+        let classes_list = run(&dir, "", None, Some(Stub::Resolve), None).unwrap();
         assert!(classes_list.contains("ClipProperties"), "{classes_list}");
         assert!(classes_list.contains("CDL"), "{classes_list}");
 
@@ -491,16 +506,16 @@ class TimelineItem:
     fn multi_token_query_requires_def_line_match_and_ignores_pyi_comments() {
         let dir = make_temp_stub_dir(SAMPLE_PYI, None);
 
-        let res = search_api_with_dir("timeline item", None, "resolve", None, Some(&dir)).unwrap();
+        let res = run(&dir, "timeline item", None, Some(Stub::Resolve), None).unwrap();
         assert!(res.contains("class TimelineItem:"), "{res}");
         assert!(!res.contains("def GetStart"), "false-positive def hit: {res}");
         assert!(!res.contains("def ExportFrame"), "false-positive def hit: {res}");
 
-        let res2 = search_api_with_dir("timeline exportframe", None, "resolve", None, Some(&dir)).unwrap();
+        let res2 = run(&dir, "timeline exportframe", None, Some(Stub::Resolve), None).unwrap();
         assert!(res2.contains("def ExportFrame"), "{res2}");
         assert!(!res2.contains("def GetStart"), "{res2}");
 
-        let res3 = search_api_with_dir("NodeIndex", Some("CDL"), "resolve", None, Some(&dir)).unwrap();
+        let res3 = run(&dir, "NodeIndex", Some("CDL"), Some(Stub::Resolve), None).unwrap();
         assert!(res3.contains("[resolve:CDL:"), "{res3}");
 
         let _ = fs::remove_dir_all(&dir);
