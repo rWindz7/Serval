@@ -294,7 +294,7 @@ def _assert_report_types(res, *, failed, skipped):
         rows = res[key]
         assert isinstance(rows, list) and res[f"{key}Count"] == len(rows) == count, (key, res)
         assert all(isinstance(r, dict) and (r.get("error") or r.get("reason")) for r in rows), (key, res)
-    assert not {"errors", "errorItems", "skippedItems"} & set(res), res
+    assert not {"errors", "errorItems", "skippedItems", "failedItems"} & set(res), res
 
 
 def test_workflow_failed_skipped_types():
@@ -344,11 +344,13 @@ def test_eager_multi_item_ops():
         assert eag["ok"] and eag["data"]["failed"] == 0, eag
         # V1 holds v1-0, tr-0 (a transition), v1-1, v1-2 and v1-gen (a generator); the loop must not stop at tr-0.
         col_r = eag["data"]["results"][0]["result"]
-        assert col_r["ok"] is False and col_r["count"] == 4 and col_r["applied"] == 3 and col_r["failed"] == 1 and col_r["skippedGenerators"] == 1, col_r
+        assert col_r["ok"] is False and col_r["count"] == 4 and col_r["applied"] == 3 and col_r["failedCount"] == 1 and col_r["skippedGenerators"] == 1, col_r
         # tr-0 and v1-gen both return GetNodeGraph() == None.
         lut_r = eag["data"]["results"][1]["result"]
-        assert lut_r["ok"] is False and lut_r["count"] == 5 and lut_r["applied"] == 3 and lut_r["failed"] == 2, lut_r
-        assert all(f["reason"] == "no_node_graph" for f in lut_r["failedItems"])
+        assert lut_r["ok"] is False and lut_r["count"] == 5 and lut_r["applied"] == 3 and lut_r["failedCount"] == 2, lut_r
+        assert all(f["reason"] == "no_node_graph" for f in lut_r["failed"])
+        _assert_report_types(col_r, failed=1, skipped=None)
+        _assert_report_types(lut_r, failed=2, skipped=None)
 
 
 def test_clip_color_generator_only_shape():

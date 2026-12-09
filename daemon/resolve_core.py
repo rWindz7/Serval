@@ -265,7 +265,7 @@ def as_current_timeline(proj: Any, tl: Any) -> Iterator[None]:
     switched = prev is None or obj_key(tl) != obj_key(prev)
     if switched and not proj.SetCurrentTimeline(tl):
         raise ServalError(
-            f"Failed to switch current timeline to {safe(tl.GetName)!r} before AppendToTimeline",
+            f"Failed to switch current timeline to {safe(tl.GetName)!r}",
             code="TIMELINE_SWITCH_FAILED",
             retryable=True,
         )

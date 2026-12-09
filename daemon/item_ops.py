@@ -32,16 +32,14 @@ def _apply_to_items(
         if ok:
             applied += 1
         else:
-            failed_items.append({"id": uid, "name": name})
-    out: Dict[str, Any] = {
+            failed_items.append({"id": uid, "name": name, "error": "Resolve call returned False"})
+    return {
         "ok": len(failed_items) == 0,
         "count": len(items),
         "applied": applied,
-        "failed": len(failed_items),
+        "failedCount": len(failed_items),
+        "failed": failed_items[:50],
     }
-    if failed_items:
-        out["failedItems"] = failed_items[:50]
-    return out
 
 
 def items_op(
@@ -215,12 +213,11 @@ def op_set_clip_color(resolve: Any, spec: Dict[str, Any]) -> Any:
             "updated": updated,
             "total": len(mapping),
             "skippedGenerators": skipped_generators,
+            "failedCount": len(failed_rows),
+            "failed": failed_rows,
         }
         if missing:
             out_col["missing"] = missing
-        if failed_rows:
-            out_col["failedCount"] = len(failed_rows)
-            out_col["failed"] = failed_rows
         if skipped_generators:
             out_col["note"] = "DaVinci Resolve generators (e.g. Solid Color, Text) do not support SetClipColor and were skipped."
         return out_col
