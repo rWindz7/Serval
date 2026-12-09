@@ -112,7 +112,6 @@ class ResolveSession:
         self._dvr: Any = None
         self._resolve: Any = None
         self._mock_module = mock_module
-        self._connected_via: Optional[str] = None
 
     def _load_dvr(self) -> Any:
         if self._dvr is not None:
@@ -167,7 +166,6 @@ class ResolveSession:
 
     def invalidate(self) -> None:
         self._resolve = None
-        self._connected_via = None
 
     @staticmethod
     def _probe_liveness_sync(handle: Any) -> bool:
@@ -207,8 +205,7 @@ class ResolveSession:
             )
         return probe.exception() is None and bool(probe.result())
 
-    def _connect_handle(self, dvr: Any) -> Tuple[Any, str]:
-        handshake_timeout = max(0.2, float(os.environ.get("SERVAL_HANDSHAKE_TIMEOUT", "5.0")))
+    def _connect_handle(self, dvr: Any, handshake_timeout: float) -> Any:
         last_exc: Optional[BaseException] = None
 
         def _settled_value(call: "concurrent.futures.Future[Any]") -> Any:
@@ -231,7 +228,7 @@ class ResolveSession:
             )
         handle = _settled_value(local_call)
         if handle is not None:
-            return handle, "local"
+            return handle
 
         # 2. macOS LAN-IP fallback (Resolve occasionally binds scripting IPC to LAN IP)
         if not self._mock_module and sys.platform == "darwin":
@@ -239,7 +236,7 @@ class ResolveSession:
             for ip in _lan_ipv4s():
                 h = _settled_value(_call_with_timeout(lambda addr=ip: dvr.scriptapp("Resolve", addr), timeout=lan_timeout))
                 if h is not None:
-                    return h, f"lan:{ip}"
+                    return h
             pinghosts = getattr(dvr, "pinghosts", None)
             if callable(pinghosts):
                 hosts = _settled_value(_call_with_timeout(lambda: pinghosts(""), timeout=lan_timeout))
@@ -260,7 +257,7 @@ class ResolveSession:
                                 continue
                         h = _settled_value(_call_with_timeout(lambda addr=ip: dvr.scriptapp("Resolve", addr), timeout=lan_timeout))
                         if h is not None:
-                            return h, f"pinghosts:{ip}"
+                            return h
 
         msg = "DaVinci Resolve is not running or external scripting is disabled."
         details: Optional[Dict[str, Any]] = None
@@ -275,19 +272,12 @@ class ResolveSession:
             details=details,
         )
 
-    def get(self, *, reconnect: bool = False) -> Any:
-        if reconnect:
-            self._resolve = None
-            self._connected_via = None
+    def get(self) -> Any:
         if self._resolve is not None:
-            if getattr(self._resolve, "GetCurrentPage", None) is not None:
-                return self._resolve
-            self._resolve = None
-
-        dvr = self._load_dvr()
-        handle, channel = self._connect_handle(dvr)
-        liveness_timeout = max(0.2, float(os.environ.get("SERVAL_HANDSHAKE_TIMEOUT", "5.0")))
-        if not self._check_liveness(handle, timeout=liveness_timeout):
+            return self._resolve
+        handshake_timeout = max(0.2, float(os.environ.get("SERVAL_HANDSHAKE_TIMEOUT", "5.0")))
+        handle = self._connect_handle(self._load_dvr(), handshake_timeout)
+        if not self._check_liveness(handle, timeout=handshake_timeout):
             raise ops.OpError(
                 "Connected to DaVinci Resolve, but ProjectManager/database is unresponsive (instance may be stuck or in a modal dialog).",
                 code="INSTANCE_STUCK",
@@ -295,7 +285,6 @@ class ResolveSession:
                 retryable=True,
             )
         self._resolve = handle
-        self._connected_via = channel
         return self._resolve
 
 
@@ -379,18 +368,11 @@ class ServalDaemon:
             return True
         return False
 
-    @staticmethod
-    def _is_stale_handle_error(exc: BaseException) -> bool:
-        if isinstance(exc, (ops.StaleHandleError, workflows.StaleHandleError)):
-            return True
-        code = getattr(exc, "code", None)
-        return code == "CONNECTION_LOST"
-
     def _dispatch_resolve(self, cmd: Any, args: Dict[str, Any]):
         allow_retry = self._is_read_only(cmd, args)
         max_attempts = 2 if allow_retry else 1
         for attempt in range(max_attempts):
-            resolve = self.session.get(reconnect=(attempt == 1))
+            resolve = self.session.get()
             try:
                 if cmd == "status":
                     return ops.cmd_status(resolve), False
@@ -409,10 +391,8 @@ class ServalDaemon:
                 if cmd == "exec":
                     return ops.cmd_exec(resolve, args)
                 raise ops.OpError(f"Unknown command: {cmd!r}", code="UNKNOWN_COMMAND")
-            except ops.ExecTimeoutError:
-                raise
             except (ops.OpError, workflows.WorkflowError) as exc:
-                if self._is_stale_handle_error(exc):
+                if exc.code == "CONNECTION_LOST":
                     self.session.invalidate()
                     if attempt + 1 < max_attempts:
                         continue
@@ -617,8 +597,6 @@ class ServalDaemon:
                     break
                 try:
                     self._handle_conn(conn)
-                except (socket.timeout, OSError):
-                    pass
                 except Exception:
                     pass
         finally:
@@ -671,7 +649,6 @@ class ServalDaemon:
             deadline = time.monotonic() + conn_timeout
             buf = bytearray()
             try:
-                found_nl = False
                 oversize = False
                 while True:
                     remaining = deadline - time.monotonic()
@@ -687,7 +664,6 @@ class ServalDaemon:
                             oversize = True
                         else:
                             buf.extend(chunk[:nl])
-                            found_nl = True
                         break
                     if len(buf) + len(chunk) > MAX_LINE_BYTES:
                         oversize = True
@@ -717,7 +693,7 @@ class ServalDaemon:
                 return
 
             pretty = False
-            if oversize or (not found_nl and len(buf) > MAX_LINE_BYTES):
+            if oversize:
                 msg = f"Request exceeds maximum line size ({MAX_LINE_BYTES} bytes)"
                 resp = {
                     "id": None,

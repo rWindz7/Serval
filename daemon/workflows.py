@@ -343,14 +343,13 @@ def _index_media_pool(mp: Any) -> Tuple[Dict[str, Any], Dict[str, List[Any]], Di
 
 
 def _find_single_mpi(
-    mp: Any,
+    index: Tuple[Dict[str, Any], Dict[str, List[Any]], Dict[str, Any]],
     *,
     media_id: Optional[str] = None,
     media_name: Optional[str] = None,
     media_path: Optional[str] = None,
-    index: Optional[Tuple[Dict[str, Any], Dict[str, List[Any]], Dict[str, Any]]] = None,
 ) -> Any:
-    by_id, by_name, by_path = index if index is not None else _index_media_pool(mp)
+    by_id, by_name, by_path = index
     if media_id:
         if media_id in by_id:
             return by_id[media_id]
@@ -514,11 +513,10 @@ def op_conform_audit(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
         tcount = int(_safe(lambda t=tt: tl.GetTrackCount(t), 0) or 0)
         for ti in range(1, tcount + 1):
             for idx, it in enumerate(_iter_values(_safe(lambda t=tt, i=ti: tl.GetItemListInTrack(t, i)))):
-                itype = _safe(it.GetType)
                 mpi = _safe(it.GetMediaPoolItem)
-                if _is_transition_item(it) or mpi is None:
-                    if _is_transition_item(it):
-                        transitions += 1
+                is_transition = _is_transition_item(it)
+                if is_transition or mpi is None:
+                    transitions += is_transition
                     continue
                 total_media_clips += 1
                 entry = {
@@ -676,11 +674,10 @@ def op_add_take_conform(
 
         try:
             new_mpi = _find_single_mpi(
-                mp,
+                mp_index,
                 media_id=entry.get("newMediaId"),
                 media_name=entry.get("newMediaName"),
                 media_path=entry.get("newMediaPath"),
-                index=mp_index,
             )
         except Exception as exc:
             failed.append({"mappingIndex": m_idx, "target": target_sel, "error": str(exc)})
@@ -1085,11 +1082,10 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
             raise WorkflowError(f"Replacement file does not exist: {new_path}", code="FILE_NOT_FOUND")
 
         mpi = _find_single_mpi(
-            mp,
+            mp_index,
             media_id=r.get("mediaId"),
             media_name=r.get("mediaName"),
             media_path=r.get("oldPath"),
-            index=mp_index,
         )
         mid = str(_safe(mpi.GetUniqueId) or "")
         old_path = _safe(lambda m=mpi: m.GetClipProperty("File Path")) or ""
@@ -1257,11 +1253,10 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
         if not isinstance(entry, dict):
             raise WorkflowError(f"Clip entry #{idx} must be a JSON object or string", code="INVALID_PARAMS")
         mpi = _find_single_mpi(
-            mp,
+            mp_index,
             media_id=entry.get("mediaId") or entry.get("id"),
             media_name=entry.get("mediaName") or entry.get("name"),
             media_path=entry.get("mediaPath"),
-            index=mp_index,
         )
         ti = int(entry.get("trackIndex", 1))
         raw_mtype = entry.get("mediaType")
@@ -1430,9 +1425,9 @@ def op_batch_move_clips(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
         create_folder = bool(m.get("createFolder", True))
         clip_objs = []
         for cid in m.get("clipIds") or []:
-            clip_objs.append(_find_single_mpi(mp, media_id=str(cid), index=mp_index))
+            clip_objs.append(_find_single_mpi(mp_index, media_id=str(cid)))
         for cname in m.get("clipNames") or []:
-            clip_objs.append(_find_single_mpi(mp, media_name=str(cname), index=mp_index))
+            clip_objs.append(_find_single_mpi(mp_index, media_name=str(cname)))
         if not clip_objs:
             raise WorkflowError(f"No clips specified for move to {target_path!r}", code="INVALID_PARAMS")
 
@@ -1740,11 +1735,10 @@ def op_set_color_space_batch(resolve: Any, spec: Dict[str, Any], *, dry_run: boo
             raise WorkflowError(f"Item #{idx} must be a JSON object", code="INVALID_PARAMS")
         want = _require(entry, "value", str)
         mpi = _find_single_mpi(
-            mp,
+            mp_index,
             media_id=entry.get("mediaId") or entry.get("id"),
             media_name=entry.get("mediaName") or entry.get("name"),
             media_path=entry.get("mediaPath"),
-            index=mp_index,
         )
         before = _safe(lambda m=mpi: m.GetClipProperty(prop))
         row = {
@@ -1792,13 +1786,7 @@ def op_rename_bin(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[
     if not parts or (len(parts) == 1 and parts[0].lower() == "master"):
         raise WorkflowError("Cannot rename the root 'Master' MediaPool folder", code="INVALID_PARAMS")
 
-    root = _safe(mp.GetRootFolder)
     folder = _find_folder_by_path(mp, folder_path, create=False)
-    if root is not None and (
-        folder is root or (_safe(lambda: folder.GetUniqueId()) and _safe(lambda: folder.GetUniqueId()) == _safe(lambda: root.GetUniqueId()))
-    ):
-        raise WorkflowError("Cannot rename the root 'Master' MediaPool folder", code="INVALID_PARAMS")
-
     old_name = _safe(folder.GetName)
     if dry_run:
         return {"dryRun": True, "path": folder_path, "oldName": old_name, "newName": new_name}

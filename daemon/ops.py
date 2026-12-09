@@ -1392,8 +1392,6 @@ def _op_import_media(resolve: Any, spec: Dict[str, Any]) -> Any:
     paths = spec.get("paths")
     if isinstance(paths, str):
         paths = [paths]
-    if not isinstance(paths, list) or not paths:
-        raise OpError("import_media requires non-empty 'paths'", code="INVALID_PARAMS")
     # Regular files must be passed as string paths (Resolve 21.2.1 silently returns [] for
     # dict entries like {"FilePath": p} without StartIndex/EndIndex sequence keys).
     if all(isinstance(p, dict) for p in paths):
@@ -1424,11 +1422,8 @@ def _op_create_bin(resolve: Any, spec: Dict[str, Any]) -> Any:
 def _op_append_clips(resolve: Any, spec: Dict[str, Any]) -> Any:
     proj = _get_project(resolve)
     mp = proj.GetMediaPool()
-    entries = spec.get("clips")
-    if not isinstance(entries, list) or not entries:
-        raise OpError("append_clips requires non-empty 'clips' list", code="INVALID_PARAMS")
     clip_infos = []
-    for entry in entries:
+    for entry in spec["clips"]:
         if isinstance(entry, str):
             entry = {"name": entry}
         matches = _find_media_pool_items(
@@ -1530,11 +1525,6 @@ def _op_trim(resolve: Any, spec: Dict[str, Any]) -> Any:
     has_start = spec.get("start") is not None
     has_end = spec.get("end") is not None
     has_dur = spec.get("duration") is not None
-    if has_end and has_dur:
-        raise OpError(
-            "Cannot specify both 'end' and 'duration' in trim",
-            code="INVALID_PARAMS",
-        )
     results = []
     for it in items:
         r: Dict[str, Any] = {"id": _safe(it.GetUniqueId)}
@@ -1587,8 +1577,6 @@ def _op_move(resolve: Any, spec: Dict[str, Any]) -> Any:
         pos["trackIndex"] = int(spec["trackIndex"])
     if "startFrame" in spec and spec["startFrame"] is not None:
         pos["startFrame"] = float(spec["startFrame"])
-    if not pos:
-        raise OpError("move requires 'trackIndex' and/or 'startFrame'", code="INVALID_PARAMS")
     linked = bool(spec.get("linked", True))
     subframe = bool(spec.get("subframe", False))
     if len(items) == 1:
@@ -1613,8 +1601,6 @@ def _op_move_items(resolve: Any, spec: Dict[str, Any]) -> Any:
         starts = [float(_safe(it.GetStart)) for it in items if _safe(it.GetStart) is not None]
         if starts:
             pos["startFrame"] = min(starts)
-    if not pos:
-        raise OpError("move_items requires 'trackIndex' and/or 'startFrame'", code="INVALID_PARAMS")
     move_linked_items = bool(spec.get("moveLinkedItems", spec.get("linked", False)))
     subframe = bool(spec.get("subframePrecision", spec.get("subframe", False)))
     ok = bool(tl.MoveItems(items, pos, move_linked_items, subframe))
@@ -1643,8 +1629,6 @@ def _op_set_fades(resolve: Any, spec: Dict[str, Any]) -> Any:
         fades["FadeIn"] = int(spec["fadeIn"])
     if spec.get("fadeOut") is not None:
         fades["FadeOut"] = int(spec["fadeOut"])
-    if not fades:
-        raise OpError("set_fades requires 'fadeIn' and/or 'fadeOut'", code="INVALID_PARAMS")
     return _apply_to_items(items, lambda it: it.SetFades(fades))
 
 
@@ -1683,8 +1667,6 @@ def _op_set_properties(resolve: Any, spec: Dict[str, Any]) -> Any:
     tl = _get_timeline(resolve, spec.get("timeline"))
     items = _resolve_target_items(tl, spec.get("target"))
     props = _require(spec, "properties", dict)
-    if not props:
-        raise OpError("set_properties requires non-empty 'properties' dict", code="INVALID_PARAMS")
     return _apply_to_items(items, lambda it: it.SetProperties(props))
 
 
