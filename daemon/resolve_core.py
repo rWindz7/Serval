@@ -4,6 +4,7 @@ import contextlib
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 ALL_TRACK_TYPES = ("video", "audio", "subtitle")
+UNKNOWN_WRITE_STATE_FIX = "Write state is unknown: run `serval inspect` to verify timeline state before retrying; the daemon recycles automatically on the next call."
 
 
 class ServalError(RuntimeError):
@@ -46,13 +47,15 @@ class StaleHandleError(ServalError):
 
 
 class ExecTimeoutError(ServalError):
-    def __init__(self, message: str) -> None:
-        super().__init__(
-            message,
-            code="TIMEOUT",
-            fix="Daemon will recycle automatically on next call; check Resolve for modal dialogs.",
-            retryable=True,
-        )
+    def __init__(self, message: str, *, audit_error: Optional[str]) -> None:
+        super().__init__(message, code="TIMEOUT", fix=UNKNOWN_WRITE_STATE_FIX, retryable=False)
+        self.audit_error = audit_error
+
+    def to_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {"code": self.code, "message": str(self), "fix": self.fix, "retryable": self.retryable}
+        if self.audit_error:
+            out["details"] = {"auditError": self.audit_error}
+        return out
 
 
 def _require(

@@ -18,7 +18,7 @@ import tempfile
 import threading
 import time
 import traceback
-from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 if sys.platform == "win32":
     import msvcrt
@@ -1618,10 +1618,7 @@ def _op_stop_render(resolve: Any, spec: Dict[str, Any]) -> Any:
 
 
 def _op_exec(resolve: Any, spec: Dict[str, Any]) -> Any:
-    exec_result = cmd_exec(resolve, {"code": _require(spec, "code", non_empty_str=True), "timeout": spec.get("timeout", 30)})
-    if exec_result.timed_out:
-        raise ExecTimeoutError(exec_result.payload.get("error", "Script timed out"))
-    return exec_result.payload
+    return cmd_exec(resolve, {"code": _require(spec, "code", non_empty_str=True), "timeout": spec.get("timeout", 30)})
 
 
 _WORKFLOW_HANDLERS: Dict[str, Callable[[Any, Dict[str, Any], bool], Any]] = {
@@ -1825,12 +1822,11 @@ def cmd_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         except Exception as exc:
             code = getattr(exc, "code", None)
             if isinstance(exc, ExecTimeoutError) or code == "CONNECTION_LOST":
-                details: Dict[str, Any] = {**(getattr(exc, "details", None) or {}), "failedOpIndex": idx, "partialResults": results}
+                details: Dict[str, Any] = {**(exc.details or {}), "failedOpIndex": idx, "partialResults": results}
                 audit_error = _audit_batch([r.get("op") for r in results] + [spec.get("op")], code)
                 if audit_error:
                     details["auditError"] = audit_error
-                exc.details = details
-                raise
+                raise ServalError(str(exc), code=code, fix=exc.fix, retryable=exc.retryable, details=details) from exc
             failed += 1
             err_entry: Dict[str, Any] = {
                 "index": idx,
@@ -1926,12 +1922,7 @@ def _ensure_thread_local_streams() -> Tuple[_ThreadLocalStream, _ThreadLocalStre
         return _STDOUT_PROXY, _STDERR_PROXY
 
 
-class ExecResult(NamedTuple):
-    payload: Dict[str, Any]
-    timed_out: bool
-
-
-def cmd_exec(resolve: Any, args: Dict[str, Any]) -> ExecResult:
+def cmd_exec(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     code = args.get("code", "")
     if not isinstance(code, str) or not code.strip():
         raise ServalError("Missing required 'code' string", code="INVALID_PARAMS")
@@ -1980,38 +1971,30 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> ExecResult:
     concurrent.futures.wait([script], timeout=timeout)
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
 
-    if not script.done():
-        audit_error = _append_audit_log({
+    def audit(ok: bool, timed_out: bool) -> Optional[str]:
+        return _append_audit_log({
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "cmd": "exec",
             "project": _safe(proj.GetName) if proj else None,
             "timeline": _safe(tl.GetName) if tl else None,
             "codeHash": code_hash,
             "codeBytes": len(code_bytes),
-            "ok": False,
-            "timedOut": True,
+            "ok": ok,
+            "timedOut": timed_out,
             "ms": elapsed_ms,
         })
-        timeout_payload: Dict[str, Any] = {"error": f"Script timed out after {timeout:.1f}s (daemon will recycle on next call)"}
-        if audit_error:
-            timeout_payload["auditError"] = audit_error
-        return ExecResult(timeout_payload, timed_out=True)
+
+    if not script.done():
+        raise ExecTimeoutError(
+            f"Script timed out after {timeout:.1f}s (daemon will recycle on next call)",
+            audit_error=audit(False, True),
+        )
 
     output = stdout_buf.getvalue()
     err_output = stderr_buf.getvalue()
     error = script.result()
     if error is not None:
-        audit_error = _append_audit_log({
-            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "cmd": "exec",
-            "project": _safe(proj.GetName) if proj else None,
-            "timeline": _safe(tl.GetName) if tl else None,
-            "codeHash": code_hash,
-            "codeBytes": len(code_bytes),
-            "ok": False,
-            "timedOut": False,
-            "ms": elapsed_ms,
-        })
+        audit_error = audit(False, False)
         parts = [p for p in (output, err_output, error) if p]
         raise ServalError("\n".join(parts).strip(), code="EXEC_ERROR", details={"auditError": audit_error} if audit_error else None)
 
@@ -2028,17 +2011,7 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> ExecResult:
         except (TypeError, ValueError):
             payload["result"] = repr(val)
 
-    audit_error = _append_audit_log({
-        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "cmd": "exec",
-        "project": _safe(proj.GetName) if proj else None,
-        "timeline": _safe(tl.GetName) if tl else None,
-        "codeHash": code_hash,
-        "codeBytes": len(code_bytes),
-        "ok": True,
-        "timedOut": False,
-        "ms": elapsed_ms,
-    })
+    audit_error = audit(True, False)
     if audit_error:
         payload["auditError"] = audit_error
-    return ExecResult(payload, timed_out=False)
+    return payload

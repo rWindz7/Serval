@@ -29,12 +29,11 @@ if _DAEMON_DIR not in sys.path:
 
 import ops  # noqa: E402
 import workflows  # noqa: E402
-from resolve_core import ExecTimeoutError, ServalError  # noqa: E402
+from resolve_core import ServalError  # noqa: E402
 
 
 MAX_LINE_BYTES = 8 * 1024 * 1024
 MAX_LAN_PROBE_IPS = 4
-UNKNOWN_WRITE_STATE_FIX = "Write state is unknown: run `serval inspect` to verify timeline state before retrying; the daemon recycles automatically on the next call."
 
 
 def _reject_json_constant(name: str) -> Any:
@@ -333,28 +332,7 @@ class ServalDaemon:
                 self.should_stop = True
                 return self._ok(req_id, {"stopping": True, "pid": os.getpid()}, t0)
 
-            result, timed_out = self._dispatch_resolve(cmd, args)
-            if timed_out:
-                self.should_stop = True
-                detail = {
-                    "code": "TIMEOUT",
-                    "message": result.get("error", "Timed out"),
-                    "fix": "Daemon will recycle automatically on next call; check Resolve for modal dialogs.",
-                    "retryable": True,
-                }
-                if not self._is_read_only(cmd, args):
-                    detail.update(fix=UNKNOWN_WRITE_STATE_FIX, retryable=False)
-                if result.get("auditError"):
-                    detail["details"] = {"auditError": result["auditError"]}
-                return self._err(req_id, result.get("error", "Timed out"), t0, detail=detail)
-            return self._ok(req_id, result, t0)
-
-        except ExecTimeoutError as exc:
-            self.should_stop = True
-            if not self._is_read_only(cmd, args):
-                exc.fix = UNKNOWN_WRITE_STATE_FIX
-                exc.retryable = False
-            return self._err(req_id, str(exc), t0, detail=exc.to_dict())
+            return self._ok(req_id, self._dispatch_resolve(cmd, args), t0)
         except Exception as exc:
             detail = exc.to_dict() if hasattr(exc, "to_dict") else None
             if isinstance(detail, dict) and detail.get("code") == "TIMEOUT":
@@ -376,19 +354,19 @@ class ServalDaemon:
             resolve = self.session.get()
             try:
                 if cmd == "status":
-                    return ops.cmd_status(resolve), False
+                    return ops.cmd_status(resolve)
                 if cmd == "inspect":
-                    return ops.cmd_inspect(resolve, args), False
+                    return ops.cmd_inspect(resolve, args)
                 if cmd == "audit":
-                    return workflows.op_conform_audit(resolve, args), False
+                    return workflows.op_conform_audit(resolve, args)
                 if cmd == "do":
-                    return ops.cmd_do(resolve, args), False
+                    return ops.cmd_do(resolve, args)
                 if cmd == "frame":
-                    return ops.cmd_frame(resolve, args), False
+                    return ops.cmd_frame(resolve, args)
                 if cmd == "thumbs":
-                    return ops.cmd_thumbs(resolve, args), False
+                    return ops.cmd_thumbs(resolve, args)
                 if cmd == "diff":
-                    return ops.cmd_diff(resolve, args), False
+                    return ops.cmd_diff(resolve, args)
                 if cmd == "exec":
                     return ops.cmd_exec(resolve, args)
                 raise ServalError(f"Unknown command: {cmd!r}", code="UNKNOWN_COMMAND")
