@@ -30,7 +30,6 @@ else:
 import workflows
 from resolve_core import (
     ALL_TRACK_TYPES,
-    ExecTimeoutError,
     ServalError,
     StaleHandleError,
     _find_folder_by_path,
@@ -1819,12 +1818,12 @@ def cmd_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
             })
         except Exception as exc:
             code = getattr(exc, "code", None)
-            if isinstance(exc, ExecTimeoutError) or code == "CONNECTION_LOST":
-                details: Dict[str, Any] = {**(exc.details or {}), "failedOpIndex": idx, "partialResults": results}
+            if code in ("TIMEOUT", "CONNECTION_LOST"):
+                exc.details = {**(exc.details or {}), "failedOpIndex": idx, "partialResults": results}
                 audit_error = _audit_batch([r.get("op") for r in results] + [spec.get("op")], code)
                 if audit_error:
-                    details["auditError"] = audit_error
-                raise ServalError(str(exc), code=code, fix=exc.fix, retryable=exc.retryable, details=details) from exc
+                    exc.details["auditError"] = audit_error
+                raise
             failed += 1
             err_entry: Dict[str, Any] = {
                 "index": idx,
@@ -1983,9 +1982,12 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         })
 
     if not script.done():
-        raise ExecTimeoutError(
+        audit_error = audit(False, True)
+        raise ServalError(
             f"Script timed out after {timeout:.1f}s (daemon will recycle on next call)",
-            audit_error=audit(False, True),
+            code="TIMEOUT",
+            fix="Write state is unknown: run `serval inspect` to verify timeline state before retrying; the daemon recycles automatically on the next call.",
+            details={"auditError": audit_error} if audit_error else None,
         )
 
     output = stdout_buf.getvalue()
