@@ -733,7 +733,7 @@ fn audit_log_path_from_env(
         if t.is_empty() || matches!(t.to_lowercase().as_str(), "off" | "none" | "0" | "false") {
             return None;
         }
-        return Some(expand_tilde_with_home(t, home));
+        return Some(absolute(expand_tilde_with_home(t, home)));
     }
     let state_base = state_override
         .filter(|s| !s.trim().is_empty())
@@ -754,7 +754,11 @@ fn audit_log_path_from_env(
                 PathBuf::from("/tmp")
             }
         });
-    Some(state_base.join("serval").join("audit.jsonl"))
+    Some(absolute(state_base.join("serval").join("audit.jsonl")))
+}
+
+fn absolute(p: PathBuf) -> PathBuf {
+    std::path::absolute(&p).unwrap_or(p)
 }
 
 fn audit_log_path() -> Option<PathBuf> {
@@ -1484,6 +1488,10 @@ fn spawn_daemon(sock: &Path, pid: &Path, log: &Path) -> Result<ClientConn, CliEr
         .arg(sock)
         .arg("--pid-file")
         .arg(pid)
+        .env(
+            "SERVAL_AUDIT_LOG",
+            audit_log_path().map_or_else(|| OsString::from("off"), PathBuf::into_os_string),
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));
@@ -2564,6 +2572,15 @@ mod tests {
         assert_eq!(
             audit_log_path_from_env(None, Some("/var/state"), Some("/Users/tester")),
             Some(PathBuf::from("/var/state/serval/audit.jsonl"))
+        );
+        let cwd = env::current_dir().unwrap();
+        assert_eq!(
+            audit_log_path_from_env(Some("rel/audit.jsonl"), None, None),
+            Some(cwd.join("rel/audit.jsonl"))
+        );
+        assert_eq!(
+            audit_log_path_from_env(None, Some("state"), None),
+            Some(cwd.join("state/serval/audit.jsonl"))
         );
     }
 
