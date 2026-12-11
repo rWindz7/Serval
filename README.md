@@ -2,242 +2,240 @@
 
 English | [简体中文](README.zh-CN.md)
 
-**A 6 ms, zero-dependency Rust CLI, resident daemon, and Agent Skill for DaVinci Resolve Studio 21.2+.**
-
-Serval replaces bloated, high-latency DaVinci Resolve MCP servers with a tiny native CLI (~500 KB) backed by a single persistent `ResolvePython` daemon (Unix Domain Socket on macOS/Linux; `127.0.0.1` TCP + 256-bit auth token on Windows) — built from day one for Resolve 21.2/21.2.1 native editing, visual frame feedback, and real post-production conform/roundtrip guardrails.
-
----
-
-## Why CLI + Resident Daemon + Skill (instead of a 300-tool MCP)?
-
-Most AI integrations for DaVinci Resolve expose 100–400+ MCP tools or spawn a cold `ResolvePython` subprocess per call. In practice, that causes three bottlenecks:
-
-1. **Context bloat**: Hundreds of MCP tool schemas eat 10k–40k tokens before the agent does any work.
-2. **Cold-start & roundtrip tax**: Re-spawning Python and re-handshaking `DaVinciResolveScript.scriptapp("Resolve")` on every edit — plus one LLM turn per API call — turns a 10-step edit into tens of seconds.
-3. **Silent timeline corruption**: Raw 1-to-1 API wrappers don't guard against real Resolve quirks (e.g. `DuplicateTimeline` hijacking the active timeline, `AddTake` truncating stills or overwriting linked audio, `ReplaceExistingFilesInPlace` silently failing `SetRenderSettings`, or localized UI `Type` strings like `"静帧"` / `"复合"`).
-
-Serval solves all three:
+Serval lets an AI agent, a shell script, or a person edit DaVinci Resolve Studio 21.2+ from the command line. It is a small Rust CLI that talks to one resident `ResolvePython` daemon, plus a [`SKILL.md`](SKILL.md) that teaches an agent how to use it.
 
 ```text
-Agent / Terminal
-   │  ~2 ms zero-dep Rust binary (`serval`)
-   ▼
-Unix Socket (/tmp/serval-<uid>.sock)  |  Windows: 127.0.0.1 TCP + 256-bit token
-   │  Single persistent `ResolvePython` daemon (auto-starts, auto-recycles on timeout)
-   ▼
-DaVinci Resolve Studio 21.2+  (persistent `scriptapp("Resolve")` handle)
+agent or terminal
+    │   serval  (Rust, one 510 KB binary, no crate dependencies)
+    ▼
+Unix socket  /tmp/serval-<uid>.sock      Windows: 127.0.0.1 TCP + 256-bit token
+    │
+    ▼
+resident ResolvePython daemon  (keeps one scriptapp("Resolve") handle open)
+    │
+    ▼
+DaVinci Resolve Studio 21.2+
 ```
 
-- **Zero MCP token overhead**: Works out of the box with Claude Code, Cursor, Codex, Antigravity, shell pipelines, and humans via a compact [`SKILL.md`](SKILL.md).
-- **2-turn agent workflow**: `serval inspect` / `serval audit` in 1 call → `serval do --dry-run` preview → `serval do --snapshot` batch execution in 1 call.
-- **Pure-Rust local API search**: `serval api` searches Resolve's local `DaVinciResolveScript.pyi` and `FusionTools.md` in **~4–5 ms** without touching Python or Resolve.
+## What you get
 
----
+- **One call reads the whole workspace.** `serval inspect` returns the project, the current timeline, per-track metadata, and clips. `serval audit` returns a read-only conform health report: offline media, retimed and reversed clips, resolution and FPS mismatches, active takes, and compound clips.
+- **One call runs a batch of edits.** `serval do` takes a JSON list of operations and runs them in one round trip. It knows 65 operations, from trims, speed changes, fades, and transitions to CDL grades, markers, render jobs, and take-based conform.
+- **Every write can be previewed and backed up.** `--dry-run` reports what would change and writes nothing to Resolve. `--snapshot` duplicates the timeline first. Serval never calls `SaveProject()` on its own.
+- **The agent can see the result.** `serval frame` and `serval thumbs` export a frame or a labelled contact sheet with Resolve's native `ExportFrame` and `ExportThumbnails`, on any page. `serval diff` compares two timelines frame by frame with PSNR.
+- **API lookup without Resolve.** `serval api` searches the local `DaVinciResolveScript.pyi` and `FusionTools.md` in Rust, in about 6 ms.
+- **Errors an agent can act on.** Errors come back as `{code, message, fix, retryable}`. An unknown operation name returns the closest matches. Every live `serval do` writes an entry to a local JSONL audit log that `serval audit --history` reads back.
 
-## Measured Benchmarks (DaVinci Resolve Studio 21.2.1.7)
+## Why a CLI instead of an MCP server
 
-All numbers below were measured end-to-end against live **DaVinci Resolve Studio 21.2.1.7** projects on both **macOS** and **Windows 11**:
+An agent that drives Resolve through an MCP server usually loads one tool schema per API call it might make, and spends one model turn per call. Serval takes a different route:
 
-### macOS (Apple Silicon, Unix Domain Socket)
+- The agent reads one 11.5 KB `SKILL.md` and then calls a single binary. There are no tool schemas to load.
+- A typical edit takes two agent turns: `serval inspect` to read the state, then `serval do --dry-run` and `serval do --snapshot` to preview and apply the whole batch.
+- The daemon stays connected to Resolve. A call does not start a Python process or repeat the `scriptapp("Resolve")` handshake.
+- The daemon handles Resolve's scripting quirks, so the agent does not have to rediscover them. The [guardrails](#guardrails-for-real-resolve-behavior) section lists them.
 
-| Operation | `serval` CLI (End-to-End) | Daemon Internal | Cold `ResolvePython` (Process Only) | Pure Speedup |
-| :--- | ---: | ---: | ---: | ---: |
-| `serval api ExportFrame` (Rust local `.pyi`) | **4.7–7.3 ms** | N/A (no daemon) | — | Instant |
-| `serval status` (10x warm median) | **6.5 ms** (min **5.8 ms**) | **2.8 ms** | 49.8 ms | **7.7×** |
-| `serval exec` zero-cold-start Python (5x median) | **6.9 ms** (min **5.8 ms**) | **2.5 ms** | 49.8 ms | **7.2×** |
-| `serval inspect` full timeline snapshot (5x median) | **26.9 ms** | **22.3 ms** | 60.9 ms | **2.3×** |
-| `serval audit` read-only conform health report | **28.6 ms** | **23.8 ms** | — | 1 call |
-| 10-op batch (`serval do` vs 10x cold calls) | **62.9 ms** | **55.7 ms** | 476.4 ms | **7.6×** (+ eliminates 9 LLM turns) |
-| 10-op Resolve 21.2 edit batch (speed/trim/fade/transition/OFX/props/markers/color/gaps) | **283.2 ms** | **278.7 ms** | — | 1 IPC call |
-| 21.2.1 `trim` on `Text+` via `SetEnd` (`duration=72`) | **21.5 ms** | **17.0 ms** | — | Native 21.2.1 |
-| 21.2.1 `decompose_compound` (`DecomposeInPlace`) | **25.0 ms** | **20.6 ms** | — | Native 21.2.1 |
-| `serval frame` 1280×720 / `--roi` 800×450 (`ExportFrame`) | **271.1 / 21.5 ms** | **266.2 / 14.8 ms** | — | Works on Edit page |
-| `serval thumbs` 2×2 labelled sheet (`ExportThumbnails`, 3927×2247) | **514.1 ms** | **509.1 ms** | — | Visual feedback |
+Serval works with any agent that can run a shell command, such as Claude Code, Codex, Cursor, and Antigravity.
 
-### Windows 11 (x86_64 MSVC, `127.0.0.1` TCP + 256-bit HMAC Token)
+## Measured performance
 
-| Operation | `serval.exe` CLI (End-to-End) | Daemon Internal | Cold `ResolvePython.exe` | Pure Speedup |
-| :--- | ---: | ---: | ---: | ---: |
-| `serval api ExportFrame` (Rust local `.pyi`) | **8.5–10.2 ms** | N/A (no daemon) | — | Instant |
-| `serval status` (10x warm median) | **8.7–10.4 ms** (min **6.1 ms**) | **2.9–4.8 ms** | 47.5 ms | **4.6–5.5×** |
-| `serval exec` zero-cold-start Python (5x median) | **12.0 ms** (min **9.1 ms**) | **5.4 ms** | 47.5 ms | **3.9×** |
-| `serval inspect` full timeline snapshot (5x median) | **13.4 ms** (min **13.0 ms**) | **7.3 ms** | 47.3 ms | **3.5×** |
-| 10-op batch (`serval do` vs 10x cold calls) | **20.9 ms** | **14.9 ms** | 407.7 ms | **19.5×** (+ eliminates 9 LLM turns) |
-| 10-op Resolve 21.2 edit batch (all native ops + param repair) | **223.0 ms** | **216.0 ms** | — | 1 IPC call |
-| 21.2.1 `decompose_compound` (`DecomposeInPlace`) | **34.6 ms** | **27.2 ms** | — | Native 21.2.1 |
-| `serval frame` 1280×720 / `--roi` (`ExportFrame`) | **23.7 / 15.6 ms** | **16.3 / 7.7 ms** | — | Works on Edit page |
-| `serval thumbs` 2×2 labelled sheet (`ExportThumbnails`) | **39.9 ms** | **32.2 ms** | — | Visual feedback |
-| 21.2.1 OTIO export + `import_timeline` (`setProjectSettings=False`) | **290.8 ms** | **256.6 ms** | — | Native 21.2.1 |
+### macOS
 
----
+Apple M2 Ultra, macOS 27.3, DaVinci Resolve Studio 21.2.1.7, measured on 2026-12-11. The project is in a network project library and the current timeline has 30 tracks and 677 clips. End-to-end times include starting the `serval` process. Commands were run 20 times (cold start 10 times) and the table shows the median.
 
-## Battle-Tested Resolve 21.2+ Guardrails
+| Command | End-to-end median | Notes |
+| :--- | ---: | :--- |
+| `serval daemon status` | 5.0 ms | Does not call Resolve. |
+| `serval api ExportFrame` | 6.2 ms | Rust search of local stub files. Does not use the daemon. |
+| `serval status` | 14.5 ms | |
+| `serval exec` (one-line script) | 13.5 ms | |
+| A new `ResolvePython` process that connects and reads the same status | 65.5 ms | What each call costs without the daemon. |
 
-Every mutating workflow supports `--dry-run` (zero writes to Resolve) and `--snapshot` (timeline backup). Serval never calls `SaveProject()` automatically.
+Commands that read every clip spend their time in Resolve's API. Each API call takes about 0.2 ms, so these commands grow with the size of the timeline. Daemon-side medians on the same 677-clip timeline, 15 runs each:
 
-| Guardrail | What Breaks in Raw Resolve Scripting | How Serval Handles It |
-| :--- | :--- | :--- |
-| **`--snapshot` timeline restore** | `DuplicateTimeline()` silently switches the active timeline to the duplicate, causing subsequent edits to mutate the backup. | Immediately calls `SetCurrentTimeline(original)` after duplicating so the snapshot stays untouched. |
-| **Localized `ClipProperty("Type")`** | Non-English Resolve UIs return localized strings (e.g. `"静帧"`, `"复合"`, `"时间线"`), breaking `"Still"` / `"Compound"` checks. | Normalizes localized types (EN/ZH/JA/EU) + still file-extension fallback across conform & audit. |
-| **1-frame still clamping in `AddTake`** | Resolve 21.2.1 clamps 1-frame stills after `AddTake`/`SelectTakeByIndex` (and truncates to 250f when range is omitted). | Passes explicit `(0, duration)` and auto-restores original `[start, end]` via 21.2.1 `SetStart`/`SetEnd` (expand-first order). |
-| **Audio link-group protection** | Calling `AddTake` on linked video+audio clips can overwrite or desync linked audio. | Unlinks the full `[clip] + GetLinkedItems()` group before `AddTake`, returns `savedLinkGroups`, and restores links in `finalize_takes`. |
-| **Transition safety** | Passing transitions to `AddTake` fails or drops adjacent transitions silently. | Filters out transitions before `AddTake` and verifies per-track transition counts before/after. |
-| **Safe `ReplaceClipPreserveSubClip`** | Global MediaPool replacements silently break reversed clips or frame-count/FPS mismatches across timelines. | `--dry-run` audits timeline usage, flags reversed clips, runs `ffprobe` FPS/frame comparison, and live mode diffs video-track positions before/after. |
-| **Collision-guarded `batch_append`** | `AppendToTimeline` silently truncates/overwrites clips on occupied track slots. | Pre-checks target-track occupancy, blocks collisions (or reports them in `--dry-run`), and supports `chainFromEnd` using actual `GetEnd()`. |
-| **Verified `batch_move_clips`** | `MoveClips` can silently drop items in large batches or fail on nested paths. | Resolves folders step-by-step, chunks `<= 60` clips per call, and verifies every UUID landed via independent readback. |
-| **Deliver & roundtrip quirks** | Passing `ReplaceExistingFilesInPlace` makes `SetRenderSettings` return `False`; `MarkOut` is inclusive (`end - 1`). | Strips `ReplaceExistingFilesInPlace` with a warning, handles `MarkIn == 0`, computes `MarkOut = endFrame - 1`, and exposes 21.2.1 `RenderAtSourceResolution`, `DisableSizingAndBlankingOutput`, `FlatPass`, and `setProjectSettings=False`. |
-| **`PageGuard` & safe reconnect** | Ops like `ApplyAutoColor` fail silently on the Edit page; blind retries on dropped IPC can double-apply writes. | Automatically switches to `color` and restores the previous page (`PageGuard`), retries transport drops **only** on read-only/dry-run commands, and auto-falls back to macOS LAN-IP/`pinghosts`. |
-| **JSONL audit log & diagnostic errors** | Silent `None` failures and opaque tracebacks make agent recovery and team post-mortems painful. | Every live `serval do` writes a `0600` JSONL audit entry (`serval audit --history`), errors return structured `{code, message, fix, retryable}`, unknown ops suggest closest matches, and near-miss param aliases auto-repair. |
+| Command | Daemon-side median |
+| :--- | ---: |
+| `serval inspect` | 287 ms |
+| `serval audit` | 597 ms |
+| `serval inspect --all-clips --rich` | 1,788 ms |
 
----
+### Windows 11
 
-## Requirements & Platform Support
+Intel Core i9-14900K, DaVinci Resolve Studio 21.2.1.7 on a local project library, measured on 2026-12-09 with a small test project. The last column is the time to start a new `ResolvePython` process, before it connects to Resolve.
 
-- **DaVinci Resolve Studio 21.2+** (21.2.1+ recommended for `SetStart`/`SetEnd`, `Folder.SetName`, `DecomposeInPlace`, and roundtrip render flags).
-  > External scripting requires the **Studio** license: **Preferences → System → General → External scripting using = Local**.
-- **Rust toolchain** (`cargo`, Edition 2021) to build the zero-dependency CLI binary.
+| Command | End-to-end median | New `ResolvePython` process |
+| :--- | ---: | ---: |
+| `serval status` | 8.7 to 10.4 ms | 47.5 ms |
+| `serval exec` | 12.0 ms | 47.5 ms |
+| A 10-operation `serval do` batch | 20.9 ms | 407.7 ms as 10 separate cold calls |
+| `serval frame` at 1280 px | 23.7 ms | |
+| `serval thumbs`, 2×2 sheet | 39.9 ms | |
+
+## Guardrails for real Resolve behavior
+
+Each row is a behavior of Resolve 21.2 that breaks naive scripts, and what Serval does about it. The test suite covers each one with a mock that reproduces the behavior.
+
+| Resolve behavior | What Serval does |
+| :--- | :--- |
+| `DuplicateTimeline()` switches the active timeline to the copy, so later edits land on the backup. | `--snapshot` switches back to the original timeline right after the copy. |
+| Localized Resolve UIs return a translated `ClipProperty("Type")`, such as `"静帧"` for a still. | Serval recognizes still and compound types in English, Chinese, Japanese, German, French, and Spanish, and falls back to the file extension for stills. |
+| `AddTake` and `SelectTakeByIndex` clamp a 1-frame still, and `AddTake` without a range truncates to 250 frames. | Serval passes an explicit range and restores the original start and end with `SetStart` and `SetEnd`, extending before shrinking. |
+| `AddTake` on a linked video and audio clip can overwrite or desync the audio. | Serval unlinks the whole link group first, returns `savedLinkGroups`, and relinks in `finalize_takes`. |
+| `AddTake` fails on transitions or corrupts them. | Serval skips transitions and compares per-track transition counts before and after. |
+| `ReplaceClipPreserveSubClip` replaces media everywhere it is used, including reversed clips and clips with a different frame rate. | `replace_clip_safe --dry-run` lists every timeline that uses the clip, flags reversed clips, and compares FPS and frame count with `ffprobe`. A live run compares video-track positions before and after. |
+| `AppendToTimeline` overwrites clips that already occupy the target slot. | `batch_append` checks the target track first and blocks a collision, or reports it in `--dry-run`. |
+| `MoveClips` can drop items in large batches. | `batch_move_clips` moves at most 60 clips per call and reads back every clip's new folder. |
+| `SetRenderSettings` returns `False` when it receives `ReplaceExistingFilesInPlace`, and `MarkOut` is inclusive. | Serval removes that key with a warning and sets `MarkOut` to `endFrame - 1`. |
+| Some operations, such as `ApplyAutoColor`, do nothing outside the Color page. | Serval switches to the page the operation needs and switches back afterwards. |
+| Retrying a write after a lost connection can apply the write twice. | The daemon reconnects and retries once only for read-only and `--dry-run` commands. A failed write returns an error that tells the caller to run `serval inspect` before trying again. |
+
+## Requirements and platforms
+
+- DaVinci Resolve **Studio** 21.2 or later. 21.2.1 or later is needed for `SetStart`, `SetEnd`, `Folder.SetName`, `DecomposeInPlace`, and the 21.2.1 render flags.
+- External scripting turned on in Resolve: **Preferences > System > General > External scripting using > Local**.
+- A Rust toolchain (`cargo`) to build the CLI.
 
 | Platform | Status | Transport |
 | :--- | :--- | :--- |
-| **macOS** (Apple Silicon & Intel) | Verified live on Resolve Studio 21.2.1.7 | Unix Domain Socket (`/tmp/serval-<uid>.sock`) |
-| **Linux** (`/opt/resolve`) | Supported (auto-detects `/opt/resolve` paths) | Unix Domain Socket (`/tmp/serval-<uid>.sock`) |
-| **Windows 11** (`x86_64-pc-windows-msvc`) | Verified live on Resolve Studio 21.2.1.7 | Ephemeral `127.0.0.1` TCP + 256-bit auth token (`%LOCALAPPDATA%\serval\serval.endpoint`) |
-
----
+| macOS (Apple Silicon) | Tested against Resolve Studio 21.2.1.7 | Unix socket `/tmp/serval-<uid>.sock` |
+| Windows 11 (`x86_64-pc-windows-msvc`) | Tested against Resolve Studio 21.2.1.7 | `127.0.0.1` TCP on a random port, with a 256-bit token stored in `%LOCALAPPDATA%\serval\serval.endpoint` |
+| Linux | Not tested. Serval looks for Resolve under `/opt/resolve`. | Unix socket `/tmp/serval-<uid>.sock` |
 
 ## Quickstart
 
-### 1. Build & Install the CLI
+### 1. Build the CLI
 
 ```bash
 git clone https://github.com/rWindz7/Serval.git
 cd Serval
 cargo build --release
-
-# macOS / Linux: symlink onto PATH (keeps `daemon/serval_daemon.py` discoverable relative to the repo)
-mkdir -p ~/.local/bin
-ln -sf "$(pwd)/target/release/serval" ~/.local/bin/serval
-
-# Windows (PowerShell): add target\release to your user PATH, or point SERVAL_DAEMON to daemon\serval_daemon.py
-# $env:Path += ";$((Get-Location).Path)\target\release"
 ```
 
-### 2. Install the Agent Skill (Optional)
-
-Serval ships ready-to-use plugin marketplace manifests (`.claude-plugin/marketplace.json` and `.agents/plugins/marketplace.json`) as well as a standalone [`SKILL.md`](SKILL.md):
+On macOS or Linux, link the binary onto your `PATH`. The link keeps `daemon/serval_daemon.py` findable next to the checkout.
 
 ```bash
-# Via Claude Code / Codex plugin marketplace
+mkdir -p ~/.local/bin
+ln -sf "$(pwd)/target/release/serval" ~/.local/bin/serval
+```
+
+On Windows, add `target\release` to your user `PATH`, or set `SERVAL_DAEMON` to the full path of `daemon\serval_daemon.py`.
+
+### 2. Install the agent skill
+
+To install from the plugin marketplace in Claude Code:
+
+```bash
 claude plugin marketplace add rWindz7/Serval
 claude plugin install serval@serval
+```
 
+To install in Codex:
+
+```bash
 codex plugin marketplace add rWindz7/Serval
 codex plugin add serval@serval
+```
 
-# Or symlink directly from a local checkout
+To use a local checkout with any agent that reads `~/.agents/skills`:
+
+```bash
 mkdir -p ~/.agents/skills/serval
 ln -sf "$(pwd)/SKILL.md" ~/.agents/skills/serval/SKILL.md
 ```
 
-### 3. Verify Connection
+### 3. Check the connection
 
 ```bash
-serval doctor                     # Diagnose paths, scripting prefs, daemon, and live probe
-serval status                     # Auto-starts the resident ResolvePython daemon
-serval api ExportFrame            # Pure-Rust local API lookup (~5 ms, no daemon)
-serval inspect --window 30        # Project + timeline + trackDetails + clips within ±30s of playhead
-serval inspect --all-clips --rich # Full un-truncated timeline with compositeMode/mpiType/linkedCount
-serval audit                      # Read-only conform health report
-serval audit --history 20         # Newest JSONL write-audit entries, including rotated archives
-serval diff --a v01 --b v02 --frames 150,640,800  # Frame-by-frame PSNR visual diff between two timelines
+serval doctor
+serval status
 ```
 
----
+`serval doctor` checks the Resolve paths, the scripting preference, the daemon, and a live connection. `serval status` starts the daemon if it is not running.
 
-## Usage Examples
+## Examples
 
-### Batch Edit & Grade in One IPC Turn
+Read the workspace:
+
+```bash
+serval inspect --window 30          # clips within 30 seconds of the playhead
+serval inspect --all-clips --rich   # every clip, with composite mode and link count
+serval audit                        # read-only conform health report
+serval audit --history 20           # the newest 20 audit log entries
+```
+
+Edit and grade in one call, with a timeline backup first:
 
 ```bash
 serval do --snapshot --stdin <<'EOF'
 [
-  {"op": "set_speed", "target": "V1:0", "percentage": 150.0, "pitchCorrection": true},
-  {"op": "add_transition", "target": "V1:0", "type": "Cross Dissolve", "duration": 12},
-  {"op": "set_fades", "target": "A1:0", "fadeIn": 6, "fadeOut": 12},
-  {"op": "trim", "target": {"name": "Text+"}, "duration": 72},
-  {"op": "set_cdl", "target": "V1:0", "node": 1, "cdl": {"Slope": "1.05 1.0 0.98", "Saturation": "1.05"}},
-  {"op": "add_marker", "frame": 24, "color": "Green", "name": "Approved"}
+	{"op": "set_speed", "target": "V1:0", "percentage": 150.0, "pitchCorrection": true},
+	{"op": "add_transition", "target": "V1:0", "type": "Cross Dissolve", "duration": 12},
+	{"op": "set_fades", "target": "A1:0", "fadeIn": 6, "fadeOut": 12},
+	{"op": "trim", "target": {"name": "Text+"}, "duration": 72},
+	{"op": "set_cdl", "target": "V1:0", "node": 1, "cdl": {"Slope": "1.05 1.0 0.98", "Saturation": "1.05"}},
+	{"op": "add_marker", "frame": 24, "color": "Green", "name": "Approved"}
 ]
 EOF
 ```
 
-### Safe Conform with `--dry-run` Preview
+Preview a conform without writing anything, then run it:
 
 ```bash
-# 1. Preview exact impact (zero mutations to Resolve)
-serval do --dry-run --snapshot --stdin <<'EOF'
+serval do --dry-run --stdin <<'EOF'
 [
-  {
-    "op": "add_take_conform",
-    "mappings": [
-      {"target": "V1:0", "newMediaName": "A001_RAW.mov"},
-      {"target": "V2:0", "newMediaName": "Title_v2.png"}
-    ],
-    "colorAfter": "Teal"
-  }
+	{
+		"op": "add_take_conform",
+		"mappings": [
+			{"target": "V1:0", "newMediaName": "A001_RAW.mov"},
+			{"target": "V2:0", "newMediaName": "Title_v2.png"}
+		],
+		"colorAfter": "Teal"
+	}
 ]
-EOF
-
-# 2. Execute with automatic timeline snapshot, audio unlink, and 21.2.1 still-range restore
-serval do --snapshot --stdin <<'EOF'
-...
 EOF
 ```
 
-### Visual Frame Feedback (Resolve 21.2 Native, Works on Any Page)
+Export frames for visual review:
 
 ```bash
-# Single frame (full or ROI crop)
 serval frame --out /tmp/preview.jpg --offset 24 --max-dim 1280 --quality 85
 serval frame --out /tmp/crop.jpg --tc 01:00:05:00 --roi 0.25,0.25,0.5,0.5 --max-dim 800
-
-# Labelled contact sheet
 serval thumbs --out /tmp/sheet.jpg --frames 0,36,72,120 --max-dim 1920
+serval diff --a v01 --b v02 --frames 150,640,800
 ```
 
-### Zero-Cold-Start Python Escape Hatch
+Run Python in the resident interpreter, where `resolve` and `project` are already defined:
 
 ```bash
 serval exec --code "result = {'project': project.GetName(), 'timelines': project.GetTimelineCount()}"
 ```
 
-### Daemon Control & Environment Variables
+Manage the daemon:
 
 ```bash
-serval daemon status | start | stop | restart | log
+serval daemon status    # or: start, stop, restart, log
 ```
 
-| Env Variable | Purpose |
+## Environment variables
+
+| Variable | Purpose |
 | :--- | :--- |
-| `SERVAL_PYTHON` | Override Python interpreter (defaults to Resolve's bundled `ResolvePython`) |
-| `SERVAL_DAEMON` | Override path to `daemon/serval_daemon.py` |
-| `SERVAL_API_DIR` | Override directory containing `DaVinciResolveScript.pyi` / `FusionTools.md` |
-| `SERVAL_SOCKET` / `SERVAL_PID` / `SERVAL_LOG` | Custom daemon socket (or Windows endpoint file), PID, and log paths |
-| `SERVAL_AUDIT_LOG` | Path to JSONL write audit log (default `~/.local/state/serval/audit.jsonl` on Unix, `%LOCALAPPDATA%\serval\audit.jsonl` on Windows; set `off` to disable) |
-| `RESOLVE_SCRIPT_LIB` | Override path to DaVinci Resolve's `fusionscript.so` / `fusionscript.dll` library |
+| `SERVAL_PYTHON` | Python interpreter for the daemon. Defaults to Resolve's bundled `ResolvePython`. |
+| `SERVAL_DAEMON` | Path to `daemon/serval_daemon.py`. |
+| `SERVAL_API_DIR` | Directory that contains `DaVinciResolveScript.pyi` and `FusionTools.md`. |
+| `SERVAL_SOCKET`, `SERVAL_PID`, `SERVAL_LOG` | Daemon socket (the endpoint file on Windows), PID file, and log file. |
+| `SERVAL_AUDIT_LOG` | JSONL audit log path. Defaults to `~/.local/state/serval/audit.jsonl`, or `%LOCALAPPDATA%\serval\audit.jsonl` on Windows. Set it to `off` to turn the log off. |
+| `RESOLVE_SCRIPT_LIB` | Path to Resolve's `fusionscript.so` or `fusionscript.dll`. |
 
----
+## Tests
 
-## Testing (No Live Resolve Required)
-
-Serval ships with a cross-platform mock end-to-end test suite (verified on macOS and Windows 11) covering the real compiled Rust binary, Unix-socket / authenticated localhost-TCP daemon auto-spawn, all 21.2.1 operations, conform guardrails, localized `"静帧"` handling, `--snapshot` timeline restoration, and timeout daemon auto-recycling:
+The tests do not need Resolve. They run the compiled binary against a mock Resolve that reproduces the behaviors in the guardrails table: 25 Rust unit tests and 33 end-to-end cases. All of them pass on macOS. On Windows 11 the two Unix-only unit tests are skipped and the other 23 pass, along with all 33 end-to-end cases.
 
 ```bash
 cargo build --release
+cargo test --release
 python3 tests/test_serval.py
 ```
-
----
 
 ## License
 
