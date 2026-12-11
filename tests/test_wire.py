@@ -152,6 +152,13 @@ def test_cli_ipc_error_detail():
 
 def test_api_and_client_side_rejection():
     with Serval() as s:
+        s.env["SERVAL_API_DIR"] = s.tmp
+        with open(s.path("DaVinciResolveScript.pyi"), "w", encoding="utf-8") as f:
+            f.write(
+                "class TimelineItem:\n"
+                "    def SetStart(self, frame: int) -> bool:\n        ...\n"
+                "    def ExportFrame(self, offset: int) -> dict:\n        ...\n"
+            )
         p, _ = run_cli(["api", "ExportFrame"], s.env)
         assert p.returncode == 0 and "def ExportFrame" in p.stdout, p.stdout
         p, _ = run_cli(["api", "SetStart"], s.env)
