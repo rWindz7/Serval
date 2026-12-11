@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.79"
 license = "MIT"
 readme = "README.md"
-description = "6 ms zero-dependency Rust CLI, resident daemon, and Agent Skill for DaVinci Resolve Studio 21.2+"
+description = "Zero-dependency Rust CLI, resident daemon, and Agent Skill for DaVinci Resolve Studio 21.2+"
 keywords = ["davinci-resolve", "cli", "video-editing", "ai-agent", "automation"]
 categories = ["command-line-utilities", "multimedia::video"]
 

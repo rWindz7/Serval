@@ -1,7 +1,7 @@
 {
   "name": "serval",
   "version": "0.1.0",
-  "description": "6 ms zero-dependency Rust CLI, resident daemon, and Agent Skill for DaVinci Resolve Studio 21.2+.",
+  "description": "Zero-dependency Rust CLI, resident daemon, and Agent Skill for DaVinci Resolve Studio 21.2+.",
   "author": {
     "name": "Serval Contributors"
   },
