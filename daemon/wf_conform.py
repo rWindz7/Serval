@@ -238,8 +238,7 @@ def _take_range(
     sf = entry.get("startFrame")
     ef = entry.get("endFrame")
     if src.is_still:
-        # Stills must pass explicit (start, end) or Resolve truncates them to 250 frames
-        # (including when caller provided startFrame without endFrame).
+        # Stills must pass explicit (start, end) or Resolve truncates them to 250 frames.
         if sf is None:
             sf = 0
         if ef is None:
@@ -341,9 +340,8 @@ def _plan_take(
     dur_before = safe(it.GetDuration) or 0
     left_offset = safe(it.GetLeftOffset) or 0
 
-    # Warn on retimed clips (AddTake returns False when RetimeProcess != 0 or speed != 100%)
-    # Note: Resolve reports Percentage == 0.0 for stills; do not false-warn on stills,
-    # but DO warn on 0% freeze frames and <0% reversed non-still clips.
+    # AddTake returns False when RetimeProcess != 0 or speed != 100%.
+    # Resolve reports Percentage == 0.0 for stills.
     spd = safe(it.GetSpeed)
     pct = spd.get("Percentage") if isinstance(spd, dict) else None
     warnings: List[str] = []
@@ -376,7 +374,7 @@ def _plan_take(
 
 def _apply_take(tl: Any, it: Any, src: _TakeSource, plan: _TakePlan, options: _TakeOptions) -> _TakeOutcome:
     link_objs = plan.link_objs
-    # Unlink the full audio link group before AddTake so linked audio is not overwritten
+    # AddTake on a linked item overwrites its linked audio.
     unlinked = False
     if options.unlink_audio and len(link_objs) > 1:
         unlinked = bool(safe(lambda: tl.SetClipsLinked(link_objs, False), False))
@@ -395,9 +393,7 @@ def _apply_take(tl: Any, it: Any, src: _TakeSource, plan: _TakePlan, options: _T
     start_after = safe(it.GetStart)
     end_after = safe(it.GetEnd)
 
-    # Resolve 21.2.1 clamps 1-frame stills after AddTake/SelectTakeByIndex (e.g. to 1f);
-    # auto-restore original [start_before, end_before] via 21.2.1 SetStart/SetEnd
-    # using expand-first ordering so the interval never collapses to 0 length.
+    # Resolve 21.2.1 clamps 1-frame stills after AddTake/SelectTakeByIndex (e.g. to 1f).
     still_range_restored = False
     if (
         src.is_still
@@ -496,7 +492,7 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
             failed.append({"mappingIndex": m_idx, "target": target_sel, "error": str(exc)})
             continue
 
-        # Filter out transitions / items without MediaPoolItem (AddTake fails or corrupts transitions)
+        # AddTake fails on transitions or corrupts them.
         items = [it for it in raw_items if not _is_transition_item(it) and safe(it.GetMediaPoolItem) is not None]
         if not items:
             skipped.append({"mappingIndex": m_idx, "target": target_sel, "reason": "no_media_items_after_filtering_transitions"})

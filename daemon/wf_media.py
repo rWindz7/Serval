@@ -58,7 +58,7 @@ def _append_tracks(media_type: Any, mpi: Any, ti: int) -> Tuple[str, List[Tuple[
         return "audio", [("audio", ti)]
     if is_still_clip(clip_type, str(clip_prop(mpi, "File Path") or ""), clip_prop(mpi, "Frames")):
         return "video", [("video", ti)]
-    # Unset mediaType appends both video and audio in Resolve — check BOTH tracks!
+    # Resolve appends both video and audio when mediaType is unset.
     return "video", [("video", ti), ("audio", ti)]
 
 
@@ -276,7 +276,7 @@ def op_batch_move_clips(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
         for i in range(0, len(mv.clips), chunk_size):
             mp.MoveClips(mv.clips[i : i + chunk_size], target_folder)
 
-        # Independent UUID readback from target folder (MoveClips can silently skip items)
+        # MoveClips can silently skip items.
         landed_ids = {
             str(safe(c.GetUniqueId))
             for c in iter_values(safe(target_folder.GetClipList))

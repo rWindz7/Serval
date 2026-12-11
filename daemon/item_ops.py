@@ -13,11 +13,6 @@ def _apply_to_items(
     *,
     require_node_graph: bool = False,
 ) -> Dict[str, Any]:
-    """Eagerly apply an operation to every item (never short-circuiting like `all(...)`).
-
-    Guards `GetNodeGraph() is None` (e.g. transitions, audio, generators) and reports
-    accurate `applied` and `failed` counts plus details on failed items.
-    """
     applied = 0
     failed_items: List[Dict[str, Any]] = []
     for it in items:

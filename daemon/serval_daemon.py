@@ -114,8 +114,7 @@ class ResolveSession:
             self._dvr = mod
             return self._dvr
 
-        # Built-in ResolvePython has DaVinciResolveScript pre-configured;
-        # fall back to standard macOS / Linux / Windows Developer paths if launched with an external Python.
+        # Built-in ResolvePython has DaVinciResolveScript pre-configured.
         try:
             import DaVinciResolveScript as dvr  # type: ignore
         except ImportError:
@@ -211,7 +210,7 @@ class ResolveSession:
         if handle is not None:
             return handle
 
-        # 2. macOS LAN-IP fallback (Resolve occasionally binds scripting IPC to LAN IP)
+        # Resolve on macOS occasionally binds scripting IPC to the LAN IP.
         if not self._mock_module and sys.platform == "darwin":
             lan_timeout = min(2.0, handshake_timeout)
             for ip in _parse_local_ipv4s(primary_only=True):
