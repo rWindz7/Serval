@@ -61,8 +61,8 @@ def _clip_summary(
         summary["mpiType"] = safe(lambda: mpi.GetClipProperty("Type")) if mpi is not None else ""
         summary["compositeMode"] = safe(lambda: item.GetProperty("CompositeMode"))
         summary["opacity"] = safe(lambda: item.GetProperty("Opacity"))
-        summary["fusionCount"] = int(safe(item.GetFusionCompCount, 0) or 0) if hasattr(item, "GetFusionCompCount") else 0
-        summary["linkedCount"] = len(iter_values(safe(item.GetLinkedItems))) if hasattr(item, "GetLinkedItems") else 0
+        summary["fusionCount"] = int(safe(lambda: item.GetFusionCompCount(), 0) or 0)
+        summary["linkedCount"] = len(iter_values(safe(lambda: item.GetLinkedItems())))
     return summary
 
 
@@ -147,9 +147,10 @@ def _inspect_timeline(tl: Any, proj: Any, *, window_seconds: Any, max_clips: int
                     continue
                 s_f = safe(item.GetStart)
                 e_f = safe(item.GetEnd)
-                if windowed and s_f is not None and e_f is not None:
-                    if e_f < playhead_f - win_frames or s_f > playhead_f + win_frames:
-                        continue
+                if windowed and s_f is not None and e_f is not None and (
+                    e_f < playhead_f - win_frames or s_f > playhead_f + win_frames
+                ):
+                    continue
                 if max_clips > 0 and len(clips) >= max_clips:
                     truncated = True
                     continue
@@ -415,13 +416,12 @@ def cmd_diff(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     ffmpeg_bin = shutil.which("ffmpeg")
 
     def _export_set(tl_obj: Any, tag: str, out_dir: str) -> Dict[int, str]:
-        if obj_key(safe(proj.GetCurrentTimeline)) != obj_key(tl_obj):
-            if not proj.SetCurrentTimeline(tl_obj):
-                raise ServalError(
-                    f"Failed to switch to timeline {safe(tl_obj.GetName)!r} for diff export",
-                    code="TIMELINE_SWITCH_FAILED",
-                    retryable=True,
-                )
+        if obj_key(safe(proj.GetCurrentTimeline)) != obj_key(tl_obj) and not proj.SetCurrentTimeline(tl_obj):
+            raise ServalError(
+                f"Failed to switch to timeline {safe(tl_obj.GetName)!r} for diff export",
+                code="TIMELINE_SWITCH_FAILED",
+                retryable=True,
+            )
         paths: Dict[int, str] = {}
         for fr in frames:
             fp = os.path.join(out_dir, f"{tag}_{fr}.jpg")

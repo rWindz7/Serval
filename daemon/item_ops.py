@@ -4,6 +4,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from resolve_core import ServalError, get_timeline, page_guard, resolve_target_items, safe, timeline_items
 
+_GENERATOR_COLOR_NOTE = "DaVinci Resolve generators (e.g. Solid Color, Text) do not support SetClipColor and were skipped."
+
 
 def _apply_to_items(
     items: List[Any],
@@ -219,7 +221,7 @@ def op_set_clip_color(resolve: Any, spec: Dict[str, Any]) -> Any:
         if missing:
             out_col["missing"] = missing
         if skipped_generators:
-            out_col["note"] = "DaVinci Resolve generators (e.g. Solid Color, Text) do not support SetClipColor and were skipped."
+            out_col["note"] = _GENERATOR_COLOR_NOTE
         return out_col
 
     items = resolve_target_items(tl, spec.get("target"))
@@ -229,7 +231,7 @@ def op_set_clip_color(resolve: Any, spec: Dict[str, Any]) -> Any:
     res = _apply_to_items(non_gen, lambda it: it.SetClipColor(color))
     if skipped_gen:
         res["skippedGenerators"] = skipped_gen
-        res["note"] = "DaVinci Resolve generators (e.g. Solid Color, Text) do not support SetClipColor and were skipped."
+        res["note"] = _GENERATOR_COLOR_NOTE
     return res
 
 
@@ -241,7 +243,7 @@ def op_add_marker(resolve: Any, spec: Dict[str, Any]) -> Any:
     note = str(spec.get("note", ""))
     dur = int(spec.get("duration", 1))
     custom = spec.get("customData")
-    if "target" in spec and spec["target"] is not None:
+    if spec.get("target") is not None:
         items = resolve_target_items(tl, spec["target"])
         return _apply_to_items(
             items,
@@ -256,7 +258,7 @@ def op_add_marker(resolve: Any, spec: Dict[str, Any]) -> Any:
 def op_delete_marker(resolve: Any, spec: Dict[str, Any]) -> Any:
     tl = get_timeline(resolve, spec.get("timeline"))
     frame_id = spec["frame"]
-    if "target" in spec and spec["target"] is not None:
+    if spec.get("target") is not None:
         items = resolve_target_items(tl, spec["target"])
         return _apply_to_items(items, lambda it: it.DeleteMarkerAtFrame(frame_id))
     return {"ok": bool(tl.DeleteMarkerAtFrame(frame_id))}

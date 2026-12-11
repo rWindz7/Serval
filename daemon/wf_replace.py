@@ -5,7 +5,7 @@ from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from media_pool import MediaPoolIndex, clip_prop
 from media_probe import ffprobe_info, mpi_probe_info, probe_mismatches
-from resolve_core import ServalError, get_project, iter_tracks, require, require_list, require_object, safe, timeline_fps, track_label
+from resolve_core import ServalError, get_project, iter_tracks, require, require_list, require_object, safe, track_label
 
 
 def _video_track_snapshot(tl: Any) -> Dict[str, Dict[str, Any]]:
@@ -84,7 +84,6 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
     proj = get_project(resolve)
     mp = proj.GetMediaPool()
     cur_tl = safe(proj.GetCurrentTimeline)
-    tl_fps = timeline_fps(cur_tl, proj) if cur_tl is not None else 24.0
 
     replacements = require_list(spec, "replacements", "replace_clip_safe")
 

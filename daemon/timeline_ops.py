@@ -75,9 +75,9 @@ def op_import_timeline(resolve: Any, spec: Dict[str, Any]) -> Any:
     file_path = os.path.abspath(os.path.expanduser(spec["path"]))
     opts = dict(spec.get("options") or {})
     for k in ("timelineName", "importSourceClips", "sourceClipsPath", "interlaceProcessing", "setProjectSettings"):
-        if k in spec and spec[k] is not None:
+        if spec.get(k) is not None:
             opts[k] = spec[k]
-    if "sourceClipsFolders" in spec and isinstance(spec["sourceClipsFolders"], list):
+    if isinstance(spec.get("sourceClipsFolders"), list):
         opts["sourceClipsFolders"] = [
             find_folder_by_path(mp, str(fp), create=False)
             for fp in spec["sourceClipsFolders"]

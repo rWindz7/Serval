@@ -167,13 +167,7 @@ class ResolveSession:
             "GetProjectListInCurrentFolder",
         ):
             try:
-                fn = getattr(pm, method_name)
-            except AttributeError:
-                continue
-            if not callable(fn):
-                continue
-            try:
-                res = fn()
+                res = getattr(pm, method_name)()
             except (AttributeError, TypeError):
                 continue
             if res is not None:
@@ -547,10 +541,6 @@ class ServalDaemon:
             pass
 
     def serve(self) -> None:
-        parent = os.path.dirname(self.socket_path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-
         lock_fd = self._acquire_lock()
         try:
             if self._is_socket_live():

@@ -189,12 +189,10 @@ def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool)
     prev_tl = safe(proj.GetCurrentTimeline)
     queued_ids: List[str] = []
     with as_current_timeline(proj, tl):
-        if preset:
-            if not proj.LoadRenderPreset(str(preset)):
-                raise ServalError(f"LoadRenderPreset({preset!r}) returned False", code="RENDER_PRESET_FAILED")
-        if render_mode is not None:
-            if not proj.SetCurrentRenderMode(int(render_mode)):
-                raise ServalError(f"SetCurrentRenderMode({render_mode!r}) returned False", code="RENDER_MODE_FAILED")
+        if preset and not proj.LoadRenderPreset(str(preset)):
+            raise ServalError(f"LoadRenderPreset({preset!r}) returned False", code="RENDER_PRESET_FAILED")
+        if render_mode is not None and not proj.SetCurrentRenderMode(int(render_mode)):
+            raise ServalError(f"SetCurrentRenderMode({render_mode!r}) returned False", code="RENDER_MODE_FAILED")
         for idx, s in enumerate(normalized_jobs):
             if not proj.SetRenderSettings(s):
                 raise ServalError(

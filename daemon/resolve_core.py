@@ -374,7 +374,7 @@ def resolve_target_items(tl: Any, target: Any) -> List[Any]:
 
     if track_type and track_index is not None:
         items = track_items(tl, track_type, track_index)
-        if "index" in target and target["index"] is not None:
+        if target.get("index") is not None:
             return _pick_index(
                 items,
                 target["index"],
@@ -408,7 +408,7 @@ def resolve_target_items(tl: Any, target: Any) -> List[Any]:
         matched = exact or [it for it in items if needle.lower() in str(safe(it.GetName, "")).lower()]
         if not matched:
             raise ServalError(f"No timeline item matching name={needle!r}", code="TARGET_NOT_FOUND")
-        if "index" in target and target["index"] is not None:
+        if target.get("index") is not None:
             return _pick_index(
                 matched,
                 target["index"],

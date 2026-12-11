@@ -62,7 +62,7 @@ def _create_snapshots(resolve: Any, ops: List[Any], dry_run: bool, names: List[s
     proj = get_project(resolve)
     orig_cur = safe(proj.GetCurrentTimeline)
     for tl in _collect_snapshot_timelines(resolve, ops):
-        snap_name = _next_snapshot_name(safe(tl.GetName) or "timeline")
+        snap_name = _next_snapshot_name(safe(tl.GetName))
         if not dry_run and tl.DuplicateTimeline(snap_name) is None:
             raise ServalError(f"Failed to create pre-batch snapshot {snap_name!r}", code="SNAPSHOT_FAILED")
         names.append(snap_name)
@@ -137,7 +137,7 @@ def cmd_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
                 "result": res,
             })
         except Exception as exc:
-            code = getattr(exc, "code", None)
+            code = exc.code if isinstance(exc, ServalError) else None
             if code in ("TIMEOUT", "CONNECTION_LOST"):
                 exc.details = {**(exc.details or {}), "failedOpIndex": idx, "partialResults": results}
                 audit_error = _audit_batch([r.get("op") for r in results] + [spec.get("op")], code)
@@ -151,7 +151,7 @@ def cmd_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
                 "ok": False,
                 "ms": round((time.perf_counter() - t0) * 1000, 2),
                 "error": str(exc),
-                "errorDetail": exc.to_dict() if hasattr(exc, "to_dict") else {
+                "errorDetail": exc.to_dict() if isinstance(exc, ServalError) else {
                     "code": "OP_ERROR",
                     "message": f"{type(exc).__name__}: {exc}",
                     "retryable": False,

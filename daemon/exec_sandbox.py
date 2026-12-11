@@ -145,8 +145,8 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         payload["output"] = output
     if err_output:
         payload["stderr"] = err_output
-    if "result" in namespace and namespace["result"] is not None:
-        val = namespace["result"]
+    val = namespace.get("result")
+    if val is not None:
         try:
             json.dumps(val, allow_nan=False)
             payload["result"] = val
