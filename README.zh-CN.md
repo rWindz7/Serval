@@ -43,6 +43,8 @@ DaVinci Resolve Studio 21.2+
 
 Apple M2 Ultra，macOS 27.3，DaVinci Resolve Studio 21.2.1.7，2026-12-11 实测。项目在网络项目库里，当前时间线有 30 条轨道、677 个片段。端到端时间包含启动 `serval` 进程。每条命令跑 20 次（冷启动跑 10 次），表中是中位数。
 
+![macOS 单次调用端到端耗时条形图](assets/bench/macos-latency.zh.svg)
+
 | 命令 | 端到端中位数 | 说明 |
 | :--- | ---: | :--- |
 | `serval daemon status` | 5.0 ms | 不调用 Resolve。 |
@@ -53,6 +55,8 @@ Apple M2 Ultra，macOS 27.3，DaVinci Resolve Studio 21.2.1.7，2026-12-11 实�
 
 需要读取每个片段的命令，时间都花在 Resolve 的 API 上。每次 API 调用约 0.2 ms，所以这些命令的耗时随时间线规模增长。同一条 677 片段时间线上，守护进程端的中位数（各跑 15 次）：
 
+![macOS 读取每个片段的命令在守护进程端的耗时条形图](assets/bench/macos-full-timeline.zh.svg)
+
 | 命令 | 守护进程端中位数 |
 | :--- | ---: |
 | `serval inspect` | 287 ms |
@@ -62,6 +66,8 @@ Apple M2 Ultra，macOS 27.3，DaVinci Resolve Studio 21.2.1.7，2026-12-11 实�
 ### Windows 11
 
 Intel Core i9-14900K，DaVinci Resolve Studio 21.2.1.7，本地项目库，2026-12-09 用一个小型测试项目实测。最后一列是新起一个 `ResolvePython` 进程的时间，还没有连接 Resolve。
+
+![Windows 11 上 serval 与新起 ResolvePython 进程的耗时对比条形图](assets/bench/windows-latency.zh.svg)
 
 | 命令 | 端到端中位数 | 新起 `ResolvePython` 进程 |
 | :--- | ---: | ---: |

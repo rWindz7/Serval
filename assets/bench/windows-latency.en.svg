@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 264" width="720" height="264" role="img" aria-label="Windows 11: serval and a new ResolvePython process">
+<title>Windows 11: serval and a new ResolvePython process</title>
+<style>
+.t1{fill:#1f2328}.t2{fill:#59636e}.s1{fill:#257de0}.s2{fill:#f47230}.ax{stroke:#d1d9e0}
+@media (prefers-color-scheme:dark){.t1{fill:#f0f6fc}.t2{fill:#9198a1}.s1{fill:#338ced}.s2{fill:#e76624}.ax{stroke:#3d444d}}
+text{font-family:system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+</style>
+<line class="ax" x1="308" y1="108" x2="308" y2="198" stroke-width="1"/>
+<text font-weight="600" class="t1" x="24" y="40" font-size="16" text-anchor="start">Windows 11: serval and a new ResolvePython process</text>
+<text class="t2" x="24" y="62" font-size="12" text-anchor="start">Intel Core i9-14900K, Resolve Studio 21.2.1.7, small test project, in ms</text>
+<rect class="s1" x="24" y="79" width="10" height="10" rx="2"/>
+<text class="t2" x="40" y="88" font-size="12" text-anchor="start">serval (resident daemon)</text>
+<rect class="s2" x="225.28000000000003" y="79" width="10" height="10" rx="2"/>
+<text class="t2" x="241.28000000000003" y="88" font-size="12" text-anchor="start">Without the daemon</text>
+<text class="t1 mono" x="296" y="133.5" font-size="13" text-anchor="end">serval exec</text>
+<path class="s1" d="M308,112 H314.00735835172924 A4,4 0 0 1 318.00735835172924,116 V124 A4,4 0 0 1 314.00735835172924,128 H308 Z"/>
+<text class="t1" x="324.00735835172924" y="124.5" font-size="12" text-anchor="start">12.0</text>
+<path class="s2" d="M308,130 H343.61246014226145 A4,4 0 0 1 347.61246014226145,134 V142 A4,4 0 0 1 343.61246014226145,146 H308 Z"/>
+<text class="t1" x="353.61246014226145" y="142.5" font-size="12" text-anchor="start">47.5</text>
+<text class="t1" x="296" y="181.5" font-size="13" text-anchor="end">10-operation serval do batch</text>
+<path class="s1" d="M308,160 H321.42948246259505 A4,4 0 0 1 325.42948246259505,164 V172 A4,4 0 0 1 321.42948246259505,176 H308 Z"/>
+<text class="t1" x="331.42948246259505" y="172.5" font-size="12" text-anchor="start">20.9</text>
+<path class="s2" d="M308,178 H644.0 A4,4 0 0 1 648.0,182 V190 A4,4 0 0 1 644.0,194 H308 Z"/>
+<text class="t1" x="654.0" y="190.5" font-size="12" text-anchor="start">407.7</text>
+<text class="t2" x="24" y="222" font-size="12" text-anchor="start">Without the daemon, exec is the start time of one ResolvePython process before it connects,</text>
+<text class="t2" x="24" y="240" font-size="12" text-anchor="start">and the batch is 10 separate cold calls. Measured on 2026-12-09.</text>
+</svg>

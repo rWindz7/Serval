@@ -43,6 +43,8 @@ Serval works with any agent that can run a shell command, such as Claude Code, C
 
 Apple M2 Ultra, macOS 27.3, DaVinci Resolve Studio 21.2.1.7, measured on 2026-12-11. The project is in a network project library and the current timeline has 30 tracks and 677 clips. End-to-end times include starting the `serval` process. Commands were run 20 times (cold start 10 times) and the table shows the median.
 
+![Bar chart of end-to-end time per call on macOS](assets/bench/macos-latency.en.svg)
+
 | Command | End-to-end median | Notes |
 | :--- | ---: | :--- |
 | `serval daemon status` | 5.0 ms | Does not call Resolve. |
@@ -53,6 +55,8 @@ Apple M2 Ultra, macOS 27.3, DaVinci Resolve Studio 21.2.1.7, measured on 2026-12
 
 Commands that read every clip spend their time in Resolve's API. Each API call takes about 0.2 ms, so these commands grow with the size of the timeline. Daemon-side medians on the same 677-clip timeline, 15 runs each:
 
+![Bar chart of daemon-side time for commands that read every clip on macOS](assets/bench/macos-full-timeline.en.svg)
+
 | Command | Daemon-side median |
 | :--- | ---: |
 | `serval inspect` | 287 ms |
@@ -62,6 +66,8 @@ Commands that read every clip spend their time in Resolve's API. Each API call t
 ### Windows 11
 
 Intel Core i9-14900K, DaVinci Resolve Studio 21.2.1.7 on a local project library, measured on 2026-12-09 with a small test project. The last column is the time to start a new `ResolvePython` process, before it connects to Resolve.
+
+![Bar chart comparing serval with a new ResolvePython process on Windows 11](assets/bench/windows-latency.en.svg)
 
 | Command | End-to-end median | New `ResolvePython` process |
 | :--- | ---: | ---: |
