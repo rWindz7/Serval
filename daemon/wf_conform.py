@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import functools
 import os
-from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 from media_pool import (
     MediaPoolIndex,
@@ -45,10 +46,10 @@ def _count_transitions(tl: Any) -> Dict[str, int]:
     return counts
 
 
-def _offline_path(mpi: Any, clip_type: Any, fpath: Any) -> Any:
+def _offline_path(prop: Callable[[str], Any], clip_type: Any, fpath: Any) -> Any:
     if is_virtual_clip(clip_type):
         return None
-    status = str(clip_prop(mpi, "Online Status") or "").strip().lower()
+    status = str(prop("Online Status") or "").strip().lower()
     if status in ("offline", "离线", "オフライン"):
         return fpath
     if status in ("online", "在线", "オンライン"):
@@ -60,6 +61,27 @@ def _offline_path(mpi: Any, clip_type: Any, fpath: Any) -> Any:
         if not exists:
             return fpath
     return None
+
+
+def _clip_props(mpi: Any, cache: Dict[Any, Dict[str, Any]]) -> Callable[[str], Any]:
+    uid = safe(mpi.GetUniqueId)
+    props = cache.get(uid) if uid is not None else None
+    if props is None:
+        props = safe(mpi.GetClipProperty) or {}
+        if uid is not None:
+            cache[uid] = props
+    return lambda key: props[key] if key in props else clip_prop(mpi, key)
+
+
+def _audit_entry(it: Any, track: str, index: int) -> Dict[str, Any]:
+    return {
+        "id": safe(it.GetUniqueId),
+        "name": safe(it.GetName),
+        "track": track,
+        "index": index,
+        "start": safe(it.GetStart),
+        "end": safe(it.GetEnd),
+    }
 
 
 def op_conform_audit(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
@@ -80,6 +102,7 @@ def op_conform_audit(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Di
     compounds: List[Dict[str, Any]] = []
     transitions = 0
     total_media_clips = 0
+    props_cache: Dict[Any, Dict[str, Any]] = {}
 
     for tt, ti, track_items in iter_tracks(tl, ("video", "audio")):
         for idx, it in enumerate(track_items):
@@ -89,51 +112,45 @@ def op_conform_audit(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Di
                 transitions += is_transition
                 continue
             total_media_clips += 1
-            entry = {
-                "id": safe(it.GetUniqueId),
-                "name": safe(it.GetName),
-                "track": track_label(tt, ti),
-                "index": idx,
-                "start": safe(it.GetStart),
-                "end": safe(it.GetEnd),
-            }
+            entry = functools.lru_cache(maxsize=None)(functools.partial(_audit_entry, it, track_label(tt, ti), idx))
 
-            clip_type = clip_prop(mpi, "Type")
+            prop = _clip_props(mpi, props_cache)
+            clip_type = prop("Type")
             if is_compound_clip(clip_type):
-                compounds.append(entry)
+                compounds.append(entry())
 
-            fpath = clip_prop(mpi, "File Path") or ""
-            missing_path = _offline_path(mpi, clip_type, fpath)
+            fpath = prop("File Path") or ""
+            missing_path = _offline_path(prop, clip_type, fpath)
             if missing_path is not None:
-                offline.append({**entry, "filePath": missing_path})
+                offline.append({**entry(), "filePath": missing_path})
 
             if tt == "video":
-                clip_frames = clip_prop(mpi, "Frames")
+                clip_frames = prop("Frames")
                 is_still_item = is_still_clip(clip_type, fpath if isinstance(fpath, str) else "", clip_frames)
                 spd = safe(it.GetSpeed)
                 pct = spd.get("Percentage") if isinstance(spd, dict) else None
                 if not is_still_item and pct is not None and abs(float(pct) - 100.0) > 1e-3:
-                    retimed.append({**entry, "percentage": pct})
+                    retimed.append({**entry(), "percentage": pct})
 
                 src_s = safe(it.GetSourceStartFrame)
                 src_e = safe(it.GetSourceEndFrame)
                 if src_s is not None and src_e is not None and src_s > src_e:
-                    reversed_clips.append({**entry, "sourceStart": src_s, "sourceEnd": src_e})
+                    reversed_clips.append({**entry(), "sourceStart": src_s, "sourceEnd": src_e})
 
-                c_res = clip_prop(mpi, "Resolution")
+                c_res = prop("Resolution")
                 if tl_res and c_res and str(c_res) != tl_res:
-                    res_mismatch.append({**entry, "clipRes": c_res, "timelineRes": tl_res})
+                    res_mismatch.append({**entry(), "clipRes": c_res, "timelineRes": tl_res})
 
-                c_fps = clip_prop(mpi, "FPS")
+                c_fps = prop("FPS")
                 if c_fps is not None:
                     cf = parse_fps(c_fps, tl_fps)
                     if abs(cf - tl_fps) > 0.05:
-                        fps_mismatch.append({**entry, "clipFps": cf, "timelineFps": tl_fps})
+                        fps_mismatch.append({**entry(), "clipFps": cf, "timelineFps": tl_fps})
 
                 takes = int(safe(it.GetTakesCount, 0) or 0)
                 if takes > 0:
                     active_takes.append({
-                        **entry,
+                        **entry(),
                         "takesCount": takes,
                         "selectedTake": safe(it.GetSelectedTakeIndex),
                     })

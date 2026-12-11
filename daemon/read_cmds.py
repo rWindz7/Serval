@@ -35,13 +35,13 @@ def _clip_summary(
     track_type: str,
     track_index: int,
     idx: int,
+    itype: Any,
+    start: Any,
+    end: Any,
     *,
     rich: bool = False,
 ) -> Dict[str, Any]:
-    start = safe(item.GetStart)
-    end = safe(item.GetEnd)
     dur = safe(item.GetDuration)
-    itype = safe(item.GetType)
     summary: Dict[str, Any] = {
         "index": idx,
         "id": safe(item.GetUniqueId),
@@ -128,6 +128,7 @@ def _inspect_timeline(tl: Any, proj: Any, *, window_seconds: Any, max_clips: int
     total_clips = 0
     truncated = False
     win_frames = int(float(window_seconds) * fps) if window_seconds is not None else None
+    windowed = win_frames is not None and playhead_f is not None
 
     for tt in ALL_TRACK_TYPES:
         tcount = track_count(tl, tt)
@@ -138,17 +139,21 @@ def _inspect_timeline(tl: Any, proj: Any, *, window_seconds: Any, max_clips: int
             total_clips += len(items)
             t_trans = 0
             for c_idx, item in enumerate(items):
-                if safe(item.GetType) == "transition":
+                itype = safe(item.GetType)
+                if itype == "transition":
                     t_trans += 1
+                if max_clips > 0 and len(clips) >= max_clips and not windowed:
+                    truncated = True
+                    continue
                 s_f = safe(item.GetStart)
                 e_f = safe(item.GetEnd)
-                if win_frames is not None and playhead_f is not None and s_f is not None and e_f is not None:
+                if windowed and s_f is not None and e_f is not None:
                     if e_f < playhead_f - win_frames or s_f > playhead_f + win_frames:
                         continue
                 if max_clips > 0 and len(clips) >= max_clips:
                     truncated = True
                     continue
-                clips.append(_clip_summary(item, tt, ti, c_idx, rich=rich))
+                clips.append(_clip_summary(item, tt, ti, c_idx, itype, s_f, e_f, rich=rich))
             track_details[tt].append(_track_detail(tl, tt, ti, len(items) - t_trans, t_trans))
 
     cur_item = safe(tl.GetCurrentVideoItem)
