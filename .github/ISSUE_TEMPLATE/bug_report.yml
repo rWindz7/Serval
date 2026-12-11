@@ -13,7 +13,7 @@ body:
     attributes:
       label: Serval version
       description: Output of `serval --version`, or the commit you built from.
-      placeholder: serval 0.1.0
+      placeholder: serval 0.0.1
     validations:
       required: true
   - type: input
