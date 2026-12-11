@@ -1,0 +1,70 @@
+name: Bug report
+description: Serval returned a wrong result, an error, or changed something it should not have.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. You can write it in English or Chinese.
+        Do not paste project names, file paths, or footage details that you are not allowed to share.
+        For a security problem, do not open an issue. Follow SECURITY.md instead.
+  - type: input
+    id: version
+    attributes:
+      label: Serval version
+      description: Output of `serval --version`, or the commit you built from.
+      placeholder: serval 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: resolve
+    attributes:
+      label: DaVinci Resolve version
+      description: Shown in **DaVinci Resolve > About DaVinci Resolve**. Serval needs the Studio edition.
+      placeholder: DaVinci Resolve Studio 21.2.1.7
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Windows 11
+        - Linux
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command you ran
+      description: The full `serval` command, including any JSON passed to `serval do`.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: Paste the JSON output. If Resolve changed, say what changed on the timeline.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `serval doctor`
+      render: json
+  - type: textarea
+    id: log
+    attributes:
+      label: Daemon log
+      description: The last lines of `serval daemon log`, if the daemon failed or timed out.
+      render: text

@@ -1,0 +1,71 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  create:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches the manifests
+        run: |
+          cargo_version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          plugin_version=$(python3 -c 'import json; print(json.load(open(".claude-plugin/plugin.json"))["version"])')
+          echo "tag=$TAG Cargo.toml=$cargo_version plugin.json=$plugin_version"
+          [ "$TAG" = "v$cargo_version" ] && [ "$TAG" = "v$plugin_version" ]
+      - name: Create a draft release
+        run: gh release create "$TAG" --draft --verify-tag --generate-notes --title "Serval $TAG"
+
+  build:
+    needs: create
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and test
+        run: |
+          cargo build --release --locked
+          cargo test --release --locked
+          if [ "$RUNNER_OS" = "Windows" ]; then python tests/test_serval.py; else python3 tests/test_serval.py; fi
+      - name: Package
+        run: |
+          name="serval-$TAG-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          git archive HEAD daemon SKILL.md README.md README.zh-CN.md LICENSE | tar -x -C "dist/$name"
+          cd dist
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            cp ../target/release/serval.exe "$name/"
+            7z a -tzip "$name.zip" "$name" > /dev/null
+            sha256sum "$name.zip" > "$name.zip.sha256"
+          else
+            cp ../target/release/serval "$name/"
+            tar -czf "$name.tar.gz" "$name"
+            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+          fi
+      - name: Upload to the draft release
+        run: gh release upload "$TAG" $(find dist -maxdepth 1 -type f) --clobber
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the release
+        run: gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
