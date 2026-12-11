@@ -199,3 +199,14 @@ def test_pretty_output():
               }
             }
             """))
+
+
+def test_version_matches_manifests():
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, "Cargo.toml"), encoding="utf-8") as f:
+        cargo_version = re.search(r'^version = "([^"]+)"', f.read(), re.M).group(1)
+    with open(os.path.join(root, ".claude-plugin", "plugin.json"), encoding="utf-8") as f:
+        assert json.load(f)["version"] == cargo_version
+    for flag in ("--version", "-V"):
+        p, _ = run_cli([flag], dict(os.environ))
+        assert p.returncode == 0 and p.stdout == f"serval {cargo_version}\n", (p.returncode, p.stdout)

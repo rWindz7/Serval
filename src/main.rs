@@ -30,6 +30,7 @@ Serval — Fast CLI & Resident Daemon for DaVinci Resolve 21.2+
 
 USAGE:
   serval [--pretty | -p] <command> [options]
+  serval --version
 
 COMMANDS:
   status                                  Check Resolve connection, version, page, project, timeline
@@ -82,6 +83,11 @@ fn main() -> ExitCode {
 
     if rest.is_empty() || matches!(rest[0].as_str(), "-h" | "--help" | "help") {
         print_help();
+        return ExitCode::SUCCESS;
+    }
+
+    if matches!(rest[0].as_str(), "-V" | "--version") {
+        println!("serval {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
 
