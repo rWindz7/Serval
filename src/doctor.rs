@@ -51,23 +51,19 @@ fn check_resolve_process() -> bool {
 
 fn parse_scripting_mode_text(text: &str) -> Option<String> {
     for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("System.Scripting.Mode") {
-            if !rest.starts_with('=') && !rest.starts_with(char::is_whitespace) {
-                continue;
-            }
-            let after_ws = rest.trim_start();
-            let Some(val_part) = after_ws.strip_prefix('=') else {
-                continue;
-            };
-            let val = val_part.trim();
-            return match val {
-                "1" => Some("Local (1)".into()),
-                "2" => Some("Network (2)".into()),
-                "0" => Some("None (0)".into()),
-                _ => Some(val.to_string()),
-            };
-        }
+        let Some(val) = line
+            .trim()
+            .strip_prefix("System.Scripting.Mode")
+            .and_then(|rest| rest.trim_start().strip_prefix('='))
+        else {
+            continue;
+        };
+        return Some(match val.trim() {
+            "1" => "Local (1)".into(),
+            "2" => "Network (2)".into(),
+            "0" => "None (0)".into(),
+            other => other.to_string(),
+        });
     }
     None
 }
@@ -113,9 +109,6 @@ fn is_executable_file(p: &Path) -> bool {
 }
 
 fn command_exists(cmd: &str) -> bool {
-    if cmd.trim().is_empty() {
-        return false;
-    }
     if cmd.contains(std::path::MAIN_SEPARATOR) || cmd.contains('/') {
         return is_executable_file(Path::new(cmd));
     }

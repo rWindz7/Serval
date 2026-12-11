@@ -115,11 +115,7 @@ fn search(
         );
     }
 
-    let tokens: Vec<String> = query
-        .split_whitespace()
-        .map(|t| t.to_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
+    let tokens: Vec<String> = query.split_whitespace().map(|t| t.to_lowercase()).collect();
     let class_lower = class_filter.map(|c| c.to_lowercase());
 
     if !tokens.is_empty() {
@@ -309,7 +305,7 @@ fn parse_toplevel_type_name(line: &str) -> Option<TopLevelType<'_>> {
     }
     if let Some(rest) = line.strip_prefix("class ") {
         let name = rest.split(['(', ':']).next().unwrap_or(rest).trim();
-        if !name.is_empty() && is_ident(name) {
+        if is_ident(name) {
             return Some(TopLevelType {
                 name,
                 kind: TypeDeclKind::Class,
@@ -372,15 +368,12 @@ fn extract_class_outline(
             }
             continue;
         }
-        if let Some(rest) = t.strip_prefix("\"\"\"") {
-            if !rest.contains("\"\"\"") {
-                in_docstring = Some("\"\"\"");
-            }
-            continue;
-        }
-        if let Some(rest) = t.strip_prefix("'''") {
-            if !rest.contains("'''") {
-                in_docstring = Some("'''");
+        if let Some((delim, rest)) = ["\"\"\"", "'''"]
+            .into_iter()
+            .find_map(|d| t.strip_prefix(d).map(|rest| (d, rest)))
+        {
+            if !rest.contains(delim) {
+                in_docstring = Some(delim);
             }
             continue;
         }

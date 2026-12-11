@@ -155,7 +155,7 @@ fn parse_flags(cmd: &str, args: &[String], table: &[Flag]) -> Result<json::Obj, 
     Ok(fields)
 }
 
-fn parse_int<T: std::str::FromStr + std::fmt::Display>(raw: &str, flag: &str) -> Result<T, String> {
+fn parse_int<T: std::str::FromStr>(raw: &str, flag: &str) -> Result<T, String> {
     raw.parse::<T>().map_err(|_| format!("Invalid {flag}"))
 }
 

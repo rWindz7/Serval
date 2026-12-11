@@ -160,7 +160,7 @@ mod tests {
                 let table = line.trim_matches(|c| c == '[' || c == ']');
                 let parts: Vec<&str> = table.split('.').collect();
                 let names_deps = parts.iter().any(|p| p.ends_with("dependencies"));
-                in_deps = names_deps && parts.last().map_or(false, |p| p.ends_with("dependencies"));
+                in_deps = names_deps && parts.last().is_some_and(|p| p.ends_with("dependencies"));
                 if names_deps && !in_deps {
                     offending.push(line.to_string());
                 }

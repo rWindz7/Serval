@@ -36,8 +36,6 @@ const LOCK_EX: i32 = 2;
 const SIGTERM: i32 = 15;
 #[cfg(unix)]
 const EPERM: i32 = 1;
-#[cfg(unix)]
-const ESRCH: i32 = 3;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -153,16 +151,10 @@ pub fn find_daemon_script() -> Result<PathBuf, String> {
         let resolved = fs::canonicalize(&exe).unwrap_or(exe);
         #[cfg(windows)]
         let resolved = strip_win_verbatim(resolved);
-        let mut dir = resolved.parent();
-        for _ in 0..6 {
-            if let Some(d) = dir {
-                let candidate = d.join("daemon").join("serval_daemon.py");
-                if candidate.is_file() {
-                    return Ok(candidate);
-                }
-                dir = d.parent();
-            } else {
-                break;
+        for dir in resolved.ancestors().skip(1).take(6) {
+            let candidate = dir.join("daemon").join("serval_daemon.py");
+            if candidate.is_file() {
+                return Ok(candidate);
             }
         }
     }
@@ -321,12 +313,7 @@ impl Drop for FlockGuard {
 
 fn read_pid_file(path: &Path) -> Option<i32> {
     let text = fs::read_to_string(path).ok()?;
-    let pid = text.trim().parse::<i32>().ok()?;
-    if pid > 1 {
-        Some(pid)
-    } else {
-        None
-    }
+    text.trim().parse::<i32>().ok().filter(|pid| *pid > 1)
 }
 
 fn process_alive(pid: i32) -> bool {
@@ -339,11 +326,7 @@ fn process_alive(pid: i32) -> bool {
         if rc == 0 {
             return true;
         }
-        match io::Error::last_os_error().raw_os_error() {
-            Some(EPERM) => true,
-            Some(ESRCH) => false,
-            _ => false,
-        }
+        io::Error::last_os_error().raw_os_error() == Some(EPERM)
     }
     #[cfg(windows)]
     {
@@ -496,9 +479,7 @@ fn connect_or_spawn() -> Result<ClientConn, CliError> {
 
     let pid = pid_path();
     let log = log_path();
-    if sock.exists() {
-        let _ = fs::remove_file(&sock);
-    }
+    let _ = fs::remove_file(&sock);
     spawn_daemon(&sock, &pid, &log)
 }
 
