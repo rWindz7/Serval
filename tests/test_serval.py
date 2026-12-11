@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-"""End-to-end tests for Serval: the real CLI binary talks to a real daemon driving the mock Resolve in tests/mock_resolve.py.
-
-Run all scenarios with `python3 tests/test_serval.py`, or pass name fragments to run a subset.
-"""
-
 from __future__ import annotations
 
 import os

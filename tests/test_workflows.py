@@ -16,9 +16,7 @@ def test_status_and_conform_audit():
         au = s.call("audit")
         assert au["ok"]
         summary = au["data"]["summary"]
-        # V1:0 + A1:0 proxy offline; VFX_Plate.[0001-0050].exr is online; the compound is virtual.
         assert summary["offline"] == 2, f"Expected 2 offline, got {au['data']['offline']}"
-        # V1:1 (150%), V2:2 freeze (0%), V2:3 (-50%) are retimed; the still Title_Old.png (0%) is not.
         assert summary["retimed"] == 3, f"Expected 3 retimed (150%, 0%, -50%), got {au['data']['retimed']}"
         assert summary["reversed"] == 1
         assert summary["compounds"] == 2
@@ -42,7 +40,6 @@ def test_dry_run_guardrails():
         assert c_plan["dryRun"] is True
         still_row = next(r for r in c_plan["plan"] if r["id"] == "v2-0")
         assert still_row["isStill"] is True and still_row["startFrame"] == 0 and still_row["endFrame"] == 400
-        # 48fps clip on a 24fps timeline with left_offset=12 -> 12 * (48/24) = 24 source frames.
         fps_row = next(r for r in c_plan["plan"] if r["id"] == "v3-50p")
         assert fps_row["startFrame"] == 24 and fps_row["endFrame"] == 144, f"Mixed-FPS math wrong: {fps_row}"
         assert not os.path.exists(s.env["SERVAL_AUDIT_LOG"]), "dry-run must not write audit log"
@@ -68,7 +65,6 @@ result = {
 
 def test_add_take_conform_and_finalize():
     with Serval() as s:
-        # A004_LATE_RAW starts at 02:00:00:00, after proxy 01:00:00:00 + 24f.
         neg = s.op({"op": "add_take_conform", "mappings": [{"target": "V1:0", "newMediaName": "A004_LATE_RAW.MOV"}]})
         assert neg["failedCount"] == 1 and "negative" in neg["failed"][0]["error"].lower(), neg
 
@@ -132,7 +128,6 @@ result = len(mpi.replace_calls)
         assert any("used_in_other_timelines" in w for w in rd["plan"][0]["warnings"])
         assert any("reversed" in w for w in rd["plan"][0]["warnings"])
 
-        # The mock reports FPS=24, Frames=240 for A002_REV.mov; ffprobe is faked to disagree.
         s.exec(f"import wf_replace\nwf_replace.real_ffprobe_info = wf_replace.ffprobe_info\nwf_replace.ffprobe_info = lambda p: {{'fps': 60.0, 'nbFrames': 999, 'duration': 16.65}} if p == {new_rev!r} else None")
         try:
             s.fails({**rep, "checkFfprobe": True}, "REPLACE_MISMATCH_BLOCKED")
@@ -172,12 +167,10 @@ result = {'cur': project.GetCurrentTimeline().GetName(), 'secV1': len(sec.GetIte
                 {"mediaName": "A001_RAW.MOV", "trackIndex": 1, "recordFrame": 88030, "startFrame": 0, "endFrame": 60, "mediaType": 1},
             ],
         }, "TRACK_COLLISION")
-        # With no range, Frames=240 reaches the V1 clip at 86400.
         s.fails({
             "op": "batch_append",
             "clips": [{"mediaName": "A001_RAW.MOV", "trackIndex": 1, "recordFrame": 86300, "mediaType": 1}],
         }, "TRACK_COLLISION")
-        # V1 is empty at 86810, but with mediaType unset the audio lands on a1-comp [86800, 86900].
         va = s.fails({
             "op": "batch_append",
             "clips": [{"mediaName": "A001_RAW.MOV", "trackIndex": 1, "recordFrame": 86810, "startFrame": 0, "endFrame": 40}],
@@ -241,10 +234,8 @@ def test_bins_render_and_timeline_roundtrip():
         with open(imp_file, "wb") as fh:
             fh.write(b"clip")
         r21 = s.do([
-            # Expand-first trim: [86400, 86800] -> [86850, 86950], the new start lies past the old end.
             {"op": "trim", "target": "V2:0", "start": 86850, "end": 86950},
             {"op": "rename_bin", "folderPath": "Master/RAW/Day1", "name": "Day1_Renamed"},
-            # v2-comp is a compound, v1-0 is not, and a1-comp is v2-comp's linked partner.
             {"op": "decompose_compound", "target": {"ids": ["v2-comp", "a1-comp", "v1-0"]}, "decomposeLinked": True},
             {"op": "import_timeline", "path": otio_out, "timelineName": "Reimported", "setProjectSettings": False, "sourceClipsFolders": ["Master/RAW/Day1_Renamed"]},
             {"op": "import_media", "paths": [imp_file]},
@@ -347,10 +338,8 @@ def test_eager_multi_item_ops():
             {"op": "set_lut", "target": {"track": "V1"}, "nodeIndex": 1, "lutPath": "/tmp/test.cube"},
         ])
         assert eag["ok"] and eag["data"]["failed"] == 0, eag
-        # V1 holds v1-0, tr-0 (a transition), v1-1, v1-2 and v1-gen (a generator); the loop must not stop at tr-0.
         col_r = eag["data"]["results"][0]["result"]
         assert col_r["ok"] is False and col_r["count"] == 4 and col_r["applied"] == 3 and col_r["failedCount"] == 1 and col_r["skippedGenerators"] == 1, col_r
-        # tr-0 and v1-gen both return GetNodeGraph() == None.
         lut_r = eag["data"]["results"][1]["result"]
         assert lut_r["ok"] is False and lut_r["count"] == 5 and lut_r["applied"] == 3 and lut_r["failedCount"] == 2, lut_r
         assert all(f["reason"] == "no_node_graph" for f in lut_r["failed"])

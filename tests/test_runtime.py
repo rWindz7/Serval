@@ -16,7 +16,6 @@ def test_skill_sync_and_tc_math():
     with open(root_skill, "rb") as f1, open(pkg_skill, "rb") as f2:
         assert f1.read() == f2.read(), "SKILL.md and skills/serval/SKILL.md must be byte-identical"
 
-    # Drop-frame `;` TC math in both the strict and the lenient parser
     import resolve_core as core
 
     assert core.tc_to_frames("01:00:00;00", 29.97) == 107892
