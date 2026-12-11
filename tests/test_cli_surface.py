@@ -7,7 +7,6 @@ import statistics
 import sys
 import tempfile
 import textwrap
-import time
 
 from serval_harness import run_cli, raw_socket_send, Serval
 

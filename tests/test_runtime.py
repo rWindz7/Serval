@@ -4,7 +4,6 @@ import json
 import os
 import sys
 import tempfile
-import time
 
 from serval_harness import ROOT, Serval
 
