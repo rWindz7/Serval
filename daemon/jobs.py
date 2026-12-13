@@ -1,0 +1,151 @@
+from __future__ import annotations
+
+import difflib
+import os
+from typing import Any, Dict, List
+
+from item_ops import apply_to_items
+from media_pool import MediaPoolIndex
+from resolve_core import (
+    ServalError,
+    get_project,
+    get_timeline,
+    iter_values,
+    obj_key,
+    resolve_method,
+    resolve_target_items,
+    safe,
+)
+
+PROJECT_JOB_GETTERS = {
+    "sceneCuts": "GetDetectSceneCutsStatus",
+    "subtitles": "GetCreateSubtitlesFromAudioStatus",
+    "transcription": "GetTranscribeAudioStatus",
+    "quickExport": "GetRenderWithQuickExportStatus",
+    "smartReframe": "GetSmartReframeStatus",
+    "slateAnalysis": "GetAnalyzeForSlateStatus",
+}
+
+_QUICK_EXPORT_FAILED = {"Render Failed", "Render Cancelled", "Upload Failed", "Upload Cancelled", "Unexpected"}
+
+
+def _status(owner: Any, getter: str, *args: Any) -> Any:
+    try:
+        return resolve_method(owner, getter)(*args)
+    except ServalError as exc:
+        return {"error": exc.to_dict()}
+
+
+def job_status(proj: Any, job: str) -> Any:
+    return _status(proj, PROJECT_JOB_GETTERS[job])
+
+
+def cmd_jobs(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
+    proj = get_project(resolve)
+    out: Dict[str, Any] = {job: job_status(proj, job) for job in PROJECT_JOB_GETTERS}
+    storage = safe(lambda: resolve.GetMediaStorage())
+    out["clone"] = _status(storage, "GetCloneStatus") if storage is not None else None
+    out["render"] = {
+        str(job["JobId"]): _status(proj, "GetRenderJobStatus", job["JobId"])
+        for job in iter_values(safe(proj.GetRenderJobList))
+        if isinstance(job, dict) and job.get("JobId")
+    }
+    return out
+
+
+def op_detect_scene_cuts(resolve: Any, spec: Dict[str, Any]) -> Any:
+    tl = get_timeline(resolve, spec.get("timeline"))
+    started = bool(tl.DetectSceneCuts())
+    return {"started": started, "status": job_status(get_project(resolve), "sceneCuts")}
+
+
+def op_create_subtitles(resolve: Any, spec: Dict[str, Any]) -> Any:
+    tl = get_timeline(resolve, spec.get("timeline"))
+    opts = spec.get("options")
+    started = bool(tl.CreateSubtitlesFromAudio(opts) if opts else tl.CreateSubtitlesFromAudio())
+    return {"started": started, "status": job_status(get_project(resolve), "subtitles")}
+
+
+def check_media_target(op: str, spec: Dict[str, Any]) -> None:
+    media = spec.get("media")
+    if media is None:
+        return
+    if spec.get("target") is not None:
+        raise ServalError(f"{op} takes either 'media' or 'target', not both", code="INVALID_PARAMS")
+    if not isinstance(media, list) or not media or not all(isinstance(m, (str, dict)) and m for m in media):
+        raise ServalError(
+            f"{op} 'media' must be a non-empty list of clip names or {{mediaId|mediaName|mediaPath}} objects",
+            code="INVALID_PARAMS",
+        )
+
+
+def _media_items(resolve: Any, spec: Dict[str, Any]) -> List[Any]:
+    if spec.get("media") is not None:
+        index = MediaPoolIndex(get_project(resolve).GetMediaPool())
+        refs = [{"name": m} if isinstance(m, str) else m for m in spec["media"]]
+        return list({obj_key(mpi): mpi for mpi in (index.find_entry(ref) for ref in refs)}.values())
+    items = resolve_target_items(get_timeline(resolve, spec.get("timeline")), spec.get("target"))
+    mpis = {obj_key(mpi): mpi for mpi in (safe(it.GetMediaPoolItem) for it in items) if mpi is not None}
+    if not mpis:
+        raise ServalError("Target timeline items have no media pool clips", code="TARGET_NOT_FOUND")
+    return list(mpis.values())
+
+
+def preview_media(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
+    mpis = _media_items(resolve, spec)
+    return {
+        "dryRun": True,
+        "op": spec["op"],
+        "wouldExecute": True,
+        "wouldAffectCount": len(mpis),
+        "targets": [{"id": safe(m.GetUniqueId), "name": safe(m.GetName)} for m in mpis[:25]],
+    }
+
+
+def op_transcribe(resolve: Any, spec: Dict[str, Any]) -> Any:
+    args = (bool(spec["speakerDetection"]),) if spec.get("speakerDetection") is not None else ()
+    res = apply_to_items(_media_items(resolve, spec), lambda mpi: resolve_method(mpi, "TranscribeAudio")(*args))
+    res["status"] = job_status(get_project(resolve), "transcription")
+    return res
+
+
+def op_clear_transcription(resolve: Any, spec: Dict[str, Any]) -> Any:
+    return apply_to_items(_media_items(resolve, spec), lambda mpi: resolve_method(mpi, "ClearTranscription")())
+
+
+def _quick_export_request(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
+    proj = get_project(resolve)
+    preset = spec["preset"]
+    presets = [str(p) for p in iter_values(resolve_method(proj, "GetQuickExportRenderPresets")())]
+    if preset not in presets:
+        suggestions = difflib.get_close_matches(preset, presets, n=3, cutoff=0.4)
+        raise ServalError(
+            f"Unknown Quick Export preset {preset!r}",
+            code="INVALID_PARAMS",
+            fix=f"Did you mean: {', '.join(suggestions)}?" if suggestions else "Use one of the names in details.presets.",
+            details={"presets": presets},
+        )
+    settings: Dict[str, Any] = {}
+    if spec.get("targetDir"):
+        settings["TargetDir"] = os.path.abspath(os.path.expanduser(str(spec["targetDir"])))
+    for key, api_key, kind in (("customName", "CustomName", str), ("videoQuality", "VideoQuality", int), ("enableUpload", "EnableUpload", bool)):
+        if spec.get(key) is not None:
+            settings[api_key] = kind(spec[key])
+    return {"project": proj, "preset": preset, "settings": settings, "timeline": safe(get_timeline(resolve).GetName)}
+
+
+def preview_quick_export(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
+    req = _quick_export_request(resolve, spec)
+    return {"dryRun": True, "op": spec["op"], "wouldExecute": True, "preset": req["preset"], "settings": req["settings"], "timeline": req["timeline"]}
+
+
+def op_quick_export(resolve: Any, spec: Dict[str, Any]) -> Any:
+    req = _quick_export_request(resolve, spec)
+    status = resolve_method(req["project"], "RenderWithQuickExport")(req["preset"], req["settings"])
+    job = status.get("JobStatus") if isinstance(status, dict) else None
+    return {
+        "ok": job is not None and job not in _QUICK_EXPORT_FAILED,
+        "preset": req["preset"],
+        "timeline": req["timeline"],
+        "status": status,
+    }

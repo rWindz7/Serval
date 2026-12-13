@@ -41,8 +41,16 @@ class MockMediaPoolItem:
         if online_status is not None:
             self._props["Online Status"] = online_status
         self.replace_calls = []
+        self.transcribe_calls = []
 
     def GetUniqueId(self): return self._uid
+    def TranscribeAudio(self, *args):
+        self.transcribe_calls.append(("transcribe",) + args)
+        _INSTANCE._proj._jobs["transcription"] = {"JobStatus": "Analyzing", "CompletionPercentage": 0}
+        return True
+    def ClearTranscription(self, *args):
+        self.transcribe_calls.append(("clear",) + args)
+        return True
     def GetName(self): return self._name
     def GetClipProperty(self, k=None):
         if k is None:
@@ -399,6 +407,12 @@ class MockTimeline:
         with open(fp, "wb") as fh:
             fh.write(f"FAKEJPG:{offset}:{opts.get('maxDimension')}:{opts.get('roiX')}".encode())
         return {"success": True, "width": opts.get("maxDimension") or 1920, "height": 720}
+    def DetectSceneCuts(self):
+        self._proj._jobs["sceneCuts"] = {"JobStatus": "Analyzing", "CompletionPercentage": 5}
+        return True
+    def CreateSubtitlesFromAudio(self, opts=None):
+        self._proj._jobs["subtitles"] = {"JobStatus": "Initializing"}
+        return True
     def ExportThumbnails(self, frames, opts=None):
         fp = opts["filePath"]
         with open(fp, "wb") as fh:
@@ -531,7 +545,22 @@ class MockProject:
         self.start_render_calls = 0
         self.render_job_timelines = []
         self.start_render_timelines = []
+        self._jobs = {}
+        self.quick_exports = []
     def GetName(self): return self._name
+    def _job(self, key): return dict(self._jobs.get(key, {"JobStatus": "Inactive"}))
+    def GetDetectSceneCutsStatus(self): return self._job("sceneCuts")
+    def GetCreateSubtitlesFromAudioStatus(self): return self._job("subtitles")
+    def GetTranscribeAudioStatus(self): return self._job("transcription")
+    def GetRenderWithQuickExportStatus(self): return self._job("quickExport")
+    def GetSmartReframeStatus(self): return self._job("smartReframe")
+    def GetAnalyzeForSlateStatus(self): return self._job("slateAnalysis")
+    def GetRenderJobStatus(self, jid): return {"JobStatus": "Ready", "CompletionPercentage": 0} if any(j["JobId"] == jid for j in self.render_jobs) else {}
+    def GetQuickExportRenderPresets(self): return ["H.264", "H.265", "YouTube 1080p"]
+    def RenderWithQuickExport(self, preset, info):
+        self.quick_exports.append((preset, dict(info)))
+        self._jobs["quickExport"] = {"JobStatus": "Rendering", "CompletionPercentage": 0}
+        return self._job("quickExport")
     def GetCurrentTimeline(self): return self._current
     def SetCurrentTimeline(self, tl): self._current = tl; return True
     def GetTimelineCount(self): return len(self._timelines)
@@ -549,7 +578,7 @@ class MockProject:
     def AddRenderJob(self):
         jid = f"job-{len(self.render_jobs)+1:03d}"
         self.render_job_timelines.append(self._current.GetName())
-        self.render_jobs.append({"id": jid, "mode": self._render_mode, "settings": dict(self._last_render_settings or {})})
+        self.render_jobs.append({"id": jid, "JobId": jid, "mode": self._render_mode, "settings": dict(self._last_render_settings or {})})
         return jid
     def StartRendering(self, ids=None):
         self.start_render_calls += 1
@@ -565,6 +594,9 @@ class MockPM:
     def GetCurrentProject(self): return self._proj
     def GetCurrentProjectLibrary(self): return {"ProjectLibraryType": "PostgreSQL", "ProjectLibraryName": "Studio_Shared_Lib", "IpAddress": "192.0.2.10"}
     def SaveProject(self): self.save_calls += 1; return True
+
+class MockMediaStorage:
+    def GetCloneStatus(self): return {"JobStatus": "Complete", "CompletionPercentage": 100.0}
 
 class MockResolve:
     # Match real Resolve 21.2.1 constants (NO EXPORT_FCPXML_1_11!)
@@ -594,6 +626,7 @@ class MockResolve:
         self._page = str(p).lower()
         return True
     def GetProjectManager(self): return self._pm
+    def GetMediaStorage(self): return MockMediaStorage()
     def Fusion(self): return None
     def ValidateDCTL(self, src): return None if "DEFINE_DCTL" in src else "syntax error"
 

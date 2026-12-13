@@ -197,17 +197,6 @@ def op_delete_gaps(resolve: Any, spec: Dict[str, Any]) -> Any:
     return {"ok": bool(tl.DeleteGaps())}
 
 
-def op_detect_scene_cuts(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = get_timeline(resolve, spec.get("timeline"))
-    return {"started": bool(tl.DetectSceneCuts())}
-
-
-def op_create_subtitles(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = get_timeline(resolve, spec.get("timeline"))
-    opts = spec.get("options")
-    return {"started": bool(tl.CreateSubtitlesFromAudio(opts) if opts else tl.CreateSubtitlesFromAudio())}
-
-
 def op_validate_dctl(resolve: Any, spec: Dict[str, Any]) -> Any:
     err = resolve.ValidateDCTL(spec["source"])
     return {"valid": err is None, "error": err}

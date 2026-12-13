@@ -49,6 +49,8 @@ COMMANDS:
                                           Export labelled thumbnail sheet via native ExportThumbnails
   diff --a TL1 [--b TL2] --frames 0,24,48 [--max-dim N] [--quality 1-100] [--out-dir DIR]
                                           Compare two timelines frame-by-frame (ExportFrame + PSNR, restores active timeline)
+  jobs                                    Status of Resolve async jobs (scene cuts, subtitles, transcription,
+                                          quick export, smart reframe, slate analysis, clone, render queue)
   exec [--code PY | --file PATH | --stdin] [--timeout SEC]
                                           Run arbitrary Python in resident ResolvePython (zero cold start)
   api [QUERY] [--class NAME] [--stub resolve|fusion|all] [--limit N]

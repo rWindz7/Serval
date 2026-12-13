@@ -431,3 +431,41 @@ type(mp.GetRootFolder().GetClipList()[0]).GetClipProperty = whole_only
         raw = next(c for c in data["mediaPool"][0]["clips"] if c["name"] == "A001_RAW.MOV")
         assert raw == {"name": "A001_RAW.MOV", "id": "mpi-raw-0002", "type": "Video", "duration": "00:00:10:00", "fps": "24"}, raw
         assert s.call("audit")["data"]["summary"]["offline"] == 2
+
+
+def test_async_jobs_report_status():
+    with Serval() as s:
+        idle = s.call("jobs")["data"]
+        assert set(idle) == {"sceneCuts", "subtitles", "transcription", "quickExport", "smartReframe", "slateAnalysis", "clone", "render"}, idle
+        assert idle["sceneCuts"] == {"JobStatus": "Inactive"} and idle["clone"]["JobStatus"] == "Complete" and idle["render"] == {}
+
+        assert s.op({"op": "detect_scene_cuts"}) == {"started": True, "status": {"JobStatus": "Analyzing", "CompletionPercentage": 5}}
+        assert s.op({"op": "create_subtitles"})["status"] == {"JobStatus": "Initializing"}
+
+        dr = s.op({"op": "transcribe", "target": {"ids": ["v1-0", "a1-0", "v1-gen"]}}, "--dry-run")
+        assert dr["wouldAffectCount"] == 1 and dr["targets"] == [{"id": "mpi-proxy-0001", "name": "A001_PROXY.mov"}], dr
+        tr = s.op({"op": "transcribe", "media": ["A001_RAW.MOV", {"mediaId": "mpi-rev-0003"}], "speakerDetection": True})
+        assert tr["count"] == 2 and tr["applied"] == 2 and tr["status"]["JobStatus"] == "Analyzing", tr
+        cl = s.op({"op": "clear_transcription", "media": [{"mediaName": "A001_RAW.MOV"}]})
+        assert cl["applied"] == 1 and cl["failedCount"] == 0, cl
+        calls = s.exec("result = [c.transcribe_calls for c in mp.GetRootFolder().GetClipList() if c.GetName() in ('A001_RAW.MOV', 'A002_REV.mov')]")
+        assert calls == [[["transcribe", True], ["clear"]], [["transcribe", True]]], calls
+        s.fails({"op": "transcribe", "media": ["A001_RAW.MOV"], "target": "V1:0"}, "INVALID_PARAMS", "--dry-run")
+        gen = s.fails({"op": "transcribe", "target": {"ids": ["v1-gen"]}}, "TARGET_NOT_FOUND", "--dry-run")
+        assert "no media pool clips" in gen["error"], gen
+
+        bad = s.fails({"op": "quick_export", "preset": "H264"}, "INVALID_PARAMS", "--dry-run")
+        assert bad["errorDetail"]["details"]["presets"] == ["H.264", "H.265", "YouTube 1080p"] and "H.264" in bad["errorDetail"]["fix"], bad
+        qd = s.op({"op": "quick_export", "preset": "H.264", "targetDir": s.tmp, "customName": "cut"}, "--dry-run")
+        assert qd["settings"] == {"TargetDir": s.tmp, "CustomName": "cut"} and qd["timeline"] == "Main Cut", qd
+        assert s.exec("result = len(project.quick_exports)") == 0
+        qe = s.op({"op": "quick_export", "preset": "H.264", "videoQuality": 0})
+        assert qe == {"ok": True, "preset": "H.264", "timeline": "Main Cut", "status": {"JobStatus": "Rendering", "CompletionPercentage": 0}}, qe
+
+        s.op({"op": "add_render_job"})
+        busy = s.call("jobs")["data"]
+        assert busy["quickExport"]["JobStatus"] == "Rendering" and busy["transcription"]["JobStatus"] == "Analyzing", busy
+        assert busy["render"] == {"job-001": {"JobStatus": "Ready", "CompletionPercentage": 0}}, busy
+
+        s.exec("type(project).GetSmartReframeStatus = None")
+        assert s.call("jobs")["data"]["smartReframe"]["error"]["code"] == "UNSUPPORTED_API"

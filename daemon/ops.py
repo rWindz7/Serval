@@ -6,6 +6,7 @@ import os
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 import item_ops
+import jobs
 import timeline_ops
 import wf_conform
 import wf_media
@@ -306,8 +307,16 @@ OPS: Dict[str, Op] = {
     "insert_title": _standard(timeline_ops.insert_op("InsertTitleIntoTimeline"), required=_NAME),
     "insert_fusion_title": _standard(timeline_ops.insert_op("InsertFusionTitleIntoTimeline"), required=_NAME),
     "insert_generator": _standard(timeline_ops.insert_op("InsertGeneratorIntoTimeline"), required=_NAME),
-    "detect_scene_cuts": _standard(timeline_ops.op_detect_scene_cuts),
-    "create_subtitles": _standard(timeline_ops.op_create_subtitles),
+    "detect_scene_cuts": _standard(jobs.op_detect_scene_cuts),
+    "create_subtitles": _standard(jobs.op_create_subtitles),
+    "transcribe": _standard(jobs.op_transcribe, check=jobs.check_media_target, preview=jobs.preview_media),
+    "clear_transcription": _standard(jobs.op_clear_transcription, check=jobs.check_media_target, preview=jobs.preview_media),
+    "quick_export": _standard(
+        jobs.op_quick_export,
+        required=(("preset", _TEXT),),
+        numeric={"videoQuality": int},
+        preview=jobs.preview_quick_export,
+    ),
     "set_lut": _standard(
         item_ops.items_op("SetLUT", lambda spec: (int(spec.get("node", 1)), spec["path"]), node_graph=True),
         aliases=_NODE_ALIASES + (("lutPath", "path"), ("lut", "path")),

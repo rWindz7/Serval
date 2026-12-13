@@ -334,6 +334,7 @@ pub fn run(sub: &str, args: &[String]) -> Result<Output, CliError> {
         "frame" => (parse_flags("frame", args, FRAME)?.build(), 120),
         "thumbs" => (parse_flags("thumbs", args, THUMBS)?.build(), 120),
         "diff" => (diff_payload(args)?, 180),
+        "jobs" => (parse_flags("jobs", args, &[])?.build(), 30),
         "exec" => exec_payload(args)?,
         "api" => return cmd_api(args),
         "daemon" => return cmd_daemon(args),
