@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.join(ROOT, "daemon"))
 
 def run_cli(args, env, stdin_text=None):
     t0 = time.perf_counter()
-    p = subprocess.run([BIN, *args], input=stdin_text, capture_output=True, text=True, env=env, timeout=15)
+    p = subprocess.run([BIN, *args], input=stdin_text, capture_output=True, encoding="utf-8", env=env, timeout=15)
     return p, (time.perf_counter() - t0) * 1000.0
 
 
