@@ -97,6 +97,11 @@ const THUMBS: &[Flag] = &[
 ];
 const GRADE: &[Flag] = &[TARGET, TIMELINE, SOURCE];
 const LUTS: &[Flag] = &[Flag(&["--kind"], Field::Str("kind"))];
+const FUSION: &[Flag] = &[
+    TARGET,
+    Flag(&["--comp"], Field::Str("comp")),
+    TIMELINE,
+];
 const DIFF: &[Flag] = &[
     Flag(&["--a"], Field::Str("a")),
     Flag(&["--b"], Field::Str("b")),
@@ -385,6 +390,7 @@ pub fn run(sub: &str, args: &[String]) -> Result<Output, CliError> {
         "grade" => (parse_flags("grade", args, GRADE)?.build(), 60),
         "luts" => (parse_flags("luts", args, LUTS)?.build(), 30),
         "extras" => (parse_flags("extras", args, &[])?.build(), 30),
+        "fusion" => (parse_flags("fusion", args, FUSION)?.build(), 60),
         "exec" => exec_payload(args)?,
         "api" => return cmd_api(args),
         "daemon" => return cmd_daemon(args),
@@ -462,6 +468,10 @@ mod tests {
         assert_eq!(
             history(&["--history", "5", "--history", "--timeline", "T"]),
             Ok(Some(20))
+        );
+        assert_eq!(
+            build("fusion", &["--target", "V2:0", "--comp", "2"], FUSION).unwrap(),
+            r#"{"target":"V2:0","comp":"2"}"#
         );
         assert_eq!(
             build("status", &["x"], &[]).unwrap_err(),

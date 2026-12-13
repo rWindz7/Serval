@@ -72,9 +72,155 @@ class MockMediaPoolItem:
         self._props["File Path"] = path
         return True
 
-class MockItem:
+class MockFusionOutput:
+    def __init__(self, tool, name):
+        self.tool = tool
+        self.name = name
+
+class MockFusionTool:
+    def __init__(self, comp, reg_id, name, pos, values=None, known=None):
+        self._comp = comp
+        self._id = reg_id
+        self._name = name
+        self._pos = pos
+        self._values = dict(values or {})
+        self._known = set(known or ()) | set(self._values)
+        self._links = {}
+        self._exprs = {}
+        self._keyframes = None
+        self.Output = MockFusionOutput(self, "Output")
+        self.set_calls = []
+
+    def GetAttrs(self): return {"TOOLS_Name": self._name, "TOOLS_RegID": self._id}
+    def SetAttrs(self, attrs):
+        new = attrs.get("TOOLS_Name")
+        if new:
+            self._comp._tools = {(new if k == self._name else k): v for k, v in self._comp._tools.items()}
+            self._name = new
+        return True
+    def SetInput(self, in_id, value, time=None):
+        self.set_calls.append((in_id, value, time))
+        at = self._comp._attrs["COMPN_CurrentTime"] if time is None else time
+        start, end = self._comp._attrs["COMPN_RenderStart"], self._comp._attrs["COMPN_RenderEnd"]
+        if in_id not in self._known or not start <= at <= end:
+            return None
+        self._values[in_id] = value
+        return None
+    def GetInput(self, in_id, time=None):
+        val = self._values.get(in_id)
+        if isinstance(val, dict) and 1 in val and 2 in val:
+            return {1: float(val[1]), 2: float(val[2]), 3: 0.0}
+        return val
+    def ConnectInput(self, in_id, target):
+        if in_id not in self._known:
+            return False
+        src = target.tool if isinstance(target, MockFusionOutput) else target
+        out = target.name if isinstance(target, MockFusionOutput) else "Output"
+        self._links[in_id] = (src._name, out)
+        self._values.pop(in_id, None)
+        return True
+    def Delete(self):
+        self._comp._tools.pop(self._name, None)
+
+    def _settings(self):
+        inputs = {}
+        for k, v in self._values.items():
+            inputs[k] = {"__ctor": "Input", "__flags": 256, "Value": v}
+        for k, expr in self._exprs.items():
+            inputs[k] = {"__ctor": "Input", "Expression": expr}
+        for k, (op, src) in self._links.items():
+            inputs[k] = {"__ctor": "Input", "SourceOp": op, "Source": src}
+        out = {"__ctor": self._id, "Inputs": inputs,
+               "ViewInfo": {"__ctor": "OperatorInfo", "__flags": 256, "Pos": {"__flags": 256, 1: self._pos[0], 2: self._pos[1]}},
+               "Version": 1}
+        if self._keyframes is not None:
+            out["KeyFrames"] = self._keyframes
+            del out["ViewInfo"]
+        return out
+
+class MockFusionComp:
+    def __init__(self):
+        self._attrs = {"COMPN_RenderStart": 0.0, "COMPN_RenderEnd": 71.0, "COMPN_CurrentTime": 200.0}
+        self._tools = {}
+        self.events = []
+
+    def _add(self, tool):
+        self._tools[tool._name] = tool
+        return tool
+
+    @classmethod
+    def text_plus(cls):
+        comp = cls()
+        tpl = comp._add(MockFusionTool(comp, "TextPlus", "Template", (220.0, 49.5),
+            {"StyledText": "Custom Title", "Size": 0.09, "Center": {1: 0.5, 2: 0.5}, "Shading": {"__ctor": "FuID", 1: "Solid"}},
+            known={"Size", "Font", "GlobalOut"}))
+        tpl._exprs["Font"] = "Template2.Font"
+        spline = comp._add(MockFusionTool(comp, "BezierSpline", "TemplateSize", (0.0, 0.0), {"SplineColor": {"Red": 225.0, "Green": 255.0, "Blue": 0.0}}))
+        spline._keyframes = {0.0: {1: 0.05, "RH": {1: 23.6, 2: 0.06}, "Flags": {"__flags": 256, "Linear": True}}, 71.0: {1: 0.09}}
+        tpl._links["CharacterSpacing"] = ("TemplateSize", "Value")
+        out = comp._add(MockFusionTool(comp, "MediaOut", "MediaOut1", (440.0, 49.5), {"Index": "0"}, known={"Input"}))
+        out._links["Input"] = ("Template", "Output")
+        return comp
+
+    def GetAttrs(self): return dict(self._attrs)
+    def GetToolList(self, selected=False, regid=None):
+        return {} if selected else {i + 1: t for i, t in enumerate(self._tools.values())}
+    def CopySettings(self, what=None):
+        if what is None:
+            return {"Tools": {}}
+        tools = list(what.values()) if isinstance(what, dict) else [what]
+        return {"Tools": {t._name: t._settings() for t in tools}, "ActiveTool": tools[0]._name if tools else None}
+    def FindTool(self, name): return self._tools.get(name)
+    def AddTool(self, reg_id, x=-32768, y=-32768):
+        if reg_id == "NoSuchTool":
+            return None
+        n = 1 + sum(1 for t in self._tools.values() if t._id == reg_id)
+        return self._add(MockFusionTool(self, reg_id, f"{reg_id}{n}", (x, y), known={"Input", "XBlurSize", "Center"}))
+    def Lock(self): self.events.append("Lock")
+    def Unlock(self): self.events.append("Unlock")
+    def StartUndo(self, name): self.events.append(("StartUndo", name))
+    def EndUndo(self, keep): self.events.append(("EndUndo", keep))
+
+class MockFusionHost:
+    def __init__(self):
+        self._comps = []
+
+    def GetFusionCompCount(self): return len(self._comps)
+    def GetFusionCompNameList(self): return [n for n, _ in self._comps]
+    def GetFusionCompByIndex(self, idx):
+        return self._comps[idx - 1][1] if 1 <= idx <= len(self._comps) else None
+    def GetFusionCompByName(self, name): return next((c for n, c in self._comps if n == name), None)
+    def AddFusionComp(self):
+        comp = MockFusionComp()
+        self._comps.append((f"Composition {len(self._comps) + 1}", comp))
+        return comp
+    def ImportFusionComp(self, path):
+        if not os.path.isfile(path):
+            return None
+        comp = MockFusionComp.text_plus()
+        self._comps.append((f"Composition {len(self._comps) + 1}", comp))
+        return comp
+    def ExportFusionComp(self, path, idx):
+        if not 1 <= idx <= len(self._comps):
+            return False
+        with open(path, "w") as fh:
+            fh.write(f"COMP:{self._comps[idx - 1][0]}")
+        return True
+    def LoadFusionCompByName(self, name): return self.GetFusionCompByName(name)
+    def RenameFusionCompByName(self, old, new):
+        if self.GetFusionCompByName(old) is None:
+            return False
+        self._comps = [((new if n == old else n), c) for n, c in self._comps]
+        return True
+    def DeleteFusionCompByName(self, name):
+        before = len(self._comps)
+        self._comps = [(n, c) for n, c in self._comps if n != name]
+        return len(self._comps) < before
+
+class MockItem(MockFusionHost):
     def __init__(self, uid, name, start, end, track_type="video", track_index=1, mpi=None,
                  left_offset=10, src_start=10, src_end=130, speed=100.0):
+        MockFusionHost.__init__(self)
         self._uid = uid
         self._name = name
         self._start = start
@@ -125,6 +271,7 @@ class MockItem:
     def GetMediaPoolItem(self):
         self._check_valid()
         return self._mpi
+    def GetTrackTypeAndIndex(self): return ["video" if self._tt == "generator" else self._tt, self._ti]
     def GetStart(self): return self._start
     def GetEnd(self): return self._end
     def GetDuration(self): return self._end - self._start
@@ -297,6 +444,7 @@ class MockTimeline:
             v2_freeze = MockItem("v2-frz", "Freeze_Clip.mov", 86900, 86950, "video", 2, mpi=mpis.get("raw"), left_offset=0, src_start=0, src_end=50, speed=0.0)
             v2_neg = MockItem("v2-neg", "NegSpeed_Clip.mov", 86950, 87000, "video", 2, mpi=mpis.get("raw"), left_offset=0, src_start=0, src_end=50, speed=-50.0)
             v3_50p = MockItem("v3-50p", "A003_50P_PROXY.mov", 86400, 86460, "video", 3, mpi=mpis.get("proxy_50p"), left_offset=12, src_start=24, src_end=144)
+            v3_50p._comps.append(("Composition 1", MockFusionComp.text_plus()))
             a1_0 = MockItem("a1-0", "A001_PROXY.mov", 86400, 86520, "audio", 1, mpi=mpis.get("proxy"), left_offset=24)
             a1_comp = MockItem("a1-comp", "Compound_01", 86800, 86900, "audio", 1, mpi=mpis.get("compound"), left_offset=0)
             v1_0._linked = [a1_0]
@@ -368,6 +516,18 @@ class MockTimeline:
         return True
     def DeleteMarkerAtFrame(self, frame):
         return self._markers.pop(frame, None) is not None
+    def _insert_fusion(self, name):
+        track = self._tracks["video"].setdefault(1, [])
+        it = MockItem(f"fu-{len(track)}", name, self.GetEndFrame(), self.GetEndFrame() + 72, "video", 1)
+        it._comps.append(("Composition 1", MockFusionComp()))
+        track.append(it)
+        return it
+    def InsertFusionCompositionIntoTimeline(self): return self._insert_fusion("Fusion Composition")
+    def InsertFusionGeneratorIntoTimeline(self, name): return self._insert_fusion(name) if name == "Noise Gradient" else None
+    def CreateFusionClip(self, items):
+        if not items:
+            return None
+        return self._insert_fusion("Fusion Clip 1")
     def DeleteGaps(self): self.gaps_deleted += 1; return True
     def DeleteClips(self, items, ripple=False):
         self.deleted_clips.extend([it.GetUniqueId() for it in items])

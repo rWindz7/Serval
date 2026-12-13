@@ -6,6 +6,7 @@ import sys
 
 import test_cli_surface
 import test_color
+import test_fusion
 import test_runtime
 import test_wire
 import test_workflows
@@ -16,7 +17,7 @@ def main():
     assert os.path.isfile(BIN), f"Binary not built: {BIN}"
     tests = [
         f
-        for module in (test_runtime, test_wire, test_workflows, test_cli_surface, test_color)
+        for module in (test_runtime, test_wire, test_workflows, test_cli_surface, test_fusion, test_color)
         for name, f in vars(module).items()
         if name.startswith("test_")
     ]

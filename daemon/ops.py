@@ -6,6 +6,7 @@ import os
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 import extras
+import fusion_ops
 import item_ops
 import lut_files
 import timeline_ops
@@ -215,6 +216,11 @@ def _target_preview(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     return preview
 
 
+def _single_target_preview(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
+    fusion_ops.require_single_target(resolve, spec)
+    return _target_preview(resolve, spec)
+
+
 def _standard(
     fn: Callable[[Any, Dict[str, Any]], Any],
     *,
@@ -241,6 +247,8 @@ _PATH = (("path", _TEXT),)
 _NODE_ALIASES = (("nodeIndex", "node"), ("NodeIndex", "node"))
 _FRAME_ALIASES = (("frameId", "frame"),)
 _MOVE_NUMERIC = {"trackIndex": int, "startFrame": float}
+_COMP = (("comp", (int, str)),)
+_FUSION_TIME = {"time": float}
 OPS: Dict[str, Op] = {
     "conform_audit": Op(wf_conform.op_conform_audit),
     "add_take_conform": Op(wf_conform.op_add_take_conform),
@@ -308,6 +316,31 @@ OPS: Dict[str, Op] = {
     "insert_title": _standard(timeline_ops.insert_op("InsertTitleIntoTimeline"), required=_NAME),
     "insert_fusion_title": _standard(timeline_ops.insert_op("InsertFusionTitleIntoTimeline"), required=_NAME),
     "insert_generator": _standard(timeline_ops.insert_op("InsertGeneratorIntoTimeline"), required=_NAME),
+    "insert_fusion_composition": _standard(fusion_ops.op_insert_fusion_composition),
+    "insert_fusion_generator": _standard(timeline_ops.insert_op("InsertFusionGeneratorIntoTimeline"), required=_NAME),
+    "create_fusion_clip": _standard(fusion_ops.op_create_fusion_clip),
+    "add_fusion_comp": _standard(fusion_ops.op_add_fusion_comp),
+    "import_fusion_comp": _standard(fusion_ops.op_import_fusion_comp, required=_PATH, check=fusion_ops.check_import_file),
+    "export_fusion_comp": _standard(fusion_ops.op_export_fusion_comp, required=_PATH, preview=_single_target_preview),
+    "load_fusion_comp": _standard(fusion_ops.comp_name_op("LoadFusionCompByName", "load_failed"), required=_COMP),
+    "rename_fusion_comp": _standard(
+        fusion_ops.comp_name_op("RenameFusionCompByName", "rename_failed", lambda spec: (str(spec["name"]),)),
+        required=_COMP + _NAME,
+    ),
+    "delete_fusion_comp": _standard(fusion_ops.comp_name_op("DeleteFusionCompByName", "delete_failed"), required=_COMP),
+    "fusion_set_inputs": _standard(
+        fusion_ops.op_fusion_set_inputs,
+        required=(("tool", _TEXT), ("inputs", dict)),
+        numeric=_FUSION_TIME,
+    ),
+    "fusion_add_tool": _standard(
+        fusion_ops.op_fusion_add_tool,
+        required=(("id", _TEXT),),
+        check=fusion_ops.check_add_tool,
+        numeric=_FUSION_TIME,
+    ),
+    "fusion_delete_tool": _standard(fusion_ops.op_fusion_delete_tool, required=(("tool", _TEXT),)),
+    "fusion_connect": _standard(fusion_ops.op_fusion_connect, required=(("from", _TEXT), ("to", _TEXT)), check=fusion_ops.check_connect),
     "detect_scene_cuts": _standard(timeline_ops.op_detect_scene_cuts),
     "create_subtitles": _standard(timeline_ops.op_create_subtitles),
     "set_lut": _standard(
