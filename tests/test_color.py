@@ -247,7 +247,6 @@ photo.GetNodeGraph(1).labels[1] = 'PhotoL1'
 photo.GetNodeGraph(2).labels[1] = 'PhotoL2'
 photo._cdl = {'NodeIndex': 1, 'Slope': '1.2 1 1', 'Offset': '0 0 0', 'Power': '1 1 1', 'Saturation': 1.0}
 """)
-        # Node stack layers on timeline item
         g1 = s.data("grade", "--target", "V1:0")
         assert g1["layer"] == 1 and g1["layers"] == 2 and g1["nodes"][0]["label"] == "Layer1", g1
         g2 = s.data("grade", "--target", "V1:0", "--layer", "2")
@@ -255,21 +254,18 @@ photo._cdl = {'NodeIndex': 1, 'Slope': '1.2 1 1', 'Offset': '0 0 0', 'Power': '1
         for bad_layer in ("0", "3"):
             s.err("INVALID_PARAMS", "grade", "--target", "V1:0", "--layer", bad_layer)
 
-        # Timecode and track targeting (top-down search, explicit track, transition skipping)
         top = s.data("grade", "--tc", "01:00:01:00")
         assert top["id"] == "v3-50p" and top["track"] == "V3" and top["timecode"] == "01:00:01:00", top
         v1 = s.data("grade", "--timecode", "01:00:01:00", "--track", "1", "--layer", "2")
         assert v1["id"] == "v1-0" and v1["track"] == "V1" and v1["timecode"] == "01:00:01:00" and v1["layer"] == 2, v1
         by_track = s.data("grade", "--track", "2")
         assert by_track["id"] == "v2-0" and by_track["track"] == "V2" and by_track["timecode"] == "01:00:02:00", by_track
-        # Frame 86522 (01:00:05:02) lies inside tr-0 (86514..86526) AND v1-1 (86520..86640); must pick clip v1-1
         over_tr = s.data("grade", "--tc", "01:00:05:02", "--track", "1")
         assert over_tr["id"] == "v1-1" and over_tr["track"] == "V1", over_tr
         s.err("TARGET_NOT_FOUND", "grade", "--tc", "01:00:03:00", "--track", "3")
         for bad_track in ("0", "9"):
             s.err("INVALID_PARAMS", "grade", "--tc", "01:00:01:00", "--track", bad_track)
 
-        # Photo source and photo layers
         p1 = s.data("grade", "--source", "photo")
         assert p1["source"] == "photo" and p1["album"] == "Selects" and p1["id"] == "photo-1" and p1["name"] == "Still_01.jpg", p1
         assert "timeline" not in p1 and p1["layer"] == 1 and p1["layers"] == 2, p1
@@ -278,7 +274,6 @@ photo._cdl = {'NodeIndex': 1, 'Slope': '1.2 1 1', 'Offset': '0 0 0', 'Power': '1
         p2 = s.data("grade", "--source", "photo", "--layer", "2")
         assert p2["layer"] == 2 and p2["nodes"][0]["label"] == "PhotoL2", p2
 
-        # Forbidden flag combinations
         for bad_args in (
             ("--source", "timeline", "--layer", "1"),
             ("--source", "timeline", "--tc", "01:00:01:00"),
@@ -305,7 +300,6 @@ def test_thumbs_multi_source_and_timecode_bounds():
     with Serval() as s:
         out = s.path("sheet.jpg")
 
-        # Timeline with timecode bounds keeps exact existing response shape
         tl_tc = s.data("thumbs", "--out", out, "--count", "3", "--start", "01:00:02:00", "--end", "01:00:04:00")
         assert "source" not in tl_tc and tl_tc["frames"] == [48, 72, 96], tl_tc
         assert s.read(out) == "FAKESHEET:[48, 72, 96]"
@@ -314,13 +308,11 @@ def test_thumbs_multi_source_and_timecode_bounds():
         s.err("INVALID_PARAMS", "thumbs", "--out", out, "--start", "00:59:59:00", "--end", "01:00:01:00")
         s.err("INVALID_PARAMS", "thumbs", "--out", out, "--start", "01:00:05:00", "--end", "01:00:02:00")
 
-        # Item source (explicit --target defaults to item; explicit --source item uses playhead)
         item_res = s.data("thumbs", "--out", out, "--target", "V1:0", "--count", "3")
         assert item_res["source"] == "item" and item_res["id"] == "v1-0" and item_res["name"] == "A001_PROXY.mov", item_res
         assert item_res["frames"] == [0, 60, 119] and s.read(out) == "FAKESHEET_ITEM:v1-0:[0, 60, 119]"
         assert s.data("thumbs", "--out", out, "--source", "item", "--count", "2")["frames"] == [0, 119]
 
-        # Clip source (explicit --source clip, and --clip defaulting to clip)
         clip_res = s.data("thumbs", "--out", out, "--source", "clip", "--clip", "A001_RAW.MOV", "--count", "4")
         assert clip_res["source"] == "clip" and clip_res["id"] == "mpi-raw-0002" and clip_res["name"] == "A001_RAW.MOV", clip_res
         assert clip_res["frames"] == [0, 80, 159, 239] and s.read(out) == "FAKESHEET_MPI:mpi-raw-0002:[0, 80, 159, 239]"
@@ -328,7 +320,6 @@ def test_thumbs_multi_source_and_timecode_bounds():
         assert clip_def["source"] == "clip" and clip_def["id"] == "mpi-rev-0003" and clip_def["frames"] == [0, 239]
         s.err("TARGET_NOT_FOUND", "thumbs", "--out", out, "--source", "clip", "--clip", "missing")
 
-        # Photo source (1-based album positions)
         photo_res = s.data("thumbs", "--out", out, "--source", "photo", "--count", "3")
         assert photo_res["source"] == "photo" and photo_res["album"] == "Selects" and photo_res["photosInAlbum"] == 3, photo_res
         assert photo_res["frames"] == [1, 2, 3] and s.read(out) == "FAKESHEET_PHOTO:[1, 2, 3]"
@@ -337,7 +328,6 @@ def test_thumbs_multi_source_and_timecode_bounds():
         s.err("INVALID_PARAMS", "thumbs", "--out", out, "--source", "photo", "--frames", "4")
         s.err("INVALID_PARAMS", "thumbs", "--out", out, "--source", "photo", "--start", "0")
 
-        # Invalid source / flag combinations (checked in both dry-run and live)
         for bad_spec in (
             {"op": "export_thumbnails", "out": out, "source": "bogus"},
             {"op": "export_thumbnails", "out": out, "source": "timeline", "clip": "A001_RAW.MOV"},
@@ -355,7 +345,6 @@ def test_thumbs_multi_source_and_timecode_bounds():
             for extra in (["--dry-run"], []):
                 s.fails(bad_spec, "INVALID_PARAMS", *extra)
 
-        # Empty / missing photo album and missing Resolve APIs
         s.exec("project.photo_album._photos = []")
         s.err("TARGET_NOT_FOUND", "thumbs", "--out", out, "--source", "photo")
         s.exec("project.photo_album = None")
@@ -377,7 +366,6 @@ def test_luts_read_dctl_and_op():
         outside_dctl = s.write("secret.dctl", "SECRET")
         s.env["SERVAL_LUT_DIR"] = root
 
-        # CLI luts --read from root, nested folder, and .dctle with UTF-8 replacement
         r_root = s.data("luts", "--read", "b.dctl")
         assert r_root == {"root": root, "path": "b.dctl", "content": "// root dctl\nDEFINE_DCTL_ALPHA_MODE_STRAIGHT\n"}, r_root
         r_sub = s.data("luts", "--read", "Film/look.dctl")
@@ -385,13 +373,11 @@ def test_luts_read_dctl_and_op():
         r_enc = s.data("luts", "--read", "Film/enc.dctle")
         assert r_enc["path"] == "Film/enc.dctle" and r_enc["content"].startswith("DCTLE:") and r_enc["content"].endswith(":ok"), r_enc
 
-        # Validation & error paths
         s.err("INVALID_PARAMS", "luts", "--read", "b.dctl", "--kind", "dctl")
         s.err("INVALID_PARAMS", "luts", "--read", "")
         s.err("INVALID_PARAMS", "luts", "--read", "Film/a.cube")
         s.err("FILE_NOT_FOUND", "luts", "--read", "Film/missing.dctl")
 
-        # read_dctl op dry-run, live, and per-call SERVAL_LUT_DIR switch
         prev = s.op({"op": "read_dctl", "path": "Film/look.dctl"}, "--dry-run")
         assert prev == {"dryRun": True, "op": "read_dctl", "root": root, "path": "Film/look.dctl", "exists": True}, prev
         prev_miss = s.op({"op": "read_dctl", "path": "Film/missing.dctl"}, "--dry-run")
@@ -400,7 +386,6 @@ def test_luts_read_dctl_and_op():
         assert live_res == r_sub, live_res
         s.fails({"op": "read_dctl", "path": "Film/missing.dctl"}, "FILE_NOT_FOUND")
 
-        # Traversal, absolute paths, bad extensions, and symlink escapes rejected in both dry-run and live
         for bad in ("../secret.dctl", "/abs.dctl", "Film/../b.dctl", "a//b.dctl", "Film/a.cube", "", "C:\\x.dctl"):
             for extra in (["--dry-run"], []):
                 s.fails({"op": "read_dctl", "path": bad}, "INVALID_PARAMS", *extra)
@@ -413,7 +398,6 @@ def test_luts_read_dctl_and_op():
             for extra in (["--dry-run"], []):
                 s.fails({"op": "read_dctl", "path": "escape.dctl"}, "INVALID_PARAMS", *extra)
 
-        # Switching SERVAL_LUT_DIR per call propagates to both luts --read and read_dctl
         other = s.path("LUT_other")
         os.makedirs(other)
         with open(os.path.join(other, "b.dctl"), "w", encoding="utf-8") as fh:

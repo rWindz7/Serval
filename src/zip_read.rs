@@ -678,16 +678,16 @@ mod tests {
             local_offsets.push((buf.len() - zip_start) as u32);
             let c = crc32(e.uncompressed);
             buf.extend_from_slice(&SIG_LFH.to_le_bytes());
-            buf.extend_from_slice(&20u16.to_le_bytes()); // version needed
-            buf.extend_from_slice(&0u16.to_le_bytes()); // flags
+            buf.extend_from_slice(&20u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
             buf.extend_from_slice(&e.method.to_le_bytes());
-            buf.extend_from_slice(&0u16.to_le_bytes()); // mod time
-            buf.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
             buf.extend_from_slice(&c.to_le_bytes());
             buf.extend_from_slice(&(e.compressed.len() as u32).to_le_bytes());
             buf.extend_from_slice(&(e.uncompressed.len() as u32).to_le_bytes());
             buf.extend_from_slice(&(e.name.len() as u16).to_le_bytes());
-            buf.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            buf.extend_from_slice(&0u16.to_le_bytes());
             buf.extend_from_slice(e.name.as_bytes());
             buf.extend_from_slice(e.compressed);
         }
@@ -696,29 +696,29 @@ mod tests {
         for (e, &rel_off) in entries.iter().zip(&local_offsets) {
             let c = crc32(e.uncompressed);
             buf.extend_from_slice(&SIG_CD.to_le_bytes());
-            buf.extend_from_slice(&20u16.to_le_bytes()); // version made by
-            buf.extend_from_slice(&20u16.to_le_bytes()); // version needed
-            buf.extend_from_slice(&0u16.to_le_bytes()); // flags
+            buf.extend_from_slice(&20u16.to_le_bytes());
+            buf.extend_from_slice(&20u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
             buf.extend_from_slice(&e.method.to_le_bytes());
-            buf.extend_from_slice(&0u16.to_le_bytes()); // mod time
-            buf.extend_from_slice(&0u16.to_le_bytes()); // mod date
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
             buf.extend_from_slice(&c.to_le_bytes());
             buf.extend_from_slice(&(e.compressed.len() as u32).to_le_bytes());
             buf.extend_from_slice(&(e.uncompressed.len() as u32).to_le_bytes());
             buf.extend_from_slice(&(e.name.len() as u16).to_le_bytes());
-            buf.extend_from_slice(&0u16.to_le_bytes()); // extra len
-            buf.extend_from_slice(&0u16.to_le_bytes()); // comment len
-            buf.extend_from_slice(&0u16.to_le_bytes()); // disk start
-            buf.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-            buf.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
             buf.extend_from_slice(&rel_off.to_le_bytes());
             buf.extend_from_slice(e.name.as_bytes());
         }
         let cd_size = (buf.len() - zip_start - cd_start) as u32;
 
         buf.extend_from_slice(&SIG_EOCD.to_le_bytes());
-        buf.extend_from_slice(&0u16.to_le_bytes()); // disk
-        buf.extend_from_slice(&0u16.to_le_bytes()); // cd disk
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
         buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
         buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
         buf.extend_from_slice(&cd_size.to_le_bytes());
@@ -799,31 +799,20 @@ mod tests {
 
     #[test]
     fn reads_deflate_uncompressed_and_fixed_huffman_blocks_with_lz77() {
-        // Block 0 (non-final, stored): "abc"
-        // Block 1 (final, fixed Huffman): literal 'd', then back-ref len=6, dist=4 -> "abcdab"
-        // Combined output: "abc" + "d" + "abcdab" = "abcdabcdab"
         let mut bw = BitWriter::new();
-        // Block 0: bfinal=0, btype=00
         bw.write_bits(0, 1);
         bw.write_bits(0, 2);
-        // Pad to byte boundary
         bw.write_bits(0, 5);
-        // LEN = 3, NLEN = !3
         bw.write_bits(3, 16);
         bw.write_bits((!3u16) as u32, 16);
         for &b in b"abc" {
             bw.write_bits(b as u32, 8);
         }
-        // Block 1: bfinal=1, btype=01 (fixed Huffman)
         bw.write_bits(1, 1);
         bw.write_bits(1, 2);
-        // Fixed Huffman: literal 0..=143 has 8-bit code = 0b00110000 + lit
         bw.write_huff(0x30 + b'd' as u32, 8);
-        // Length 6 -> symbol 260 (257 + 3); 256..=279 have 7-bit code = sym - 256
         bw.write_huff(260 - 256, 7);
-        // Distance 4 -> symbol 3 (5-bit code = 3, 0 extra bits)
         bw.write_huff(3, 5);
-        // End of block: symbol 256 -> 7-bit code 0
         bw.write_huff(0, 7);
         let deflated = bw.finish();
 
@@ -848,25 +837,12 @@ mod tests {
 
     #[test]
     fn reads_deflate_dynamic_huffman_block_with_overlapping_rle() {
-        // Dynamic Huffman block decoding "ABABABABAB" (10 bytes):
-        // Lit/len alphabet (HLIT = 258 -> 257 + 1):
-        //   'A' (65): len 2 -> code 00
-        //   'B' (66): len 2 -> code 01
-        //   EOB (256): len 2 -> code 10
-        //   len=8 (sym 262): len 2 -> code 11 -> Wait: HLIT=263 (257 + 6)
-        // Dist alphabet (HDIST = 2 -> 1 + 1):
-        //   dist=2 (sym 1): len 1 -> code 0
-        // Code-length alphabet uses symbols 0, 1, 2, 17, 18 with 3-bit lengths:
-        //   Let's assign length 3 to {0, 1, 2, 17, 18} (and 16 unused) -> canonical codes:
-        //   0 -> 000, 1 -> 001, 2 -> 010, 17 -> 011, 18 -> 100
-        //   CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
-        //   To include indices up to '1' (index 17 in CL_ORDER), HCLEN = 18 (14 + 4).
         let mut bw = BitWriter::new();
-        bw.write_bits(1, 1); // bfinal
-        bw.write_bits(2, 2); // btype = dynamic
-        bw.write_bits(6, 5); // HLIT = 257 + 6 = 263 (symbols 0..=262)
-        bw.write_bits(1, 5); // HDIST = 1 + 1 = 2 (symbols 0..=1)
-        bw.write_bits(14, 4); // HCLEN = 4 + 14 = 18
+        bw.write_bits(1, 1);
+        bw.write_bits(2, 2);
+        bw.write_bits(6, 5);
+        bw.write_bits(1, 5);
+        bw.write_bits(14, 4);
 
         for &sym in &CL_ORDER[..18] {
             let len = match sym {
@@ -876,45 +852,34 @@ mod tests {
             bw.write_bits(len, 3);
         }
 
-        // Canonical 3-bit CL codes: 0=000, 1=001, 2=010, 17=011, 18=100
         let emit_zeros = |bw: &mut BitWriter, mut count: usize| {
             while count >= 11 {
                 let take = count.min(138);
-                bw.write_huff(0b100, 3); // sym 18
+                bw.write_huff(0b100, 3);
                 bw.write_bits((take - 11) as u32, 7);
                 count -= take;
             }
             while count >= 3 {
                 let take = count.min(10);
-                bw.write_huff(0b011, 3); // sym 17
+                bw.write_huff(0b011, 3);
                 bw.write_bits((take - 3) as u32, 3);
                 count -= take;
             }
             for _ in 0..count {
-                bw.write_huff(0b000, 3); // sym 0
+                bw.write_huff(0b000, 3);
             }
         };
 
-        // Lit/len lengths (263 entries):
-        // 0..65: 65 zeros
         emit_zeros(&mut bw, 65);
-        // 65 ('A'): len 2
         bw.write_huff(0b010, 3);
-        // 66 ('B'): len 2
         bw.write_huff(0b010, 3);
-        // 67..256: 189 zeros
         emit_zeros(&mut bw, 189);
-        // 256 (EOB): len 2
         bw.write_huff(0b010, 3);
-        // 257..262: 5 zeros
         emit_zeros(&mut bw, 5);
-        // 262 (len 8): len 2
         bw.write_huff(0b010, 3);
-        // Dist lengths (2 entries): sym 0 = 0, sym 1 = 1
         bw.write_huff(0b000, 3);
         bw.write_huff(0b001, 3);
 
-        // Emit compressed data: 'A' (00), 'B' (01), len=8 (11), dist=2 (0), EOB (10)
         bw.write_huff(0b00, 2);
         bw.write_huff(0b01, 2);
         bw.write_huff(0b11, 2);
@@ -951,11 +916,9 @@ mod tests {
 
     #[test]
     fn rejects_malformed_archives_and_bad_deflate_without_panicking() {
-        // Not a ZIP / too short
         assert!(read_mem(b"not a zip", "a").is_err());
         assert!(read_mem(b"", "a").is_err());
 
-        // Invalid DEFLATE block type 3
         let bad_btype = [0b0000_0111u8];
         let zip_bad_btype = build_zip(
             &[],
@@ -970,14 +933,13 @@ mod tests {
         );
         assert!(read_mem(&zip_bad_btype, "bad").is_err());
 
-        // Out-of-bounds back-reference (dist=2 when out_len=1) in fixed Huffman
         let mut bw = BitWriter::new();
-        bw.write_bits(1, 1); // bfinal
-        bw.write_bits(1, 2); // fixed
+        bw.write_bits(1, 1);
+        bw.write_bits(1, 2);
         bw.write_huff(0x30 + b'A' as u32, 8);
-        bw.write_huff(257 - 256, 7); // len = 3
-        bw.write_huff(1, 5); // dist = 2 (> out.len() == 1)
-        bw.write_huff(0, 7); // EOB
+        bw.write_huff(257 - 256, 7);
+        bw.write_huff(1, 5);
+        bw.write_huff(0, 7);
         let oob_deflate = bw.finish();
         let zip_oob = build_zip(
             &[],
@@ -993,18 +955,14 @@ mod tests {
         let err = read_mem(&zip_oob, "oob").unwrap_err();
         assert!(err.contains("out of bounds"), "{err}");
 
-        // Oversubscribed Huffman tree
         assert!(HuffmanTable::build(&[1, 1, 1]).is_err());
 
-        // Truncated stored block
         let truncated_stored = [0b0000_0001u8, 10, 0, !10u8, !0u8, b'a'];
         assert!(inflate_raw(&truncated_stored, 10).is_err());
 
-        // Bad stored block NLEN complement
         let bad_nlen = [0b0000_0001u8, 1, 0, 0, 0, b'a'];
         assert!(inflate_raw(&bad_nlen, 1).is_err());
 
-        // Corrupted CRC-32 in archive
         let mut bad_crc = build_zip(
             &[],
             &[ZipEntrySpec {
@@ -1016,19 +974,16 @@ mod tests {
             &[],
             &[],
         );
-        // Flip a byte in the stored payload ("hello" -> "iello") right after LFH (30 + 7)
-        bad_crc[37] ^= 1;
+        bad_crc[LFH_HEADER_LEN + "crc.txt".len()] ^= 1;
         let err = read_mem(&bad_crc, "crc.txt").unwrap_err();
         assert!(err.contains("CRC-32 mismatch"), "{err}");
 
-        // Dynamic block using code-length repeat code 16 (repeat previous length)
-        // and an unused (all-zero) distance table.
         let mut bw = BitWriter::new();
-        bw.write_bits(1, 1); // bfinal
-        bw.write_bits(2, 2); // dynamic
-        bw.write_bits(0, 5); // HLIT = 257 (0..=256)
-        bw.write_bits(0, 5); // HDIST = 1 (unused)
-        bw.write_bits(14, 4); // HCLEN = 18
+        bw.write_bits(1, 1);
+        bw.write_bits(2, 2);
+        bw.write_bits(0, 5);
+        bw.write_bits(0, 5);
+        bw.write_bits(14, 4);
         for &sym in &CL_ORDER[..18] {
             let len = match sym {
                 0 | 3 | 16 | 17 | 18 => 3,
@@ -1036,7 +991,6 @@ mod tests {
             };
             bw.write_bits(len, 3);
         }
-        // Canonical 3-bit CL codes: 0=000, 3=001, 16=010, 17=011, 18=100
         let emit_zeros = |bw: &mut BitWriter, mut count: usize| {
             while count >= 11 {
                 let take = count.min(138);
@@ -1055,13 +1009,12 @@ mod tests {
             }
         };
         emit_zeros(&mut bw, 65);
-        bw.write_huff(0b001, 3); // sym 65 ('A') -> len 3
-        bw.write_huff(0b010, 3); // repeat-16
-        bw.write_bits(0, 2); // repeat 3 times -> 66 ('B'), 67 ('C'), 68 ('D') -> len 3
+        bw.write_huff(0b001, 3);
+        bw.write_huff(0b010, 3);
+        bw.write_bits(0, 2);
         emit_zeros(&mut bw, 256 - 69);
-        bw.write_huff(0b001, 3); // sym 256 (EOB) -> len 3
-        bw.write_huff(0b000, 3); // dist sym 0 -> len 0 (unused)
-                                 // Canonical 3-bit lit codes: A=000, B=001, C=010, D=011, EOB=100
+        bw.write_huff(0b001, 3);
+        bw.write_huff(0b000, 3);
         bw.write_huff(0b000, 3);
         bw.write_huff(0b001, 3);
         bw.write_huff(0b010, 3);

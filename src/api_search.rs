@@ -817,7 +817,6 @@ class UIManager:
         fs::write(dir.join("fusion_api.pyi"), SAMPLE_FUSION_API).unwrap();
         fs::write(dir.join("ui_api.pyi"), SAMPLE_UI_API).unwrap();
 
-        // --stub fusion searches BOTH fusion_api.pyi and FusionTools.md
         let set_input = run(&dir, "SetInput", None, Some(Stub::Fusion), None).unwrap();
         assert!(set_input.contains("[fusion-api:Operator:"), "{set_input}");
         assert!(set_input.contains("def SetInput"), "{set_input}");
@@ -825,13 +824,11 @@ class UIManager:
         let glow = run(&dir, "Glow", None, Some(Stub::Fusion), None).unwrap();
         assert!(glow.contains("[fusion:Blur:"), "{glow}");
 
-        // --stub ui searches ui_api.pyi only
         let ui_hit = run(&dir, "FindWindow", None, Some(Stub::Ui), None).unwrap();
         assert!(ui_hit.contains("[ui:UIManager:"), "{ui_hit}");
         let ui_miss = run(&dir, "SetInput", None, Some(Stub::Ui), None).unwrap();
         assert!(ui_miss.contains("No matches"), "{ui_miss}");
 
-        // --class searches Resolve, FusionApi, and Ui; skips empty Fusion forward stub
         let comp = run(&dir, "", Some("Composition"), None, None).unwrap();
         assert!(comp.starts_with("[fusion-api] class outline:"), "{comp}");
         assert!(comp.contains("def AddTool"), "{comp}");
@@ -847,7 +844,6 @@ class UIManager:
         );
         assert!(fusion_cls.contains("def GetCurrentComp"), "{fusion_cls}");
 
-        // Unindented docstring closing line does not clear current_class in search_lines
         let cur_comp = run(
             &dir,
             "GetCurrentComp",
@@ -858,7 +854,6 @@ class UIManager:
         .unwrap();
         assert!(cur_comp.contains("[fusion-api:Fusion:"), "{cur_comp}");
 
-        // ZIP fallback via mcp_override when files are absent from custom_dir
         let zip_dir = make_temp_stub_dir(SAMPLE_PYI, None);
         let zip_path = zip_dir.join("ResolveMCP");
         let zip_bytes = zip_read::test_stored_zip(&[
