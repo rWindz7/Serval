@@ -22,6 +22,7 @@ if _DAEMON_DIR not in sys.path:
 
 import do_cmd  # noqa: E402
 import exec_sandbox  # noqa: E402
+import fusion_ops  # noqa: E402
 import read_cmds  # noqa: E402
 import wf_conform  # noqa: E402
 from file_lock import acquire_lock, release_lock  # noqa: E402
@@ -288,6 +289,7 @@ _COMMANDS: Dict[str, Command] = {
     "frame": Command(read_cmds.cmd_frame, _always),
     "thumbs": Command(read_cmds.cmd_thumbs, _always),
     "diff": Command(read_cmds.cmd_diff, _always),
+    "fusion": Command(fusion_ops.cmd_fusion, _always),
     "do": Command(do_cmd.cmd_do, do_cmd.is_dry_run),
     "exec": Command(exec_sandbox.cmd_exec, _never),
 }
