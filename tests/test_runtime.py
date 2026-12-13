@@ -248,7 +248,7 @@ def test_audit_rotation():
     with Serval() as s:
         audit_path = s.env["SERVAL_AUDIT_LOG"]
         for tag in ("FIRST", "SECOND"):
-            s.write(audit_path, tag + "\n" + "x" * audit_log.AUDIT_ROTATE_BYTES + "\n")
+            s.write("audit.jsonl", tag + "\n" + "x" * audit_log.AUDIT_ROTATE_BYTES + "\n")
             s.op({"op": "set_clip_color", "target": "V1:0", "color": "Blue"})
         with open(audit_path + ".1") as fh:
             assert fh.read(6) == "SECOND"

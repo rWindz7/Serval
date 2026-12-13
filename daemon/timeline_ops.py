@@ -141,6 +141,13 @@ def op_append_clips(resolve: Any, spec: Dict[str, Any]) -> Any:
     }
 
 
+def op_add_track(resolve: Any, spec: Dict[str, Any]) -> Any:
+    tl = get_timeline(resolve, spec.get("timeline"))
+    tt = str(spec.get("trackType", "video"))
+    sub = spec.get("subType")
+    return {"ok": bool(tl.AddTrack(tt, sub) if sub else tl.AddTrack(tt))}
+
+
 def track_op(apply: Callable[[Any, str, int, Dict[str, Any]], Any]) -> Callable[[Any, Dict[str, Any]], Any]:
     def run(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
         tl = get_timeline(resolve, spec.get("timeline"))
@@ -186,3 +193,8 @@ def op_start_render(resolve: Any, spec: Dict[str, Any]) -> Any:
         jids = [jids]
     ok = bool(proj.StartRendering(jids)) if jids else bool(proj.StartRendering())
     return {"started": ok}
+
+
+def op_stop_render(resolve: Any, spec: Dict[str, Any]) -> Any:
+    get_project(resolve).StopRendering()
+    return {"stopped": True}

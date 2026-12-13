@@ -66,7 +66,7 @@ def is_image_sequence_path(file_path: str) -> bool:
     return _IMAGE_SEQ_RE.search(os.path.basename(file_path)) is not None
 
 
-def image_sequence_exists(file_path: str) -> bool:
+def media_path_exists(file_path: str) -> bool:
     base = os.path.basename(file_path)
     m = _IMAGE_SEQ_RE.search(base)
     if not m:

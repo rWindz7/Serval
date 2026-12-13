@@ -306,7 +306,7 @@ def timeline_items(tl: Any, track_types: Sequence[str] = ALL_TRACK_TYPES) -> Lis
 
 
 def items_by_id(tl: Any, track_types: Sequence[str] = ALL_TRACK_TYPES) -> Dict[str, Any]:
-    return {str(uid): it for it in timeline_items(tl, track_types) for uid in (safe(it.GetUniqueId),) if uid}
+    return {str(uid): it for it in timeline_items(tl, track_types) if (uid := safe(it.GetUniqueId))}
 
 
 # Resolve's AppendToTimeline always writes to the CURRENT timeline.

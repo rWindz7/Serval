@@ -140,7 +140,7 @@ def op_move_items(resolve: Any, spec: Dict[str, Any]) -> Any:
         raise ServalError("move_items target resolved to no non-transition clips", code="TARGET_NOT_FOUND")
     pos = _move_position(spec)
     if "startFrame" not in pos:
-        starts = [float(s) for it in items for s in (safe(it.GetStart),) if s is not None]
+        starts = [float(s) for it in items if (s := safe(it.GetStart)) is not None]
         if starts:
             pos["startFrame"] = min(starts)
     move_linked_items = bool(spec.get("moveLinkedItems", spec.get("linked", False)))

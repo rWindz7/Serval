@@ -85,9 +85,7 @@ def mpi_probe_info(mpi: Any, props: Optional[Dict[str, Any]] = None) -> Optional
     props = clip_props(mpi) if props is None else props
     raw_fps = props.get("FPS")
     raw_res = props.get("Resolution")
-    fps = parse_fps(raw_fps, 0.0) if raw_fps not in (None, "") else None
-    if fps == 0.0:
-        fps = None
+    fps = parse_fps(raw_fps, 0.0) or None
     nb_frames = clip_frame_count(props, fps)
     width = height = None
     if isinstance(raw_res, str) and "x" in raw_res:

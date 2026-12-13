@@ -432,21 +432,7 @@ fn spawn_daemon(sock: &Path, pid: &Path, log: &Path) -> Result<ClientConn, CliEr
 }
 
 pub fn rpc(cmd: &str, args_json: &str, timeout_secs: u64) -> Result<Reply, CliError> {
-    let sock = socket_path();
-    let conn = match connect_endpoint(&sock) {
-        Ok(conn) => conn,
-        Err(_) => {
-            let _guard = FlockGuard::acquire(&sock).map_err(spawn_failed)?;
-            match connect_endpoint(&sock) {
-                Ok(conn) => conn,
-                Err(_) => {
-                    let _ = fs::remove_file(&sock);
-                    spawn_daemon(&sock, &pid_path(), &log_path())?
-                }
-            }
-        }
-    };
-    ipc::call(conn, cmd, args_json, timeout_secs)
+    ipc::call(connect_or_spawn()?, cmd, args_json, timeout_secs)
 }
 
 pub fn rpc_no_spawn(cmd: &str, args_json: &str, timeout_secs: u64) -> Result<Reply, CliError> {
@@ -460,6 +446,19 @@ pub fn rpc_no_spawn(cmd: &str, args_json: &str, timeout_secs: u64) -> Result<Rep
         )
     })?;
     ipc::call(conn, cmd, args_json, timeout_secs)
+}
+
+fn connect_or_spawn() -> Result<ClientConn, CliError> {
+    let sock = socket_path();
+    if let Ok(conn) = connect_endpoint(&sock) {
+        return Ok(conn);
+    }
+    let _guard = FlockGuard::acquire(&sock).map_err(spawn_failed)?;
+    if let Ok(conn) = connect_endpoint(&sock) {
+        return Ok(conn);
+    }
+    let _ = fs::remove_file(&sock);
+    spawn_daemon(&sock, &pid_path(), &log_path())
 }
 
 fn is_serval_daemon_cmdline(cmdline: &str, custom_script_name: &str) -> bool {

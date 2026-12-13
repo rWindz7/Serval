@@ -281,13 +281,7 @@ OPS: Dict[str, Op] = {
     "import_media": _standard(timeline_ops.op_import_media, check=_check_import_media),
     "create_bin": _standard(timeline_ops.op_create_bin, required=_NAME),
     "append_clips": _standard(timeline_ops.op_append_clips, check=lambda op, spec: require_list(spec, "clips", op)),
-    "add_track": _standard(
-        timeline_ops.tl_ok(
-            lambda tl, s: tl.AddTrack(str(s.get("trackType", "video")), s["subType"])
-            if s.get("subType")
-            else tl.AddTrack(str(s.get("trackType", "video")))
-        )
-    ),
+    "add_track": _standard(timeline_ops.op_add_track),
     "delete_track": _standard(
         timeline_ops.tl_ok(lambda tl, s: tl.DeleteTrack(s["trackType"], s["trackIndex"])),
         required=_TRACK_ID,
@@ -415,7 +409,7 @@ OPS: Dict[str, Op] = {
     "set_render_settings": _standard(timeline_ops.proj_ok(lambda p, s: p.SetRenderSettings(dict(s["settings"]))), required=(("settings", dict),)),
     "add_render_job": _standard(lambda r, _s: {"jobId": get_project(r).AddRenderJob()}),
     "start_render": _standard(timeline_ops.op_start_render),
-    "stop_render": _standard(lambda r, _s: (get_project(r).StopRendering(), {"stopped": True})[1]),
+    "stop_render": _standard(timeline_ops.op_stop_render),
     "export_frame": _standard(cmd_frame, required=(("out", _TEXT),), numeric={"offset": int, "max_dim": int, "quality": int}),
     "export_thumbnails": _standard(cmd_thumbs, required=(("out", _TEXT),), numeric={"max_dim": int, "quality": int, "count": int, "start": int, "end": int}),
     "exec": _standard(cmd_exec, required=(("code", _TEXT),), numeric={"timeout": float}),

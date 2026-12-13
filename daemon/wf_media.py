@@ -123,7 +123,12 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
         tt, check_tracks = _append_tracks(entry.get("mediaType"), props, ti)
         track_key = (tt, ti)
         rec = entry.get("recordFrame")
-        eff_rec: Optional[float] = float(rec) if rec is not None else (plan_cursors.get(track_key, tl_end_default) if chain_from_end else None)
+        if rec is None and chain_from_end:
+            eff_rec: Optional[float] = plan_cursors.get(track_key, tl_end_default)
+        elif rec is not None:
+            eff_rec = float(rec)
+        else:
+            eff_rec = None
 
         if skip_existing_starts and eff_rec is not None and int(round(eff_rec)) in existing_starts.get(track_key, set()):
             skipped.append({"index": idx, "track": track_label(tt, ti), "recordFrame": eff_rec, "reason": "start_already_present"})
@@ -272,7 +277,7 @@ def op_batch_move_clips(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
             mp.MoveClips(mv.clips[i : i + chunk_size], target_folder)
 
         # MoveClips can silently skip items.
-        landed_ids = {str(u) for c in iter_values(safe(target_folder.GetClipList)) for u in (safe(c.GetUniqueId),) if u}
+        landed_ids = {str(u) for c in iter_values(safe(target_folder.GetClipList)) if (u := safe(c.GetUniqueId))}
         missing = sorted(mv.wanted_ids - landed_ids)
         row: Dict[str, Any] = {
             "targetFolder": mv.target_path,
@@ -381,7 +386,7 @@ def op_decompose_compound(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) 
             })
             continue
         linked_uids = (
-            [str(u) for lk in iter_values(safe(it.GetLinkedItems)) for u in (safe(lk.GetUniqueId),) if u]
+            [str(u) for lk in iter_values(safe(it.GetLinkedItems)) if (u := safe(lk.GetUniqueId))]
             if decompose_linked and not dry_run
             else []
         )

@@ -8,10 +8,10 @@ from media_pool import (
     MediaPoolIndex,
     clip_prop,
     clip_props,
-    image_sequence_exists,
     is_compound_clip,
     is_still_clip,
     is_virtual_clip,
+    media_path_exists,
 )
 from resolve_core import (
     get_project,
@@ -57,7 +57,7 @@ def _offline_path(props: Dict[str, Any], clip_type: Any, fpath: Any) -> Any:
         return None
     if not fpath:
         return ""
-    if isinstance(fpath, str) and not image_sequence_exists(fpath):
+    if isinstance(fpath, str) and not media_path_exists(fpath):
         return fpath
     return None
 
