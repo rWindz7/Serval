@@ -12,12 +12,16 @@ Architecture: zero-dependency Rust CLI (~2 ms startup) → Unix Domain Socket (m
 
 1. **Inspect & audit once**: grab current project/timeline/clips or run conform health check in ONE call:
    ```bash
-   serval doctor                       # check Resolve paths, scripting prefs, daemon, and live probe
+   serval doctor                       # Resolve paths, both scripting prefs (+ `warnings` for Network / Allow all), daemon, live probe
    serval inspect --window 30          # ±30s around playhead (always includes per-track `trackDetails`)
    serval inspect --all-clips --rich   # full un-truncated timeline + compositeMode/mpiType/linkedCount
    serval inspect --media --markers    # also include media pool bins and timeline markers
    serval audit                        # conform health check: offline/retime/reverse/mismatch/takes
    serval audit --history 20           # newest write-audit entries, current log then rotated .1–.5 archives (no daemon wakeup)
+   serval inspect --edit --tracks V1,A1 --range 01:00:00:00..01:00:10:00   # + src range, speed, fades, clip markers, flags (defaults omitted)
+   serval fusion                       # every Fusion comp: tools, pos, non-default inputs, links "Tool.Output", keyframes
+   serval grade --target V1:0          # node graph (tools, label, LUT, CDL) + active color management keys
+   serval jobs                         # async status: scene cuts, subtitles, transcription, quick export, smart reframe, renders
    ```
 2. **Dry-run first, then batch execute once**: always preview risky writes with `--dry-run` (zero mutations to Resolve), then run with `--snapshot` (duplicates timeline once before the batch; never auto-saves project):
    ```bash
@@ -46,13 +50,16 @@ Architecture: zero-dependency Rust CLI (~2 ms startup) → Unix Domain Socket (m
 - `{"track": "V1"}` — all items on V1
 - `{"id": "<uniqueId>"}` or `{"ids": [...]}` — exact unique ID(s)
 - `{"name": "A001"}` — exact or case-insensitive substring match
+- CLI `--target` (`frame`, `grade`, `fusion`) takes the same strings, or a JSON object: `--target '{"name": "Text+"}'`
 
 ## Built-in Batch Ops (`serval do`)
 
 - **Project / Nav**: `open_page` (`page`), `save_project`, `load_project` (`name`), `set_timeline` (`name`), `create_timeline` (`name`, `timecode?`), `duplicate_timeline` (`name`), `set_timecode` (`tc`), `import_timeline` (`path`, `timelineName?`, `importSourceClips?`, `sourceClipsPath?`, `sourceClipsFolders?: ["Master/..."]`, `setProjectSettings?`, `options?`)
 - **Media**: `import_media` (`paths`), `create_bin` (`name`, `under?`), `rename_bin` (`path`, `name` — 21.2.1 native `Folder.SetName`), `append_clips` (`clips: [{mediaName|name, mediaId|id, mediaPath, startFrame?, endFrame?, mediaType?, trackIndex?, recordFrame?}]`; a name matching several media pool items fails with `AMBIGUOUS_TARGET` — use `mediaId` or `mediaPath`)
-- **Edit (21.2.1 native)**: `add_track` (`trackType`, `subType?`), `delete_track`, `set_track_name` (`trackType`/`trackIndex`/`name` or batch `tracks: [...]`), `set_track_enabled` (`enabled` or `tracks`), `set_track_locked` (`locked` or `tracks`), `delete_clips` (`target`, `ripple?`), `delete_gaps`, `trim` (`target`, `start?`, `end?`, `duration?`, `leftOffset?`, `rightOffset?` — use `start`/`end`/`duration` for Text+, Fusion comps, generators, adjustment clips), `decompose_compound` (`target`, `decomposeLinked?`), `move` (`target`, `trackIndex?`, `startFrame?`), `move_items` (`target`, `trackIndex?`, `startFrame?`, `moveLinkedItems?` — group `Timeline.MoveItems` preserving cross-transitions, defaults `moveLinkedItems=false`), `set_speed` (`target`, `percentage`, `pitchCorrection?`, `ripple?`), `set_fades` (`target`, `fadeIn?`, `fadeOut?`), `add_transition` (`target`, `type?`, `category?`, `position?`, `alignment?`, `duration?`), `add_effect` (`target`, `category`, `id`), `set_properties` (`target`, `properties`), `set_enabled`, `set_clip_color` (`target`+`color` or batch `mapping: {clipId: color}`; automatically skips unsupported generators and reports `skippedGenerators`), `rename`, `add_marker`, `delete_marker`, `ripple_silence`, `normalize_audio`, `insert_title`, `insert_fusion_title`, `insert_generator`, `detect_scene_cuts`, `create_subtitles`
-- **Color (21.2 native)**: `set_lut` (`target`, `node`, `path`), `set_cdl` (`target`, `node`, `cdl`), `apply_drx` (`target`, `path`, `gradeMode?`), `apply_auto_color` (`target` — auto-protected by `PageGuard` switching to `color` and restoring original page), `set_node_enabled`, `set_node_label`, `reset_grades`, `validate_dctl` (`source`). Any op also accepts optional `"requirePage"` for automatic page switching/restoration, and common aliases (`nodeIndex`, `effectId`, `fade_in`/`fade_out`, top-level CDL keys) are auto-repaired and reported in `repairedParams`.
+- **Edit (21.2.1 native)**: `add_track` (`trackType`, `subType?`), `delete_track`, `set_track_name` (`trackType`/`trackIndex`/`name` or batch `tracks: [...]`), `set_track_enabled` (`enabled` or `tracks`), `set_track_locked` (`locked` or `tracks`), `delete_clips` (`target`, `ripple?`), `delete_gaps`, `trim` (`target`, `start?`, `end?`, `duration?`, `leftOffset?`, `rightOffset?` — use `start`/`end`/`duration` for Text+, Fusion comps, generators, adjustment clips), `decompose_compound` (`target`, `decomposeLinked?`), `move` (`target`, `trackIndex?`, `startFrame?`), `move_items` (`target`, `trackIndex?`, `startFrame?`, `moveLinkedItems?` — group `Timeline.MoveItems` preserving cross-transitions, defaults `moveLinkedItems=false`), `set_speed` (`target`, `percentage`, `pitchCorrection?`, `ripple?`), `set_fades` (`target`, `fadeIn?`, `fadeOut?`), `add_transition` (`target`, `type?`, `category?`, `position?`, `alignment?`, `duration?`), `add_effect` (`target`, `category`, `id`), `set_properties` (`target`, `properties`), `set_enabled`, `set_clip_color` (`target`+`color` or batch `mapping: {clipId: color}`; automatically skips unsupported generators and reports `skippedGenerators`), `rename`, `add_marker`, `delete_marker`, `ripple_silence`, `normalize_audio`, `insert_title`, `insert_fusion_title`, `insert_generator`
+- **Fusion**: `fusion_set_inputs` (`target`, `comp?`, `tool`, `inputs: {id: value}`, `time?`), `fusion_add_tool` (`target`, `comp?`, `id`, `name?`, `pos?: [x, y]`, `inputs?`), `fusion_delete_tool` (`target`, `comp?`, `tool`), `fusion_connect` (`target`, `comp?`, `from: "Tool"|"Tool.Output"`, `to: "Tool.Input"`), `add_fusion_comp` (`target`), `import_fusion_comp` (`target`, `path`), `export_fusion_comp` (`target` = one item, `path`, `comp?`), `load_fusion_comp` / `delete_fusion_comp` (`target`, `comp`), `rename_fusion_comp` (`target`, `comp`, `name`), `insert_fusion_composition`, `insert_fusion_generator` (`name`), `create_fusion_clip` (`target`). `comp` is a name or 1-based index (default 1). Input values: `[x, y]` for points; every value is read back at `time` (default: the comp's render start). Graph edits are one undo step named `Serval`. Per-item `reason`: `no_fusion_comp`, `tool_not_found`, `input_mismatch` (+ `mismatches`), `output_not_found`, `connect_failed`, `add_tool_failed`.
+- **AI / async jobs** (return once started; poll `serval jobs`): `detect_scene_cuts`, `create_subtitles` (`options?`), `transcribe` (`target` or `media: [name | {mediaId|mediaName|mediaPath}]`, `speakerDetection?`), `clear_transcription`, `quick_export` (`preset` checked against `GetQuickExportRenderPresets`, `targetDir?`, `customName?` — renders the current timeline), `install_extras` (`name`, `confirmDownload: true` required; packages can be several GB; `serval extras` lists them)
+- **Color (21.2 native)**: `set_lut` (`target`, `node`, `path`), `set_cdl` (`target`, `node`, `cdl`), `apply_drx` (`target`, `path`, `gradeMode?`), `apply_auto_color` (`target` — auto-protected by `PageGuard` switching to `color` and restoring original page), `set_node_enabled`, `set_node_label`, `reset_grades`, `validate_dctl` (`source`), `write_lut_file` (`name`, `content` → `<LUT root>/Serval/<name>`; `.cube .3dl .lut .dat .olut .dctl`; `.dctl` must pass `ValidateDCTL`; returns `path` for `set_lut`), `delete_lut_file` (`name`), `refresh_luts`. `serval luts [--kind lut|dctl]` lists `set_lut` paths. Any op also accepts optional `"requirePage"` for automatic page switching/restoration, and common aliases (`nodeIndex`, `effectId`, `fade_in`/`fade_out`, top-level CDL keys) are auto-repaired and reported in `repairedParams`.
 - **Conform / Replace / Roundtrip (guarded, `--dry-run` safe)**:
   - `conform_audit` (`timeline?`) — offline, retimed, reversed, resolution/FPS mismatch, active takes, compounds
   - `add_take_conform` (`mappings: [{target|clipId|clipName, newMediaId|newMediaName|newMediaPath, startFrame?, endFrame?}]`, `unlinkAudio?`, `selectNewTake?`, `skipIfMatched?`, `restoreStillRange?`, `limit?`, `colorAfter?`) — skips transitions, unlinks full audio group `[clip]+GetLinkedItems()`, protects stills (localized `"Still"`/`"静帧"`) and auto-restores `[start, end]` via 21.2.1 `SetStart`/`SetEnd` if clamped, checks transition count delta
@@ -72,14 +79,17 @@ Architecture: zero-dependency Rust CLI (~2 ms startup) → Unix Domain Socket (m
 # 21.2 native ExportFrame (works on ANY page, supports ROI & max-dim)
 serval frame --out /tmp/preview.jpg --max-dim 1280 --quality 85
 serval frame --out /tmp/crop.jpg --tc 01:00:05:00 --roi 0.25,0.25,0.5,0.5 --max-dim 1024
+serval frame --out /tmp/item.jpg --target V1:0 --tc 01:00:05:00   # playhead/--tc converted to the item offset; --offset is item-relative
+serval frame --out /tmp/src.jpg --source clip --clip A001_RAW.mov --offset 48   # ungraded media pool frame (--source photo: album item)
 
-# Labelled thumbnail contact sheet
+# Labelled thumbnail contact sheet: explicit frames, or N evenly spaced (max 48)
 serval thumbs --out /tmp/sheet.jpg --frames 0,24,48,72 --max-dim 1920
+serval thumbs --out /tmp/even.jpg --count 12 --start 0 --end 2400
 
 # Frame-by-frame visual verification between two timelines (PSNR / bit-exact; restores active timeline)
 serval diff --a "EP01_v01" --b "EP01_v02" --frames 150,640,800,2200,8481,9150
 
-# Zero-cold-start persistent Python (for Fusion graphs / custom logic)
+# Zero-cold-start persistent Python (custom logic; prefer `serval fusion` + Fusion ops for comps)
 serval exec --stdin <<'EOF'
 comp = timeline.GetCurrentVideoItem().GetFusionCompByIndex(1)
 result = list(comp.GetToolList().keys()) if comp else None
@@ -88,6 +98,11 @@ EOF
 # Pure-Rust local Resolve 21.2 API search (~4–5 ms, no Python/Resolve)
 serval api AddTransition
 serval api --class TimelineItem
+serval api --doc readme --section "Network and Headless"   # Developer docs: readme | dctl | fusion-ref (no --section = outline)
+serval api --changelog --since 21.2                         # scripting API changes, newest first
+
+# Start Resolve if it is not running and wait for the connection (never starts a second copy)
+serval launch --timeout 60
 ```
 
 ## Resolve 21.2.1 Editorial Rules (Proven Live)
@@ -97,11 +112,18 @@ serval api --class TimelineItem
 - **Stage into empty tracks when reorganizing**: add fresh tracks above existing tracks, move components into empty targets (zero collision), verify old tracks are empty, then delete old tracks bottom-to-top.
 - **Protect Fairlight track FX & mono/stereo subtypes**: inspect `trackDetails` first — never move audio off tracks with Fairlight inserts (e.g. `Reverb`, BGM fader tracks) or across incompatible `subType`s.
 - **Generators ignore `SetClipColor`**: Solid Color and Text generators do not persist custom clip colors in Resolve; `set_clip_color` skips them and reports `skippedGenerators`.
+- **Fusion `Text+` extended past 125 frames (`SetEnd`)**: extending a `Text+` clip leaves `COMPN_CurrentTime=125.0`, causing `tool.SetInput(k, v)` without an explicit time argument to silently no-op. Always set `comp.CurrentTime = 0` and pass explicit time `0` (`tool.SetInput(k, v, 0)`); `fusion_set_inputs` does this and reads each value back. If `Text+` renders invisible despite a valid `DataWindow`, check whether `Bypass Color and Fusion Effects` (`Shift+D`) is enabled.
+- **`ImportFusionComp` replaces, it does not add**: on 21.2.1 it overwrites the item's currently loaded comp and the comp count stays the same. To import into a new comp: `add_fusion_comp`, `load_fusion_comp` the new name, then `import_fusion_comp`.
+- **`create_fusion_clip` swallows edge transitions**: a transition between the wrapped clip and its neighbour disappears. If Resolve returns a clip whose length differs from the source span, the op fails with `durationMismatch`; check the timeline before continuing.
+- **Unknown method names return `None`**: Resolve objects return `None` for any attribute they lack (`hasattr` is always true), so a typo fails later as `'NoneType' object is not callable`. Serval ops raise `UNSUPPORTED_API` with `details.class` and `details.method`; in `exec`, check names with `serval api <Name>` first.
+- **Prefer canonical getters in `exec`**: `GetSettings()`, `GetProperties()`, `GetClipProperty()` without a key, `GetCurrentProjectLibrary()`. Single-key getters and the Database APIs are deprecated (`serval api --changelog`).
+- **AI jobs are async**: `detect_scene_cuts`, `create_subtitles`, `transcribe` and `quick_export` return when the job starts; poll `serval jobs`. Whether `quick_export` blocks until the render ends is unverified.
+- **Render queue warning (unverified)**: Blackmagic's own MCP notes say `AddRenderJob()` can crash Resolve when called from a script. `add_render_job` and `batch_render_ranges` use it, so save your work in Resolve before queueing jobs.
 
 ## Results & Errors
 
 - **Per-item failures**: in every op result, `failed` and `skipped` are lists of entries carrying `error` or `reason`; their full sizes are `failedCount` and `skippedCount` (per-clip ops list at most 50 failed entries). The `serval do` envelope's own `failed` is the number of failed ops in the batch.
-- **Errors** are `{code, message, fix, retryable}`. `CONNECTION_LOST` means Resolve stopped answering mid-command, including while enumerating tracks, clips, the media pool, or switching pages: read-only commands retry once; writes report `failedOpIndex` and `partialResults` and must not be replayed blindly. `UNKNOWN_COMMAND` is returned without contacting Resolve; `INVALID_JSON` only for unparseable requests; `INTERNAL_ERROR` for an unexpected daemon failure.
+- **Errors** are `{code, message, fix, retryable}`. `CONNECTION_LOST` means Resolve stopped answering mid-command, including while enumerating tracks, clips, the media pool, or switching pages: read-only commands retry once; writes report `failedOpIndex` and `partialResults` and must not be replayed blindly. `UNSUPPORTED_API` means the Resolve object has no such method. `UNKNOWN_COMMAND` is returned without contacting Resolve; `INVALID_JSON` only for unparseable requests; `INTERNAL_ERROR` for an unexpected daemon failure.
 - **Dry run**: use `dryRun` on an op (`dry_run` is an alias); giving both with different values fails with `INVALID_PARAMS`.
 
 ## Daemon Management

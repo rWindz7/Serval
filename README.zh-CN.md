@@ -19,11 +19,11 @@ DaVinci Resolve Studio 21.2+
 
 ## 能做什么
 
-- **一次调用读完整个工作区。** `serval inspect` 返回项目、当前时间线、每条轨道的元数据和片段。`serval audit` 返回只读的 conform 体检报告，包括离线素材、变速和倒放片段、分辨率和帧率不一致、启用中的 take，以及复合片段。
-- **一次调用跑完一批编辑。** `serval do` 接收一个 JSON 操作列表，一次往返全部执行。它支持 65 种操作，覆盖修剪、变速、淡入淡出、转场、CDL 调色、标记、渲染任务和基于 take 的 conform。
+- **一次调用读完整个工作区。** `serval inspect` 返回项目、当前时间线、每条轨道的元数据和片段。`serval audit` 返回只读的 conform 体检报告，包括离线素材、变速和倒放片段、分辨率和帧率不一致、启用中的 take，以及复合片段。`serval fusion`、`serval grade` 和 `serval jobs` 分别读取 Fusion 合成、带当前色彩管理设置的节点图，以及 AI 任务和渲染任务的状态。
+- **一次调用跑完一批编辑。** `serval do` 接收一个 JSON 操作列表，一次往返全部执行。它支持 85 种操作，覆盖修剪、变速、淡入淡出、转场、CDL 调色、标记、渲染任务、基于 take 的 conform、Fusion 合成编辑、LUT 文件和 Resolve 的 AI 任务。
 - **每次写入都能先预览、先备份。** `--dry-run` 只报告会改什么，不向 Resolve 写入任何东西。`--snapshot` 先复制一份时间线。Serval 从不自行调用 `SaveProject()`。
 - **agent 能看到结果。** `serval frame` 和 `serval thumbs` 用 Resolve 原生的 `ExportFrame` 和 `ExportThumbnails` 导出单帧或带标注的缩略图拼板，在任何页面都能用。`serval diff` 用 PSNR 逐帧比较两条时间线。
-- **不开 Resolve 也能查 API。** `serval api` 用 Rust 搜索本地的 `DaVinciResolveScript.pyi` 和 `FusionTools.md`，约 6 ms。
+- **不开 Resolve 也能查 API。** `serval api` 用 Rust 搜索本地的 `DaVinciResolveScript.pyi` 和 `FusionTools.md`，约 6 ms。`serval api --doc` 和 `--changelog` 读取本地 Developer 目录里的 README、DCTL 与 Fusion 工具参考，以及脚本 API 更新日志。
 - **agent 能据此行动的错误信息。** 错误以 `{code, message, fix, retryable}` 返回。写错操作名时会给出最接近的几个名字。每次实际执行的 `serval do` 都会在本地 JSONL 审计日志里记一条，`serval audit --history` 可以读回。
 
 ## 为什么用 CLI 而不是 MCP server
@@ -93,6 +93,10 @@ Intel Core i9-14900K，DaVinci Resolve Studio 21.2.1.7，本地项目库，2026-
 | `MoveClips` 大批量移动时可能漏掉片段。 | `batch_move_clips` 每次最多移动 60 个片段，并逐个读回片段所在的文件夹。 |
 | `SetRenderSettings` 收到 `ReplaceExistingFilesInPlace` 时会返回 `False`，`MarkOut` 是闭区间。 | Serval 去掉这个键并给出警告，`MarkOut` 设为 `endFrame - 1`。 |
 | 有些操作（比如 `ApplyAutoColor`）不在调色页面时不起作用。 | Serval 切到操作需要的页面，完成后切回原页面。 |
+| Resolve 的脚本对象遇到不存在的方法名时返回 `None`，拼错的方法名要到调用时才报 `'NoneType' object is not callable`。 | 操作返回 `UNSUPPORTED_API`，并写明类名和方法名。`serval exec` 会附上提示，建议用 `serval api` 核对。 |
+| Text+ 延长后，不带时间参数的 `SetInput` 不起作用，因为合成的当前时间已经超出范围。 | `fusion_set_inputs` 总是传入合成的渲染起点（或你给的 `time`），并逐个读回检查。 |
+| `ImportFusionComp` 会替换当前加载的合成，而不是新增一个，与 API stub 的说明不符。 | `import_fusion_comp` 返回导入后的合成列表和 `added: false`。先加载要被替换的合成。 |
+| 在新启动的进程里，Fusion 桥接层还不能构建有序的 Lua 表，此时 `CopySettings` 读不到任何工具。 | Serval 在每次读取 Fusion 之前准备好桥接层。 |
 | 连接断开后重试写操作，可能把同一次写入执行两遍。 | 守护进程只对只读命令和 `--dry-run` 命令重连并重试一次。写操作失败时返回错误，提示先运行 `serval inspect` 再决定是否重试。 |
 
 ## 环境要求与平台
@@ -156,7 +160,7 @@ serval doctor
 serval status
 ```
 
-`serval doctor` 检查 Resolve 路径、脚本偏好设置、守护进程和实际连接。`serval status` 会在守护进程没运行时启动它。
+`serval doctor` 检查 Resolve 路径、两项脚本偏好设置（External scripting 和 Automatic scripted actions）、守护进程和实际连接。能用但会放宽安全性的设置（Network 脚本模式、Allow all）列在 `warnings` 里。`serval status` 会在守护进程没运行时启动它。`serval launch` 会在 Resolve 没运行时启动它，并等到 Serval 连上。
 
 ## 示例
 
@@ -167,6 +171,9 @@ serval inspect --window 30          # 播放头前后 30 秒内的片段
 serval inspect --all-clips --rich   # 全部片段，含合成模式和链接数
 serval audit                        # 只读的 conform 体检报告
 serval audit --history 20           # 最新的 20 条审计日志
+serval inspect --edit --tracks V1,A1 --range 01:00:00:00..01:00:10:00   # 源范围、速度、淡入淡出、片段标记
+serval grade --target V1:0          # 节点图和色彩管理
+serval jobs                         # 场景检测、转写、快速导出、渲染队列
 ```
 
 先备份时间线，再一次完成剪辑和调色：
@@ -206,8 +213,24 @@ EOF
 ```bash
 serval frame --out /tmp/preview.jpg --offset 24 --max-dim 1280 --quality 85
 serval frame --out /tmp/crop.jpg --tc 01:00:05:00 --roi 0.25,0.25,0.5,0.5 --max-dim 800
+serval frame --out /tmp/item.jpg --target V1:0 --tc 01:00:05:00     # 从单个片段导出，加 --source clip 导出未调色的素材帧
 serval thumbs --out /tmp/sheet.jpg --frames 0,36,72,120 --max-dim 1920
+serval thumbs --out /tmp/even.jpg --count 12
 serval diff --a v01 --b v02 --frames 150,640,800
+```
+
+读取和编辑 Fusion 合成：
+
+```bash
+serval fusion --target '{"name": "Text+"}'
+serval do --stdin <<'EOF'
+[
+	{"op": "fusion_set_inputs", "target": {"name": "Text+"}, "tool": "Template", "inputs": {"StyledText": "Hello", "Center": [0.5, 0.2]}},
+	{"op": "fusion_add_tool", "target": {"name": "Text+"}, "id": "Blur", "name": "Soften", "inputs": {"XBlurSize": 3}},
+	{"op": "fusion_connect", "target": {"name": "Text+"}, "from": "Template", "to": "Soften.Input"},
+	{"op": "fusion_connect", "target": {"name": "Text+"}, "from": "Soften", "to": "MediaOut1.Input"}
+]
+EOF
 ```
 
 在常驻解释器里运行 Python，`resolve` 和 `project` 已经定义好：
@@ -228,7 +251,8 @@ serval daemon status    # 也可以是 start、stop、restart、log
 | :--- | :--- |
 | `SERVAL_PYTHON` | 守护进程使用的 Python 解释器，默认是 Resolve 自带的 `ResolvePython`。 |
 | `SERVAL_DAEMON` | `daemon/serval_daemon.py` 的路径。 |
-| `SERVAL_API_DIR` | 存放 `DaVinciResolveScript.pyi` 和 `FusionTools.md` 的目录。 |
+| `SERVAL_API_DIR` | 存放 `DaVinciResolveScript.pyi`、`FusionTools.md`，以及 `api --doc` 和 `--changelog` 所读文件的目录。 |
+| `SERVAL_LUT_DIR` | Resolve 的 LUT 目录，供 `serval luts` 和 LUT 文件操作使用。 |
 | `SERVAL_SOCKET`、`SERVAL_PID`、`SERVAL_LOG` | 守护进程的 socket（Windows 上是端点文件）、PID 文件和日志文件。 |
 | `SERVAL_AUDIT_LOG` | JSONL 审计日志路径。默认是 `~/.local/state/serval/audit.jsonl`，Windows 上是 `%LOCALAPPDATA%\serval\audit.jsonl`。设为 `off` 可关闭日志。 |
 | `RESOLVE_SCRIPT_LIB` | Resolve 的 `fusionscript.so` 或 `fusionscript.dll` 路径。 |
