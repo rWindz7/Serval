@@ -27,7 +27,7 @@ class Op(NamedTuple):
     run: Callable[..., Any]
     aliases: Tuple[Tuple[str, str], ...] = ()
     repair: Optional[Callable[[Dict[str, Any], List[str]], None]] = None
-    uses_preview_timeline: bool = False
+    preview_context: Tuple[str, ...] = ()
 
 
 def _repair_op_spec(entry: Op, raw_spec: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
@@ -170,7 +170,7 @@ def _check_track_batch(value: Tuple[str, Any]) -> Callable[[str, Dict[str, Any]]
     return check
 
 
-def run_op(resolve: Any, spec: Dict[str, Any], *, dry_run: bool = False, preview_timeline: Any = None) -> Any:
+def run_op(resolve: Any, spec: Dict[str, Any], *, dry_run: bool = False, **preview_context: Any) -> Any:
     op = spec.get("op")
     if not isinstance(op, str) or not op:
         raise ServalError(
@@ -186,10 +186,8 @@ def run_op(resolve: Any, spec: Dict[str, Any], *, dry_run: bool = False, preview
     eff_dry = bool(dry_run or spec.get("dryRun", False))
     explicit_page = spec.get("requirePage")
     with page_guard(resolve, explicit_page if not eff_dry else None) as page_switched:
-        if entry.uses_preview_timeline:
-            res = entry.run(resolve, spec, dry_run=eff_dry, preview_timeline=preview_timeline)
-        else:
-            res = entry.run(resolve, spec, dry_run=eff_dry)
+        context = {k: preview_context[k] for k in entry.preview_context if k in preview_context}
+        res = entry.run(resolve, spec, dry_run=eff_dry, **context)
     if isinstance(res, dict):
         if repairs:
             res["repairedParams"] = repairs
@@ -226,9 +224,21 @@ def _target_preview(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     return _preview_items(spec["op"], items)
 
 
-def _single_target_preview(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-    items = fusion_ops.require_single_target(resolve, spec)
-    return _preview_items(spec["op"], items if spec.get("target") is not None else None)
+def _comp_preview(single_target: bool = False) -> Callable[..., Dict[str, Any]]:
+    def preview(resolve: Any, spec: Dict[str, Any], *, comps_unsettled: bool = False) -> Dict[str, Any]:
+        if single_target:
+            items = fusion_ops.require_single_target(resolve, spec)
+        else:
+            items = resolve_target_items(get_timeline(resolve, spec.get("timeline")), spec.get("target"))
+        out = _preview_items(spec["op"], items if spec.get("target") is not None else None)
+        failed = fusion_ops.comp_ref_failures(items, spec.get("comp"))
+        if failed and comps_unsettled:
+            out["compDependsOnEarlierOp"] = True
+        elif failed:
+            out.update(ok=False, wouldExecute=False, failedCount=len(failed), failed=failed[:50])
+        return out
+
+    return preview
 
 
 def _standard(
@@ -240,22 +250,27 @@ def _standard(
     numeric: Optional[Dict[str, Callable[[Any], Any]]] = None,
     check: Optional[Callable[[str, Dict[str, Any]], None]] = None,
     preview: Callable[..., Any] = _target_preview,
-    uses_preview_timeline: bool = False,
+    preview_context: Tuple[str, ...] = (),
 ) -> Op:
-    def run(resolve: Any, spec: Dict[str, Any], *, dry_run: bool, preview_timeline: Any = None) -> Any:
+    def run(resolve: Any, spec: Dict[str, Any], *, dry_run: bool, **context: Any) -> Any:
         op = spec["op"]
         _check_required(op, spec, required)
         if check:
             check(op, spec)
         _check_numeric(spec, numeric or {})
         if dry_run:
-            return preview(resolve, spec, preview_timeline=preview_timeline) if uses_preview_timeline else preview(resolve, spec)
+            return preview(resolve, spec, **context)
         return fn(resolve, spec)
 
-    return Op(run, aliases, repair, uses_preview_timeline)
+    return Op(run, aliases, repair, preview_context)
+
+
+def _comp_op(fn: Callable[[Any, Dict[str, Any]], Any], *, single_target: bool = False, **kwargs: Any) -> Op:
+    return _standard(fn, preview=_comp_preview(single_target), preview_context=("comps_unsettled",), **kwargs)
 
 
 _NAME = (("name", _TEXT),)
+_TIMELINE_CONTEXT = ("preview_timeline",)
 _PATH = (("path", _TEXT),)
 _NODE_ALIASES = (("nodeIndex", "node"), ("NodeIndex", "node"))
 _FRAME_ALIASES = (("frameId", "frame"),)
@@ -341,26 +356,26 @@ OPS: Dict[str, Op] = {
     "create_fusion_clip": _standard(fusion_ops.op_create_fusion_clip),
     "add_fusion_comp": _standard(fusion_ops.op_add_fusion_comp),
     "import_fusion_comp": _standard(fusion_ops.op_import_fusion_comp, required=_PATH, check=fusion_ops.check_import_file),
-    "export_fusion_comp": _standard(fusion_ops.op_export_fusion_comp, required=_PATH, preview=_single_target_preview),
-    "load_fusion_comp": _standard(fusion_ops.comp_name_op("LoadFusionCompByName", "load_failed"), required=_COMP),
-    "rename_fusion_comp": _standard(
+    "export_fusion_comp": _comp_op(fusion_ops.op_export_fusion_comp, single_target=True, required=_PATH),
+    "load_fusion_comp": _comp_op(fusion_ops.comp_name_op("LoadFusionCompByName", "load_failed"), required=_COMP),
+    "rename_fusion_comp": _comp_op(
         fusion_ops.comp_name_op("RenameFusionCompByName", "rename_failed", lambda spec: (str(spec["name"]),)),
         required=_COMP + _NAME,
     ),
-    "delete_fusion_comp": _standard(fusion_ops.comp_name_op("DeleteFusionCompByName", "delete_failed"), required=_COMP),
-    "fusion_set_inputs": _standard(
+    "delete_fusion_comp": _comp_op(fusion_ops.comp_name_op("DeleteFusionCompByName", "delete_failed"), required=_COMP),
+    "fusion_set_inputs": _comp_op(
         fusion_ops.op_fusion_set_inputs,
         required=(("tool", _TEXT), ("inputs", dict)),
         numeric=_FUSION_TIME,
     ),
-    "fusion_add_tool": _standard(
+    "fusion_add_tool": _comp_op(
         fusion_ops.op_fusion_add_tool,
         required=(("id", _TEXT),),
         check=fusion_ops.check_add_tool,
         numeric=_FUSION_TIME,
     ),
-    "fusion_delete_tool": _standard(fusion_ops.op_fusion_delete_tool, required=(("tool", _TEXT),)),
-    "fusion_connect": _standard(fusion_ops.op_fusion_connect, required=(("from", _TEXT), ("to", _TEXT)), check=fusion_ops.check_connect),
+    "fusion_delete_tool": _comp_op(fusion_ops.op_fusion_delete_tool, required=(("tool", _TEXT),)),
+    "fusion_connect": _comp_op(fusion_ops.op_fusion_connect, required=(("from", _TEXT), ("to", _TEXT)), check=fusion_ops.check_connect),
     "detect_scene_cuts": _standard(jobs.op_detect_scene_cuts),
     "create_subtitles": _standard(jobs.op_create_subtitles),
     "transcribe": _standard(jobs.op_transcribe, check=jobs.check_transcribe, preview=_preview_with(jobs.media_items)),
@@ -374,7 +389,7 @@ OPS: Dict[str, Op] = {
         jobs.op_quick_export,
         required=(("preset", _TEXT),),
         preview=jobs.preview_quick_export,
-        uses_preview_timeline=True,
+        preview_context=_TIMELINE_CONTEXT,
     ),
     "set_lut": _standard(
         item_ops.items_op("SetLUT", lambda spec: (int(spec.get("node", 1)), spec["path"]), node_graph=True),
@@ -429,7 +444,7 @@ OPS: Dict[str, Op] = {
         read_cmds.cmd_thumbs,
         required=(("out", _TEXT),),
         preview=partial(read_cmds.cmd_thumbs, dry_run=True),
-        uses_preview_timeline=True,
+        preview_context=_TIMELINE_CONTEXT,
         numeric={"max_dim": int, "quality": int},
     ),
     "exec": _standard(cmd_exec, required=(("code", _TEXT),), numeric={"timeout": float}),

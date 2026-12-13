@@ -146,6 +146,10 @@ def _comp_ref(item: Any, ref: Any) -> Tuple[int, str, Any]:
     return idx, names[idx - 1], comp
 
 
+def comp_ref_failures(items: List[Any], ref: Any) -> List[Dict[str, Any]]:
+    return _apply_items(items, lambda item: {"comp": _comp_ref(item, ref)[1]})["failed"]
+
+
 def cmd_fusion(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     tl = get_timeline(resolve, args.get("timeline"))
     if args.get("target") is not None:
@@ -182,6 +186,10 @@ def _per_item(
 ) -> Dict[str, Any]:
     if items is None:
         items = resolve_target_items(get_timeline(resolve, spec.get("timeline")), spec.get("target"))
+    return _apply_items(items, fn)
+
+
+def _apply_items(items: List[Any], fn: Callable[[Any], Dict[str, Any]]) -> Dict[str, Any]:
     results: List[Dict[str, Any]] = []
     failed: List[Dict[str, Any]] = []
     for item in items:

@@ -232,3 +232,33 @@ def test_fusion_comp_numeric_name_ambiguity():
         s.op({"op": "add_fusion_comp", "target": "V3:0"})
         read_idx = s.data("fusion", "--target", "V3:0", "--comp", "2")["items"][0]["comps"]
         assert len(read_idx) == 1 and read_idx[0]["index"] == 2 and read_idx[0]["name"] == "Composition 2", read_idx
+
+
+def test_fusion_comp_preview_checks_comp_exists():
+    with Serval() as s:
+        comp_file = s.write("test.comp", "{}")
+        dry = s.do([
+            {"op": "load_fusion_comp", "target": "V3:0", "comp": "Typo"},
+            {"op": "import_fusion_comp", "target": "V3:0", "path": comp_file},
+        ], "--dry-run")["data"]
+        assert dry["failed"] == 1 and dry["executed"] == 1, dry
+        r0 = dry["results"][0]
+        assert r0["ok"] is False and r0["result"]["failed"] == [{"id": "v3-50p", "name": "A003_50P_PROXY.mov", "reason": "no_fusion_comp", "comp": "Typo"}], r0
+
+        assert s.op({"op": "load_fusion_comp", "target": "V3:0", "comp": "Composition 1"}, "--dry-run")["wouldAffectCount"] == 1
+        part = s.op({"op": "load_fusion_comp", "target": {"ids": ["v3-50p", "v1-0"]}, "comp": 1}, "--dry-run", expect_ok=False)
+        assert [f["id"] for f in part["failed"]] == ["v1-0"] and part["wouldAffectCount"] == 2, part
+        for spec in (
+            {"op": "export_fusion_comp", "target": "V1:1", "path": s.path("none.comp")},
+            {"op": "fusion_set_inputs", "target": "V1:0", "tool": "Template", "inputs": {"Size": 0.1}},
+            {"op": "delete_fusion_comp", "target": "V3:0", "comp": "Lower Third"},
+        ):
+            res = s.op(spec, "--dry-run", expect_ok=False)
+            assert res["failed"][0]["reason"] == "no_fusion_comp", (spec, res)
+
+        chained = s.do([
+            {"op": "add_fusion_comp", "target": "V1:0"},
+            {"op": "fusion_add_tool", "target": "V1:0", "id": "Blur"},
+        ], "--dry-run")["data"]
+        assert chained["failed"] == 0 and chained["results"][1]["result"]["compDependsOnEarlierOp"] is True, chained
+        assert s.exec("result = timeline.GetItemListInTrack('video', 1)[0].GetFusionCompNameList()") == []

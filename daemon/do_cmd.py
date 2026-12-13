@@ -102,6 +102,15 @@ def _next_preview_timeline(current: Any, spec: Dict[str, Any]) -> Any:
     return current
 
 
+_COMP_CHANGING_OPS = frozenset({
+    "add_fusion_comp", "import_fusion_comp", "rename_fusion_comp", "delete_fusion_comp", "create_fusion_clip", "exec", "load_project",
+})
+
+
+def _changes_comps(spec: Dict[str, Any]) -> bool:
+    return not spec.get("dryRun", spec.get("dry_run", False)) and spec.get("op") in _COMP_CHANGING_OPS
+
+
 def cmd_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     with lut_dir_context(args["lutDir"]) if "lutDir" in args else contextlib.nullcontext():
         return _run_do(resolve, args)
@@ -153,16 +162,20 @@ def _run_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
             raise
 
     preview_tl: Any = None
+    comps_unsettled = False
     for idx, spec in enumerate(ops):
         t0 = time.perf_counter()
         try:
             obj_spec = require_object(spec, f"Operation #{idx}")
-            res = run_op(resolve, obj_spec, dry_run=dry_run, preview_timeline=preview_tl if dry_run else None)
+            context = {"preview_timeline": preview_tl, "comps_unsettled": comps_unsettled} if dry_run else {}
+            res = run_op(resolve, obj_spec, dry_run=dry_run, **context)
             step_ok = not (isinstance(res, dict) and res.get("ok") is False)
             if not step_ok:
                 failed += 1
             elif dry_run:
-                preview_tl = _next_preview_timeline(preview_tl, obj_spec)
+                next_tl = _next_preview_timeline(preview_tl, obj_spec)
+                comps_unsettled = comps_unsettled or next_tl is not preview_tl or _changes_comps(obj_spec)
+                preview_tl = next_tl
             results.append({
                 "index": idx,
                 "op": spec.get("op"),
