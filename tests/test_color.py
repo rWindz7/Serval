@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import sys
-import tempfile
 
 from serval_harness import Serval
 
@@ -112,51 +111,51 @@ def _lut_tree(root):
 
 
 def test_luts_listing_and_lut_file_ops():
-    with tempfile.TemporaryDirectory(prefix="serval-lut-") as lut_dir:
-        with Serval(SERVAL_LUT_DIR=os.path.join(lut_dir, "LUT")) as s:
-            root = _lut_tree(os.path.join(lut_dir, "LUT"))
-            listed = s.data("luts")
-            assert listed["root"] == root and [f["path"] for f in listed["files"]] == ["b.dctl", "Film/a.cube", "Film/c.3dl"], listed
-            assert s.data("luts", "--kind", "dctl")["files"] == [{"path": "b.dctl", "kind": "dctl"}]
-            s.err("INVALID_PARAMS", "luts", "--kind", "icc")
+    with Serval() as s:
+        root = _lut_tree(s.path("LUT"))
+        s.env["SERVAL_LUT_DIR"] = root
+        listed = s.data("luts")
+        assert listed["root"] == root and [f["path"] for f in listed["files"]] == ["b.dctl", "Film/a.cube", "Film/c.3dl"], listed
+        assert s.data("luts", "--kind", "dctl")["files"] == [{"path": "b.dctl", "kind": "dctl"}]
+        s.err("INVALID_PARAMS", "luts", "--kind", "icc")
 
-            cube = "LUT_3D_SIZE 2\n0 0 0\n1 1 1\n"
-            preview = s.op({"op": "write_lut_file", "name": "show/look.cube", "content": cube}, "--dry-run")
-            assert preview["path"] == "Serval/show/look.cube" and preview["exists"] is False
-            assert not os.path.exists(os.path.join(root, "Serval"))
-            wrote = s.op({"op": "write_lut_file", "name": "show/look.cube", "content": cube})
-            assert wrote == {"ok": True, "path": "Serval/show/look.cube", "replaced": False, "refreshed": True}, wrote
-            assert s.read(os.path.join(root, "Serval", "show", "look.cube")) == cube
-            assert s.op({"op": "write_lut_file", "name": "show/look.cube", "content": cube})["replaced"] is True
-            assert s.op({"op": "write_lut_file", "name": "fx.dctl", "content": "DEFINE_DCTL"})["path"] == "Serval/fx.dctl"
-            bad_dctl = s.fails({"op": "write_lut_file", "name": "bad.dctl", "content": "nope"}, "INVALID_PARAMS")
-            assert "syntax error" in bad_dctl["error"] and not os.path.exists(os.path.join(root, "Serval", "bad.dctl"))
+        cube = "LUT_3D_SIZE 2\n0 0 0\n1 1 1\n"
+        preview = s.op({"op": "write_lut_file", "name": "show/look.cube", "content": cube}, "--dry-run")
+        assert preview["path"] == "Serval/show/look.cube" and preview["exists"] is False
+        assert not os.path.exists(os.path.join(root, "Serval"))
+        wrote = s.op({"op": "write_lut_file", "name": "show/look.cube", "content": cube})
+        assert wrote == {"ok": True, "path": "Serval/show/look.cube", "replaced": False, "refreshed": True}, wrote
+        assert s.read(os.path.join(root, "Serval", "show", "look.cube")) == cube
+        assert s.op({"op": "write_lut_file", "name": "show/look.cube", "content": cube})["replaced"] is True
+        assert s.op({"op": "write_lut_file", "name": "fx.dctl", "content": "DEFINE_DCTL"})["path"] == "Serval/fx.dctl"
+        bad_dctl = s.fails({"op": "write_lut_file", "name": "bad.dctl", "content": "nope"}, "INVALID_PARAMS")
+        assert "syntax error" in bad_dctl["error"] and not os.path.exists(os.path.join(root, "Serval", "bad.dctl"))
 
-            for name in ("../escape.cube", "/abs.cube", "a/../b.cube", "a//b.cube", "look.txt", "", "C:\\x.cube"):
-                s.fails({"op": "write_lut_file", "name": name, "content": cube}, "INVALID_PARAMS", "--dry-run")
-            outside = os.path.join(lut_dir, "outside")
-            os.makedirs(outside)
+        for name in ("../escape.cube", "/abs.cube", "a/../b.cube", "a//b.cube", "look.txt", "", "C:\\x.cube"):
+            s.fails({"op": "write_lut_file", "name": name, "content": cube}, "INVALID_PARAMS", "--dry-run")
+        outside = s.path("outside")
+        os.makedirs(outside)
+        try:
+            os.symlink(outside, os.path.join(root, "Serval", "esc"))
+        except (OSError, NotImplementedError):
+            pass
+        else:
+            s.fails({"op": "write_lut_file", "name": "esc/x.cube", "content": cube}, "INVALID_PARAMS")
+            assert os.listdir(outside) == []
+
+        assert s.op({"op": "delete_lut_file", "name": "show/look.cube"}) == {"ok": True, "path": "Serval/show/look.cube", "refreshed": True}
+        s.fails({"op": "delete_lut_file", "name": "show/look.cube"}, "FILE_NOT_FOUND")
+        assert s.op({"op": "refresh_luts"}) == {"ok": True}
+        assert s.exec("result = project.lut_refreshes") == 5
+
+        if sys.platform != "win32" and os.geteuid() != 0:
+            locked = os.path.join(root, "Serval")
+            os.chmod(locked, 0o500)
             try:
-                os.symlink(outside, os.path.join(root, "Serval", "esc"))
-            except (OSError, NotImplementedError):
-                pass
-            else:
-                s.fails({"op": "write_lut_file", "name": "esc/x.cube", "content": cube}, "INVALID_PARAMS")
-                assert os.listdir(outside) == []
-
-            assert s.op({"op": "delete_lut_file", "name": "show/look.cube"}) == {"ok": True, "path": "Serval/show/look.cube", "refreshed": True}
-            s.fails({"op": "delete_lut_file", "name": "show/look.cube"}, "FILE_NOT_FOUND")
-            assert s.op({"op": "refresh_luts"}) == {"ok": True}
-            assert s.exec("result = project.lut_refreshes") == 5
-
-            if sys.platform != "win32" and os.geteuid() != 0:
-                locked = os.path.join(root, "Serval")
-                os.chmod(locked, 0o500)
-                try:
-                    denied = s.fails({"op": "write_lut_file", "name": "x.cube", "content": cube}, "PERMISSION_DENIED")
-                    assert "fix" in denied["errorDetail"], denied
-                finally:
-                    os.chmod(locked, 0o700)
+                denied = s.fails({"op": "write_lut_file", "name": "x.cube", "content": cube}, "PERMISSION_DENIED")
+                assert "fix" in denied["errorDetail"], denied
+            finally:
+                os.chmod(locked, 0o700)
 
 
 def test_extras_listing_and_guarded_install():

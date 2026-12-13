@@ -66,8 +66,7 @@ def test_wedged_and_stale_handles():
         st = s.data("status")
         assert st["library"]["ProjectLibraryName"] == "FreshLib", st
         s.exec("resolve.stale = True; result = True")
-        res = s.do([{"op": "save_project"}])
-        assert res["ok"] is False and res["errorDetail"]["code"] == "CONNECTION_LOST", res
+        s.do_err("CONNECTION_LOST", [{"op": "save_project"}])
 
 
 def test_missing_param_fix_is_uniform():
@@ -103,27 +102,23 @@ def test_track_enumeration_errors_surface_as_connection_lost():
             "cls.GetItemListInTrack = dead\n"
             "result = True"
         )
-        res = s.do([
+        res = s.do_err("CONNECTION_LOST", [
             {"op": "set_timecode", "tc": "01:00:01:00"},
             {"op": "set_clip_color", "target": "V1:0", "color": "Blue"},
         ])
-        assert res["ok"] is False and res["errorDetail"]["code"] == "CONNECTION_LOST", res
         assert res["errorDetail"]["retryable"] is False and res["errorDetail"]["details"]["failedOpIndex"] == 1, res
 
-        res = s.do([{"op": "set_clip_color", "target": "all", "color": "Blue"}])
-        assert res["ok"] is False and res["errorDetail"]["code"] == "CONNECTION_LOST", res
+        res = s.do_err("CONNECTION_LOST", [{"op": "set_clip_color", "target": "all", "color": "Blue"}])
         assert res["errorDetail"]["details"]["failedOpIndex"] == 0, res
 
-        res = s.do([{"op": "add_take_conform", "mappings": [{"target": "V1:0", "newMediaName": "A001_RAW.MOV"}]}])
-        assert res["ok"] is False and res["errorDetail"]["code"] == "CONNECTION_LOST", res
+        s.do_err("CONNECTION_LOST", [{"op": "add_take_conform", "mappings": [{"target": "V1:0", "newMediaName": "A001_RAW.MOV"}]}])
 
         before = s.exec("result = type(project.GetCurrentTimeline()).enum_calls")
         s.err("CONNECTION_LOST", "inspect")
         assert s.exec("result = type(project.GetCurrentTimeline()).enum_calls") == before + 2
 
         s.exec("def gone(self, *a):\n    raise RuntimeError('remote handle gone')\ntype(resolve).OpenPage = gone\nresult = True")
-        res = s.do([{"op": "set_timecode", "tc": "01:00:02:00", "requirePage": "color"}])
-        assert res["ok"] is False and res["errorDetail"]["code"] == "CONNECTION_LOST", res
+        res = s.do_err("CONNECTION_LOST", [{"op": "set_timecode", "tc": "01:00:02:00", "requirePage": "color"}])
         assert res["errorDetail"]["details"]["failedOpIndex"] == 0, res
 
 
@@ -183,24 +178,22 @@ def test_snapshot_and_audit_integrity():
         assert any(n.startswith("Secondary Cut_serval_snap_") for n in snaps), snaps
         assert any(n.startswith("Main Cut_serval_snap_") for n in snaps), snaps
 
-        res = s.do([
+        res = s.do_err("CONNECTION_LOST", [
             {"op": "set_timeline", "name": "Main Cut"},
             {"op": "set_clip_color", "target": "V1:0", "color": "Orange"},
             {"op": "exec", "code": "def drop(r=resolve):\n    del r.GetProjectManager\nresolve.GetProjectManager = drop\nresult = 'drop'"},
             {"op": "set_clip_color", "target": "V1:2", "color": "Red"},
         ])
-        assert res["ok"] is False and res["errorDetail"]["code"] == "CONNECTION_LOST", res
         det = res["errorDetail"]["details"]
         assert det["failedOpIndex"] == 3 and len(det["partialResults"]) == 3, det
         last = s.audited_batches()[-1]
         assert last["aborted"] == "CONNECTION_LOST" and last["executed"] == 3, last
         assert last["ops"][:3] == ["set_timeline", "set_clip_color", "exec"], last
 
-        res = s.do([
+        res = s.do_err("TIMEOUT", [
             {"op": "set_timecode", "tc": "03:00:00:00"},
             {"op": "exec", "timeout": 0.5, "code": "import time; time.sleep(3)"},
         ])
-        assert res["ok"] is False and res["errorDetail"]["code"] == "TIMEOUT", res
         assert res["errorDetail"]["retryable"] is False and "inspect" in res["errorDetail"]["fix"], res
         assert res["errorDetail"]["details"]["failedOpIndex"] == 1, res
         last = s.audited_batches()[-1]
@@ -235,8 +228,7 @@ def test_snapshot_and_audit_integrity():
 
     with Serval() as s:
         s.exec("type(project).SetCurrentTimeline = lambda self, tl: False")
-        res = s.do([{"op": "set_clip_color", "target": "V1:0", "color": "Blue"}], "--snapshot")
-        assert res["ok"] is False and res["errorDetail"]["code"] == "TIMELINE_SWITCH_FAILED", res
+        s.do_err("TIMELINE_SWITCH_FAILED", [{"op": "set_clip_color", "target": "V1:0", "color": "Blue"}], "--snapshot")
         last = s.audited_batches()[-1]
         assert last["aborted"] == "TIMELINE_SWITCH_FAILED" and last["executed"] == 0, last
         assert last["snapshot"].startswith("Main Cut_serval_snap_"), last

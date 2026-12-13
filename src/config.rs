@@ -8,7 +8,7 @@ pub fn env_nonempty(name: &str) -> Option<String> {
 }
 
 pub fn win_resolve_dir() -> PathBuf {
-    PathBuf::from(std::env::var("PROGRAMFILES").unwrap_or_else(|_| r"C:\Program Files".into()))
+    PathBuf::from(env_nonempty("PROGRAMFILES").unwrap_or_else(|| r"C:\Program Files".into()))
         .join("Blackmagic Design")
         .join("DaVinci Resolve")
 }

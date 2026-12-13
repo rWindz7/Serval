@@ -120,6 +120,9 @@ class Serval:
     def do(self, ops, *flags):
         return self.call("do", *flags, "--stdin", stdin=json.dumps(ops))
 
+    def do_err(self, code, ops, *flags):
+        return self.err(code, "do", *flags, "--stdin", stdin=json.dumps(ops))
+
     def op(self, spec, *flags):
         res = self.do([spec], *flags)
         r0 = res["data"]["results"][0]

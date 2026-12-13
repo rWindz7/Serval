@@ -6,7 +6,6 @@ from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
 from media_pool import (
     MediaPoolIndex,
-    clip_prop,
     clip_props,
     is_compound_clip,
     is_still_clip,
@@ -193,8 +192,8 @@ class _TakeSource(NamedTuple):
     is_still: bool
 
 
-def _take_source(mpi: Any, tl_fps: float) -> _TakeSource:
-    props = clip_props(mpi)
+def _take_source(mpi: Any, tl_fps: float, props_cache: Dict[Any, Dict[str, Any]]) -> _TakeSource:
+    props = _clip_props(mpi, props_cache)
     return _TakeSource(
         mpi=mpi,
         uid=safe(mpi.GetUniqueId),
@@ -223,16 +222,16 @@ def _mapping_target(entry: Dict[str, Any]) -> Any:
     return None
 
 
-def _already_conformed(cur_mpi: Any, src: _TakeSource) -> bool:
-    if (safe(cur_mpi.GetUniqueId) if cur_mpi else None) == src.uid:
+def _already_conformed(cur_mpi: Any, cur_props: Dict[str, Any], src: _TakeSource) -> bool:
+    if safe(cur_mpi.GetUniqueId) == src.uid:
         return True
-    cur_path = clip_prop(cur_mpi, "File Path") or ""
+    cur_path = cur_props.get("File Path") or ""
     return bool(src.path and cur_path and os.path.realpath(cur_path) == os.path.realpath(src.path))
 
 
 def _take_range(
     entry: Dict[str, Any],
-    cur_mpi: Any,
+    cur_props: Dict[str, Any],
     src: _TakeSource,
     tl_fps: float,
     dur_before: Any,
@@ -249,7 +248,6 @@ def _take_range(
         return sf, ef, None
     if sf is not None or ef is not None:
         return sf, ef, None
-    cur_props = clip_props(cur_mpi)
     cur_fps = parse_fps(cur_props.get("FPS"), tl_fps)
     cur_tc_frames = tc_to_frames_or_none(cur_props.get("Start TC"), cur_fps)
     new_tc_frames = tc_to_frames_or_none(src.start_tc, src.fps)
@@ -326,7 +324,7 @@ class _TakeOutcome(NamedTuple):
 
 def _plan_take(
     it: Any,
-    cur_mpi: Any,
+    cur_props: Dict[str, Any],
     entry: Dict[str, Any],
     src: _TakeSource,
     tl_fps: float,
@@ -343,7 +341,7 @@ def _plan_take(
     if pct is not None:
         warnings.append(f"retimed_clip(percentage={pct}); AddTake may return False")
 
-    sf, ef, negative_offset = _take_range(entry, cur_mpi, src, tl_fps, dur_before, left_offset)
+    sf, ef, negative_offset = _take_range(entry, cur_props, src, tl_fps, dur_before, left_offset)
     if negative_offset is not None:
         warnings.append(f"negative_start_tc_offset(calc_left={negative_offset}); new media starts after proxy in-point")
 
@@ -454,6 +452,7 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
 
     mp_index = MediaPoolIndex(mp)
     transitions_before = _count_transitions(tl)
+    props_cache: Dict[Any, Dict[str, Any]] = {}
 
     planned: List[Dict[str, Any]] = []
     succeeded: List[Dict[str, Any]] = []
@@ -486,7 +485,11 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
             continue
 
         # AddTake fails on transitions or corrupts them.
-        items = [it for it in raw_items if not _is_transition_item(it) and safe(it.GetMediaPoolItem) is not None]
+        items = [
+            (it, mpi)
+            for it in raw_items
+            if not _is_transition_item(it) and (mpi := safe(it.GetMediaPoolItem)) is not None
+        ]
         if not items:
             skipped.append({"mappingIndex": m_idx, "target": target_sel, "reason": "no_media_items_after_filtering_transitions"})
             continue
@@ -500,18 +503,18 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
         except Exception as exc:
             failed.append({"mappingIndex": m_idx, "target": target_sel, "error": str(exc)})
             continue
-        src = _take_source(new_mpi, tl_fps)
+        src = _take_source(new_mpi, tl_fps, props_cache)
 
-        for it in items:
+        for it, cur_mpi in items:
             if _take_limit_reached():
                 break
-            cur_mpi = safe(it.GetMediaPoolItem)
-            if skip_if_matched and _already_conformed(cur_mpi, src):
+            cur_props = _clip_props(cur_mpi, props_cache)
+            if skip_if_matched and _already_conformed(cur_mpi, cur_props, src):
                 skipped.append({"id": safe(it.GetUniqueId), "name": safe(it.GetName), "reason": "already_conformed"})
                 continue
 
             takes_attempted += 1
-            plan = _plan_take(it, cur_mpi, entry, src, tl_fps)
+            plan = _plan_take(it, cur_props, entry, src, tl_fps)
             if dry_run:
                 planned.append(plan.row)
                 continue

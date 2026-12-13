@@ -51,7 +51,7 @@ fn developer_dirs() -> Vec<PathBuf> {
         PathBuf::from("/opt/resolve/Developer"),
     ];
     if cfg!(target_os = "windows") {
-        let prog_data = std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".into());
+        let prog_data = env_nonempty("PROGRAMDATA").unwrap_or_else(|| r"C:\ProgramData".into());
         dirs.insert(
             0,
             PathBuf::from(prog_data)

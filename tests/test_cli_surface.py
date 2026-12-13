@@ -90,11 +90,10 @@ def test_frame_thumbs_and_exec_timeout_recycle():
         print(f"[BENCH] 20x warm `serval status`: median={statistics.median(latencies):.2f} ms (min={min(latencies):.2f})")
 
         pid1 = s.pid
-        res = s.do([
+        s.do_err("TIMEOUT", [
             {"op": "exec", "timeout": 0.5, "code": "import time; time.sleep(4)"},
             {"op": "save_project"},
         ])
-        assert res["ok"] is False and res["errorDetail"]["code"] == "TIMEOUT", res
         s.data("status")
         pid2 = s.pid
         assert pid2 != pid1, f"Daemon must recycle after exec timeout inside do ({pid1} == {pid2})"

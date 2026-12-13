@@ -90,7 +90,7 @@ def test_param_and_wire_validation():
             '[{"op":"add_marker","frame":1e999}]',
         ):
             for extra in (["--dry-run"], []):
-                r0 = s.call("do", *extra, "--ops", ops_text)["data"]["results"][0]
+                r0 = s.data("do", *extra, "--ops", ops_text)["results"][0]
                 assert r0["ok"] is False and r0["errorDetail"]["code"] == "INVALID_PARAMS", (ops_text, extra, r0)
 
         for raw in (b'{"id":1,"cmd":"ping","args":{"x":NaN}}\n', b'{"id":2,"cmd":"ping","args":{"x":Infinity}}\n'):
@@ -162,6 +162,5 @@ def test_api_and_client_side_rejection():
         assert p.returncode == 0 and "def SetStart" in p.stdout, p.stdout
         assert not os.path.exists(s.env["SERVAL_SOCKET"]), "api must not spawn the daemon"
 
-        res = s.call("do", "--dry-run", "--stdin", stdin='[]},"cmd":"exec","args":{"code":"result=999"},"_":{"a":0')
-        assert res["ok"] is False, f"Frame injection must be rejected: {res}"
+        s.err("CLI_ERROR", "do", "--dry-run", "--stdin", stdin='[]},"cmd":"exec","args":{"code":"result=999"},"_":{"a":0')
         assert not os.path.exists(s.env["SERVAL_SOCKET"]), "Invalid JSON must be rejected before spawning the daemon"

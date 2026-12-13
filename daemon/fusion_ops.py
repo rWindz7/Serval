@@ -146,12 +146,11 @@ def cmd_fusion(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     rows = []
     for item in items:
         names = _comp_names(item)
-        picked = range(1, len(names) + 1) if want is None else [i for i in [_comp_index(names, want)] if i]
+        picked = range(1, len(names) + 1) if want is None else ([idx] if (idx := _comp_index(names, want)) else [])
         comps = [
             comp_entry(i, names[i - 1], comp)
             for i in picked
-            for comp in [safe(lambda i=i: item.GetFusionCompByIndex(i))]
-            if comp is not None
+            if (comp := safe(lambda i=i: item.GetFusionCompByIndex(i))) is not None
         ]
         rows.append({
             "id": safe(item.GetUniqueId),

@@ -107,7 +107,7 @@ impl ScriptingPrefs {
 
 fn read_scripting_prefs() -> ScriptingPrefs {
     let pref_dir = if cfg!(target_os = "windows") {
-        env::var("APPDATA").ok().map(|appdata| {
+        env_nonempty("APPDATA").map(|appdata| {
             PathBuf::from(appdata)
                 .join("Blackmagic Design")
                 .join("DaVinci Resolve")
@@ -119,9 +119,7 @@ fn read_scripting_prefs() -> ScriptingPrefs {
         } else {
             ".local/share/DaVinciResolve/configs"
         };
-        env::var("HOME")
-            .ok()
-            .map(|home| PathBuf::from(home).join(rel))
+        env_nonempty("HOME").map(|home| PathBuf::from(home).join(rel))
     };
     let Some(pref_dir) = pref_dir else {
         return ScriptingPrefs::default();
