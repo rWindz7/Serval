@@ -113,9 +113,7 @@ fn state_path(var: &str, ext: &str) -> PathBuf {
     }
     #[cfg(windows)]
     {
-        env::var("LOCALAPPDATA")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+        env_nonempty("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(env::temp_dir)
             .join("serval")
@@ -127,7 +125,7 @@ pub fn socket_path() -> PathBuf {
     state_path("SERVAL_SOCKET", SOCKET_EXT)
 }
 
-pub fn pid_path() -> PathBuf {
+fn pid_path() -> PathBuf {
     state_path("SERVAL_PID", "pid")
 }
 
@@ -353,17 +351,6 @@ fn terminate_process(pid: i32) {
     }
 }
 
-fn wait_for_exit(pid: i32, max_wait: Duration) -> bool {
-    let deadline = Instant::now() + max_wait;
-    while Instant::now() < deadline {
-        if !process_alive(pid) {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(15));
-    }
-    !process_alive(pid)
-}
-
 fn spawn_failed(message: String) -> CliError {
     CliError::new("DAEMON_SPAWN_FAILED", message, false, None)
 }
@@ -445,7 +432,21 @@ fn spawn_daemon(sock: &Path, pid: &Path, log: &Path) -> Result<ClientConn, CliEr
 }
 
 pub fn rpc(cmd: &str, args_json: &str, timeout_secs: u64) -> Result<Reply, CliError> {
-    ipc::call(connect_or_spawn()?, cmd, args_json, timeout_secs)
+    let sock = socket_path();
+    let conn = match connect_endpoint(&sock) {
+        Ok(conn) => conn,
+        Err(_) => {
+            let _guard = FlockGuard::acquire(&sock).map_err(spawn_failed)?;
+            match connect_endpoint(&sock) {
+                Ok(conn) => conn,
+                Err(_) => {
+                    let _ = fs::remove_file(&sock);
+                    spawn_daemon(&sock, &pid_path(), &log_path())?
+                }
+            }
+        }
+    };
+    ipc::call(conn, cmd, args_json, timeout_secs)
 }
 
 pub fn rpc_no_spawn(cmd: &str, args_json: &str, timeout_secs: u64) -> Result<Reply, CliError> {
@@ -459,22 +460,6 @@ pub fn rpc_no_spawn(cmd: &str, args_json: &str, timeout_secs: u64) -> Result<Rep
         )
     })?;
     ipc::call(conn, cmd, args_json, timeout_secs)
-}
-
-fn connect_or_spawn() -> Result<ClientConn, CliError> {
-    let sock = socket_path();
-    if let Ok(conn) = connect_endpoint(&sock) {
-        return Ok(conn);
-    }
-    let _guard = FlockGuard::acquire(&sock).map_err(spawn_failed)?;
-    if let Ok(conn) = connect_endpoint(&sock) {
-        return Ok(conn);
-    }
-
-    let pid = pid_path();
-    let log = log_path();
-    let _ = fs::remove_file(&sock);
-    spawn_daemon(&sock, &pid, &log)
 }
 
 fn is_serval_daemon_cmdline(cmdline: &str, custom_script_name: &str) -> bool {
@@ -532,7 +517,14 @@ fn cleanup_stopped_daemon_files(sock: &Path, pid_file: &Path, expected_pid: i32)
 }
 
 fn exited(pid: i32, grace: Duration) -> bool {
-    wait_for_exit(pid, grace) || !is_serval_daemon_process(pid)
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        if !process_alive(pid) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    !process_alive(pid) || !is_serval_daemon_process(pid)
 }
 
 fn daemon_running(sock: &Path, pid_file: &Path) -> bool {

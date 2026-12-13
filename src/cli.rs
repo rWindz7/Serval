@@ -100,11 +100,7 @@ const THUMBS: &[Flag] = &[
 ];
 const GRADE: &[Flag] = &[TARGET, TIMELINE, SOURCE];
 const LUTS: &[Flag] = &[Flag(&["--kind"], Field::Str("kind"))];
-const FUSION: &[Flag] = &[
-    TARGET,
-    Flag(&["--comp"], Field::Str("comp")),
-    TIMELINE,
-];
+const FUSION: &[Flag] = &[TARGET, Flag(&["--comp"], Field::Str("comp")), TIMELINE];
 const DIFF: &[Flag] = &[
     Flag(&["--a"], Field::Str("a")),
     Flag(&["--b"], Field::Str("b")),
@@ -151,7 +147,7 @@ fn take_flag(
         Field::Roi => {
             let nums = next_val(args, i, name)?
                 .split(',')
-                .map(|s| parse_number(s.trim(), name))
+                .map(|s| parse_number(s, name))
                 .collect::<Result<Vec<_>, _>>()?;
             if nums.len() != 4 {
                 return Err("--roi expects 4 comma-separated floats: x,y,w,h".into());
@@ -267,9 +263,7 @@ fn exec_payload(args: &[String]) -> Result<(String, u64), String> {
         if arg != "--timeout" {
             return Ok(false);
         }
-        timeout = next_val(args, i, "--timeout")?
-            .parse::<u64>()
-            .map_err(|_| "Invalid --timeout")?;
+        timeout = parse_int(next_val(args, i, "--timeout")?, "--timeout")?;
         Ok(true)
     })?;
     let payload = format!("{{\"code\":{},\"timeout\":{timeout}}}", json::escape(&src));
@@ -297,11 +291,7 @@ fn cmd_api(args: &[String]) -> Result<Output, CliError> {
             "--changelog" => changelog = true,
             "--since" => since = Some(next_val(args, i, "--since")?),
             "--limit" | "-n" => {
-                limit = Some(
-                    next_val(args, i, "--limit")?
-                        .parse::<usize>()
-                        .map_err(|_| "Invalid --limit")?,
-                );
+                limit = Some(parse_int(next_val(args, i, "--limit")?, "--limit")?);
             }
             _ => return Ok(false),
         }
@@ -373,7 +363,7 @@ pub fn run(sub: &str, args: &[String]) -> Result<Output, CliError> {
                 timeout = parse_int::<u64>(next_val(args, i, "--timeout")?, "--timeout")?;
                 Ok(true)
             })?;
-            return Ok(run_launch(timeout)?);
+            return run_launch(timeout);
         }
         "inspect" => (parse_flags("inspect", args, INSPECT)?.build(), 60),
         "audit" => {
@@ -438,7 +428,13 @@ mod tests {
         assert_eq!(
             build(
                 "inspect",
-                &["--edit", "--tracks", "V1,A2", "--range", "01:00:00:00..86500"],
+                &[
+                    "--edit",
+                    "--tracks",
+                    "V1,A2",
+                    "--range",
+                    "01:00:00:00..86500"
+                ],
                 INSPECT
             )
             .unwrap(),
@@ -453,7 +449,12 @@ mod tests {
             "Invalid --max-dim"
         );
         assert_eq!(
-            build("thumbs", &["--count", "8", "--start", "10", "--end", "90"], THUMBS).unwrap(),
+            build(
+                "thumbs",
+                &["--count", "8", "--start", "10", "--end", "90"],
+                THUMBS
+            )
+            .unwrap(),
             r#"{"count":8,"start":10,"end":90}"#
         );
         assert_eq!(

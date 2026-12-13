@@ -7,7 +7,7 @@ use crate::daemon::rpc;
 use crate::doctor::check_resolve_process;
 use crate::error::CliError;
 use crate::json::Obj;
-use crate::output::Output;
+use crate::output::{Output, Reply};
 
 fn start_resolve() -> Result<(), String> {
     let mut cmd = if cfg!(target_os = "macos") {
@@ -79,7 +79,7 @@ pub fn run_launch(timeout_secs: u64) -> Result<Output, CliError> {
         Duration::from_secs(1),
     )?;
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
-    Ok(Output::Json(crate::output::Reply {
+    Ok(Output::Json(Reply {
         body: Obj::default()
             .raw("ok", r.connected)
             .raw("alreadyRunning", r.already_running)

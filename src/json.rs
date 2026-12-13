@@ -35,12 +35,6 @@ impl<'a> Json<'a> {
         out
     }
 
-    pub fn pretty(&self) -> String {
-        let mut out = String::new();
-        self.write(&mut out, Some(0));
-        out
-    }
-
     fn write(&self, out: &mut String, indent: Option<usize>) {
         match self {
             Json::Raw(s) => out.push_str(s),
@@ -153,7 +147,10 @@ impl Obj {
 }
 
 pub fn pretty(src: &str) -> Result<String, String> {
-    parse(src).map(|v| v.pretty())
+    let value = parse(src)?;
+    let mut out = String::new();
+    value.write(&mut out, Some(0));
+    Ok(out)
 }
 
 struct Parser<'a> {
@@ -238,6 +235,14 @@ impl<'a> Parser<'a> {
         Err("Unterminated JSON string".into())
     }
 
+    fn eat_digits(&mut self) -> bool {
+        let start = self.pos;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        self.pos > start
+    }
+
     fn parse_number(&mut self) -> Result<&'a str, String> {
         let start = self.pos;
         if self.peek() == Some(b'-') {
@@ -251,24 +256,18 @@ impl<'a> Parser<'a> {
                 }
             }
             Some(b'1'..=b'9') => {
-                self.pos += 1;
-                while matches!(self.peek(), Some(b'0'..=b'9')) {
-                    self.pos += 1;
-                }
+                self.eat_digits();
             }
             _ => return Err(format!("Invalid JSON number at byte {start}")),
         }
 
         if self.peek() == Some(b'.') {
             self.pos += 1;
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+            if !self.eat_digits() {
                 return Err(format!(
                     "Expected digit after decimal point at byte {}",
                     self.pos
                 ));
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
             }
         }
 
@@ -277,14 +276,11 @@ impl<'a> Parser<'a> {
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
-            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+            if !self.eat_digits() {
                 return Err(format!(
                     "Expected digit in JSON exponent at byte {}",
                     self.pos
                 ));
-            }
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
             }
         }
 
