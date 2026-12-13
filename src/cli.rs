@@ -1,12 +1,14 @@
 use std::fs;
 use std::io::{self, Read};
 
+use crate::api_docs;
 use crate::api_search;
 use crate::audit::read_audit_history;
 use crate::daemon::{log_path, restart_daemon, rpc, rpc_no_spawn, stop_daemon};
 use crate::doctor::run_doctor;
 use crate::error::CliError;
 use crate::json;
+use crate::launch::run_launch;
 use crate::output::Output;
 
 fn read_stdin_all() -> Result<String, String> {
@@ -256,6 +258,10 @@ fn cmd_api(args: &[String]) -> Result<Output, CliError> {
     let mut class_filter = None;
     let mut stub_filter = "all";
     let mut limit = None;
+    let mut doc = None;
+    let mut section = None;
+    let mut changelog = false;
+    let mut since = None;
     let mut end_of_flags = false;
     scan("api", args, |arg, i| {
         match arg {
@@ -263,6 +269,10 @@ fn cmd_api(args: &[String]) -> Result<Output, CliError> {
             "--" => end_of_flags = true,
             "--class" | "-c" => class_filter = Some(next_val(args, i, "--class")?),
             "--stub" => stub_filter = next_val(args, i, "--stub")?,
+            "--doc" => doc = Some(api_docs::Doc::parse(next_val(args, i, "--doc")?)?),
+            "--section" => section = Some(next_val(args, i, "--section")?),
+            "--changelog" => changelog = true,
+            "--since" => since = Some(next_val(args, i, "--since")?),
             "--limit" | "-n" => {
                 limit = Some(
                     next_val(args, i, "--limit")?
@@ -274,12 +284,27 @@ fn cmd_api(args: &[String]) -> Result<Output, CliError> {
         }
         Ok(true)
     })?;
-    let out = api_search::search_api(
-        &query.join(" "),
-        class_filter,
-        api_search::Stub::parse_filter(stub_filter)?,
-        limit,
-    )?;
+    if doc.is_some() && changelog {
+        return Err("--doc cannot be combined with --changelog".into());
+    }
+    if section.is_some() && doc.is_none() {
+        return Err("--section requires --doc".into());
+    }
+    if since.is_some() && !changelog {
+        return Err("--since requires --changelog".into());
+    }
+    let out = if let Some(doc) = doc {
+        api_docs::read_doc(doc, section)?
+    } else if changelog {
+        api_docs::read_changelog(since)?
+    } else {
+        api_search::search_api(
+            &query.join(" "),
+            class_filter,
+            api_search::Stub::parse_filter(stub_filter)?,
+            limit,
+        )?
+    };
     Ok(Output::Text(format!("{out}\n")))
 }
 
@@ -315,6 +340,17 @@ pub fn run(sub: &str, args: &[String]) -> Result<Output, CliError> {
                 &[Flag(&["--no-probe"], Field::True(&["no_probe"]))],
             )?;
             return Ok(run_doctor(flags.has("no_probe")));
+        }
+        "launch" => {
+            let mut timeout = 60;
+            scan("launch", args, |arg, i| {
+                if arg != "--timeout" {
+                    return Ok(false);
+                }
+                timeout = parse_int::<u64>(next_val(args, i, "--timeout")?, "--timeout")?;
+                Ok(true)
+            })?;
+            return Ok(run_launch(timeout)?);
         }
         "inspect" => (parse_flags("inspect", args, INSPECT)?.build(), 60),
         "audit" => {

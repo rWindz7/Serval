@@ -1,3 +1,4 @@
+mod api_docs;
 mod api_search;
 mod audit;
 mod cli;
@@ -7,6 +8,7 @@ mod doctor;
 mod error;
 mod ipc;
 mod json;
+mod launch;
 mod output;
 
 use std::env;
@@ -35,6 +37,7 @@ USAGE:
 COMMANDS:
   status                                  Check Resolve connection, version, page, project, timeline
   doctor [--no-probe]                     Diagnose Resolve paths, scripting prefs, daemon, and live connectivity
+  launch [--timeout SEC]                  Start Resolve if it is not running, then wait until the daemon connects (default 60 s)
   inspect [--window SEC] [--max-clips N] [--all-clips] [--rich] [--media] [--markers] [--render] [--all] [--timeline NAME]
                                           One-shot compact workspace snapshot (includes per-track metadata)
   audit [--timeline NAME | --history [N]] Read-only conform health check, or tail local JSONL write audit log
@@ -50,6 +53,9 @@ COMMANDS:
                                           Run arbitrary Python in resident ResolvePython (zero cold start)
   api [QUERY] [--class NAME] [--stub resolve|fusion|all] [--limit N]
                                           Pure-Rust local search over Resolve 21.2 API stubs (~4–5 ms)
+  api --doc readme|dctl|fusion-ref [--section HEADING]
+                                          Heading outline of a Developer doc, or one section of it
+  api --changelog [--since VERSION]       Scripting API changelog sections, newest first
   daemon <status|start|stop|restart|log>  Manage resident background daemon
 
 ENV:
@@ -58,7 +64,7 @@ ENV:
   SERVAL_LOG          Daemon log file path (default: /tmp/serval-<uid>.log)
   SERVAL_PYTHON       Python interpreter for daemon (default: ResolvePython)
   SERVAL_DAEMON       Override path to daemon/serval_daemon.py
-  SERVAL_API_DIR      Override directory containing DaVinciResolveScript.pyi / FusionTools.md
+  SERVAL_API_DIR      Override directory containing DaVinciResolveScript.pyi, FusionTools.md and the --doc/--changelog files
   SERVAL_AUDIT_LOG    JSONL write audit log path (default: ~/.local/state/serval/audit.jsonl; 'off' to disable)
   RESOLVE_SCRIPT_LIB  Override path to fusionscript.so"
     );
