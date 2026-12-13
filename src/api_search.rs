@@ -610,7 +610,7 @@ fn extract_class_outline(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn run(
         dir: &Path,
@@ -629,13 +629,17 @@ mod tests {
     }
 
     fn make_temp_stub_dir(pyi: &str, fusion_md: Option<&str>) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("serval-api-test-{}-{nanos}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("serval-api-test-{}-{id}", std::process::id()));
+            match fs::create_dir(&dir) {
+                Ok(()) => break dir,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("Cannot create {}: {e}", dir.display()),
+            }
+        };
         fs::write(dir.join("DaVinciResolveScript.pyi"), pyi).unwrap();
         if let Some(md) = fusion_md {
             fs::write(dir.join("FusionTools.md"), md).unwrap();
