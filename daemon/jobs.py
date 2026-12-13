@@ -28,6 +28,7 @@ PROJECT_JOB_GETTERS = {
 }
 
 _QUICK_EXPORT_FAILED = {"Render Failed", "Render Cancelled", "Upload Failed", "Upload Cancelled", "Unexpected"}
+UNKNOWN_TIMELINE: Any = object()
 
 
 def _status(owner: Any, getter: str, *args: Any) -> Any:
@@ -57,7 +58,7 @@ def cmd_jobs(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
 def op_detect_scene_cuts(resolve: Any, spec: Dict[str, Any]) -> Any:
     proj = get_project(resolve)
     tl = get_timeline(resolve, spec.get("timeline"), proj=proj)
-    started = bool(tl.DetectSceneCuts())
+    started = bool(resolve_method(tl, "DetectSceneCuts")())
     return {"started": started, "status": job_status(proj, "sceneCuts")}
 
 
@@ -65,7 +66,8 @@ def op_create_subtitles(resolve: Any, spec: Dict[str, Any]) -> Any:
     proj = get_project(resolve)
     tl = get_timeline(resolve, spec.get("timeline"), proj=proj)
     opts = spec.get("options")
-    started = bool(tl.CreateSubtitlesFromAudio(opts) if opts else tl.CreateSubtitlesFromAudio())
+    fn = resolve_method(tl, "CreateSubtitlesFromAudio")
+    started = bool(fn(opts) if opts else fn())
     return {"started": started, "status": job_status(proj, "subtitles")}
 
 
@@ -111,7 +113,7 @@ def op_clear_transcription(resolve: Any, spec: Dict[str, Any]) -> Any:
     return apply_to_items(media_items(resolve, spec), lambda mpi: resolve_method(mpi, "ClearTranscription")())
 
 
-def _quick_export_request(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
+def _quick_export_request(resolve: Any, spec: Dict[str, Any], *, resolve_timeline: bool = True) -> Dict[str, Any]:
     proj = get_project(resolve)
     preset = spec["preset"]
     presets = [str(p) for p in iter_values(resolve_method(proj, "GetQuickExportRenderPresets")())]
@@ -135,12 +137,25 @@ def _quick_export_request(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     ):
         if spec.get(key) is not None:
             settings[api_key] = require(spec, key, kind, fix=fix)
-    return {"project": proj, "preset": preset, "settings": settings, "timeline": safe(get_timeline(resolve, proj=proj).GetName)}
+    timeline_name = safe(get_timeline(resolve, proj=proj).GetName) if resolve_timeline else None
+    return {"project": proj, "preset": preset, "settings": settings, "timeline": timeline_name}
 
 
-def preview_quick_export(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-    req = _quick_export_request(resolve, spec)
-    return {"dryRun": True, "op": spec["op"], "wouldExecute": True, "preset": req["preset"], "settings": req["settings"], "timeline": req["timeline"]}
+def preview_quick_export(resolve: Any, spec: Dict[str, Any], *, preview_timeline: Any = None) -> Dict[str, Any]:
+    req = _quick_export_request(resolve, spec, resolve_timeline=(preview_timeline is None))
+    uncertain = preview_timeline is UNKNOWN_TIMELINE
+    timeline = None if uncertain else (preview_timeline if preview_timeline is not None else req["timeline"])
+    out: Dict[str, Any] = {
+        "dryRun": True,
+        "op": spec["op"],
+        "wouldExecute": True,
+        "preset": req["preset"],
+        "settings": req["settings"],
+        "timeline": timeline,
+    }
+    if uncertain:
+        out["timelineDependsOnEarlierOp"] = True
+    return out
 
 
 def op_quick_export(resolve: Any, spec: Dict[str, Any]) -> Any:

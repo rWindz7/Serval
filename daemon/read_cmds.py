@@ -654,10 +654,43 @@ MAX_THUMB_COUNT = 48
 
 
 def _int_arg(args: Dict[str, Any], key: str, default: int) -> int:
-    val = args.get(key, default)
+    val = default if args.get(key) is None else args[key]
     if isinstance(val, bool) or not isinstance(val, int):
         raise ServalError(f"Parameter {key!r} must be an integer, got {val!r}", code="INVALID_PARAMS")
     return val
+
+
+def check_thumbs(op: str, spec: Dict[str, Any]) -> None:
+    frames = spec.get("frames")
+    if frames is not None and any(spec.get(k) is not None for k in ("count", "start", "end")):
+        raise ServalError("Pass either 'frames' or 'count' with optional 'start'/'end', not both", code="INVALID_PARAMS")
+    if frames is not None:
+        if not isinstance(frames, list) or not frames:
+            raise ServalError("'frames' must be a non-empty list", code="INVALID_PARAMS")
+        for idx, entry in enumerate(frames):
+            if isinstance(entry, bool):
+                raise ServalError(f"frames[{idx}] must be an integer frame offset or object, got {entry!r}", code="INVALID_PARAMS")
+            if isinstance(entry, int):
+                if entry < 0:
+                    raise ServalError(f"frames[{idx}] must be >= 0, got {entry!r}", code="INVALID_PARAMS")
+            elif isinstance(entry, dict):
+                if not entry:
+                    raise ServalError(f"frames[{idx}] object must not be empty", code="INVALID_PARAMS")
+            else:
+                raise ServalError(f"frames[{idx}] must be an integer frame offset or object, got {entry!r}", code="INVALID_PARAMS")
+        return
+    if spec.get("count") is not None:
+        count = _int_arg(spec, "count", 12)
+        if not 1 <= count <= MAX_THUMB_COUNT:
+            raise ServalError(f"'count' must be 1..{MAX_THUMB_COUNT}, got {count}", code="INVALID_PARAMS")
+    start = _int_arg(spec, "start", 0) if spec.get("start") is not None else None
+    end = _int_arg(spec, "end", 0) if spec.get("end") is not None else None
+    if start is not None and start < 0:
+        raise ServalError(f"'start' must be >= 0, got {start}", code="INVALID_PARAMS")
+    if end is not None and end < 0:
+        raise ServalError(f"'end' must be >= 0, got {end}", code="INVALID_PARAMS")
+    if start is not None and end is not None and start > end:
+        raise ServalError(f"Sampling range {start}..{end} must have start <= end", code="INVALID_PARAMS")
 
 
 def sample_frames(tl: Any, args: Dict[str, Any]) -> List[int]:
@@ -680,13 +713,10 @@ def sample_frames(tl: Any, args: Dict[str, Any]) -> List[int]:
 
 def cmd_thumbs(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     out_path = args.get("out")
-    frames = args.get("frames")
     if not out_path:
         raise ServalError("Missing required 'out' file path")
-    if frames is not None and any(args.get(k) is not None for k in ("count", "start", "end")):
-        raise ServalError("Pass either 'frames' or 'count' with optional 'start'/'end', not both", code="INVALID_PARAMS")
-    if frames is not None and (not isinstance(frames, list) or not frames):
-        raise ServalError("'frames' must be a non-empty list", code="INVALID_PARAMS")
+    check_thumbs("thumbs", args)
+    frames = args.get("frames")
 
     tl = get_timeline(resolve, args.get("timeline"))
     frames = frames if frames is not None else sample_frames(tl, args)

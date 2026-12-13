@@ -6,7 +6,7 @@ import os
 import sys
 from typing import Any, Dict, Iterator, List, Tuple
 
-from resolve_core import ServalError, abs_path, get_project, safe
+from resolve_core import ServalError, abs_path, get_project, resolve_method, safe
 
 LUT_EXTS = (".cube", ".3dl", ".lut", ".dat", ".olut", ".ilut", ".mga", ".vlt")
 DCTL_EXTS = (".dctl", ".dctle")
@@ -111,7 +111,7 @@ def _permission_error(action: str, path: str, exc: OSError) -> ServalError:
 def _validate_dctl(resolve: Any, path: str, content: str) -> None:
     if not path.lower().endswith(".dctl"):
         return
-    err = resolve.ValidateDCTL(content)
+    err = resolve_method(resolve, "ValidateDCTL")(content)
     if err is not None:
         raise ServalError(f"DCTL does not compile: {err}", code="INVALID_PARAMS", details={"error": err})
 
@@ -154,4 +154,4 @@ def op_delete_lut_file(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def op_refresh_luts(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-    return {"ok": bool(get_project(resolve).RefreshLUTList())}
+    return {"ok": bool(resolve_method(get_project(resolve), "RefreshLUTList")())}

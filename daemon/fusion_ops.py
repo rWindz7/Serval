@@ -118,18 +118,28 @@ def _comp_names(item: Any) -> List[str]:
     return [str(n) for n in iter_values(safe(item.GetFusionCompNameList))]
 
 
-def _comp_index(names: List[str], ref: Any) -> Optional[int]:
+def _comp_index(names: List[str], ref: Any, *, strict_ambiguity: bool = False) -> Optional[int]:
     if ref is None:
         ref = 1
-    idx = _list_index(ref)
-    if idx is None:
-        return names.index(str(ref)) + 1 if str(ref) in names else None
-    return idx if 1 <= idx <= len(names) else None
+    if isinstance(ref, bool):
+        return None
+    if isinstance(ref, int) or (isinstance(ref, float) and math.isfinite(ref) and ref.is_integer()):
+        idx = int(ref)
+        return idx if 1 <= idx <= len(names) else None
+    if isinstance(ref, str):
+        name_idx = names.index(ref) + 1 if ref in names else None
+        num_idx = int(ref) if ref.isascii() and ref.isdigit() and 1 <= int(ref) <= len(names) else None
+        if name_idx is not None and num_idx is not None and name_idx != num_idx:
+            if strict_ambiguity:
+                raise ItemFailed("ambiguous_comp", comp=ref, byIndex=names[num_idx - 1], byName=ref)
+            return name_idx
+        return name_idx if name_idx is not None else num_idx
+    return None
 
 
 def _comp_ref(item: Any, ref: Any) -> Tuple[int, str, Any]:
     names = _comp_names(item)
-    idx = _comp_index(names, ref)
+    idx = _comp_index(names, ref, strict_ambiguity=True)
     comp = safe(lambda: item.GetFusionCompByIndex(idx)) if idx else None
     if comp is None:
         raise ItemFailed("no_fusion_comp", comp=ref if ref is not None else 1)

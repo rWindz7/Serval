@@ -45,7 +45,7 @@ struct LaunchResult {
 fn launch_and_wait(
     running: bool,
     start: impl FnOnce() -> Result<(), String>,
-    mut connected: impl FnMut() -> bool,
+    mut connected: impl FnMut(Duration) -> bool,
     timeout: Duration,
     interval: Duration,
 ) -> Result<LaunchResult, String> {
@@ -54,13 +54,18 @@ fn launch_and_wait(
     }
     let deadline = Instant::now() + timeout;
     let ok = loop {
-        if connected() {
-            break true;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if connected(remaining) {
+            break timeout.is_zero() || Instant::now() <= deadline;
         }
-        if Instant::now() + interval > deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
             break false;
         }
-        sleep(interval);
+        sleep(interval.min(left));
+        if Instant::now() >= deadline {
+            break false;
+        }
     };
     Ok(LaunchResult {
         already_running: running,
@@ -74,7 +79,10 @@ pub fn run_launch(timeout_secs: u64) -> Result<Output, CliError> {
     let r = launch_and_wait(
         check_resolve_process(),
         start_resolve,
-        || rpc("status", "{}", 10).is_ok_and(|reply| reply.ok),
+        |remaining| {
+            let cap = remaining.as_secs().clamp(1, 10);
+            rpc("status", "{}", cap).is_ok_and(|reply| reply.ok)
+        },
         Duration::from_secs(timeout_secs),
         Duration::from_secs(1),
     )?;
@@ -102,7 +110,7 @@ mod tests {
         let r = launch_and_wait(
             true,
             || panic!("must not launch"),
-            || true,
+            |_| true,
             Duration::ZERO,
             TICK,
         )
@@ -120,7 +128,7 @@ mod tests {
                 started = true;
                 Ok(())
             },
-            || {
+            |_| {
                 probes += 1;
                 probes == 3
             },
@@ -131,10 +139,29 @@ mod tests {
         assert!(started && r.launched && !r.already_running && r.connected);
         assert_eq!(probes, 3);
 
-        let r = launch_and_wait(true, || Ok(()), || false, Duration::from_millis(5), TICK).unwrap();
+        let r =
+            launch_and_wait(true, || Ok(()), |_| false, Duration::from_millis(5), TICK).unwrap();
         assert!(!r.connected);
 
-        let err = launch_and_wait(false, || Err("boom".into()), || true, TICK, TICK);
+        let err = launch_and_wait(false, || Err("boom".into()), |_| true, TICK, TICK);
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn delayed_probe_past_timeout_reports_not_connected() {
+        let timeout = Duration::from_millis(25);
+        let r = launch_and_wait(
+            true,
+            || panic!("must not launch"),
+            |remaining| {
+                assert!(remaining <= timeout);
+                sleep(Duration::from_millis(60));
+                true
+            },
+            timeout,
+            TICK,
+        )
+        .unwrap();
+        assert!(r.already_running && !r.launched && !r.connected);
     }
 }

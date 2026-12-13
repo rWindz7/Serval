@@ -49,6 +49,21 @@ def test_thumbs_uniform_sampling():
         assert s.data("thumbs", "--out", out, "--count", "3", "--start", "10", "--end", "20")["frames"] == [10, 15, 20]
         for bad in (["--count", "49"], ["--count", "0"], ["--frames", "0,1", "--count", "2"], ["--start", "50", "--end", "10"], ["--end", "600"]):
             s.err("INVALID_PARAMS", "thumbs", "--out", out, *bad)
+        for bad_spec in (
+            {"op": "export_thumbnails", "out": out, "frames": []},
+            {"op": "export_thumbnails", "out": out, "frames": "bad"},
+            {"op": "export_thumbnails", "out": out, "frames": [True]},
+            {"op": "export_thumbnails", "out": out, "frames": [-1]},
+            {"op": "export_thumbnails", "out": out, "frames": [{}]},
+            {"op": "export_thumbnails", "out": out, "frames": [0], "count": 2},
+            {"op": "export_thumbnails", "out": out, "count": 0},
+            {"op": "export_thumbnails", "out": out, "count": 49},
+            {"op": "export_thumbnails", "out": out, "start": 50, "end": 10},
+        ):
+            for extra in (["--dry-run"], []):
+                s.fails(bad_spec, "INVALID_PARAMS", *extra)
+        assert s.op({"op": "export_thumbnails", "out": out, "frames": [0, 24]}, "--dry-run")["dryRun"] is True
+        assert s.op({"op": "export_thumbnails", "out": out, "frames": [{"frameOffset": 0}]}, "--dry-run")["dryRun"] is True
         assert s.op({"op": "export_thumbnails", "out": out, "count": 2})["frames"] == [0, 599]
 
 
@@ -100,6 +115,18 @@ g.enabled[2] = False
         assert "inputDRT" not in cm and cm["colorSpaceTimelineGamma"] == "" and cm["separateColorSpaceAndGamma"] == "1", cm
         assert s.data("grade", "--target", "V1:1")["nodes"] == []
         s.err("INVALID_PARAMS", "grade", "--source", "timeline", "--target", "V1:0")
+
+
+def test_grade_uses_timeline_custom_color_management():
+    with Serval() as s:
+        s.exec("timeline.GetSettings = lambda: dict(useCustomSettings='1', colorScienceMode='acescct', colorAcesODT='Rec.2020')")
+        for source in ("timeline", "item"):
+            cm = s.data("grade", "--source", source)["colorManagement"]
+            assert cm == {"colorScienceMode": "acescct", "colorAcesIDT": "No Input Transform", "colorAcesODT": "Rec.2020"}, (source, cm)
+
+        s.exec("timeline.GetSettings = lambda: dict(useCustomSettings='0', colorScienceMode='acescct')")
+        cm_off = s.data("grade", "--source", "timeline")["colorManagement"]
+        assert cm_off["colorScienceMode"] == "davinciYRGBColorManagedv2", cm_off
 
 
 def _lut_tree(root):

@@ -105,6 +105,18 @@ impl ScriptingPrefs {
     }
 }
 
+fn read_scripting_prefs_in(pref_dir: &Path) -> ScriptingPrefs {
+    ["config.dat", ".config.data"]
+        .iter()
+        .filter_map(|f| fs::read(pref_dir.join(f)).ok())
+        .map(|bytes| ScriptingPrefs::parse(&String::from_utf8_lossy(&bytes)))
+        .fold(ScriptingPrefs::default(), |mut acc, parsed| {
+            acc.mode = acc.mode.or(parsed.mode);
+            acc.auto_actions = acc.auto_actions.or(parsed.auto_actions);
+            acc
+        })
+}
+
 fn read_scripting_prefs() -> ScriptingPrefs {
     let pref_dir = if cfg!(target_os = "windows") {
         env_nonempty("APPDATA").map(|appdata| {
@@ -121,14 +133,8 @@ fn read_scripting_prefs() -> ScriptingPrefs {
         };
         env_nonempty("HOME").map(|home| PathBuf::from(home).join(rel))
     };
-    let Some(pref_dir) = pref_dir else {
-        return ScriptingPrefs::default();
-    };
-    ["config.dat", ".config.data"]
-        .iter()
-        .filter_map(|f| fs::read(pref_dir.join(f)).ok())
-        .map(|bytes| ScriptingPrefs::parse(&String::from_utf8_lossy(&bytes)))
-        .find(|p| p.mode.is_some())
+    pref_dir
+        .map(|dir| read_scripting_prefs_in(&dir))
         .unwrap_or_default()
 }
 
@@ -363,5 +369,36 @@ mod tests {
         let (issues, warnings) = off.issues_and_warnings();
         assert_eq!(issues.len(), 1);
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn read_scripting_prefs_detects_auto_actions_without_mode_and_merges_files() {
+        let dir = env::temp_dir().join(format!(
+            "serval-doctor-prefs-test-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(dir.join("config.dat"), "System.Scripting.AutoActions = 2\n").unwrap();
+        let auto_only = read_scripting_prefs_in(&dir);
+        assert_eq!(auto_only.mode, None);
+        assert_eq!(auto_only.auto_actions.as_deref(), Some("Allow all (2)"));
+        let (issues, warnings) = auto_only.issues_and_warnings();
+        assert!(issues.is_empty());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("Allow safe"));
+
+        fs::write(
+            dir.join(".config.data"),
+            "System.Scripting.Mode = 1\nSystem.Scripting.AutoActions = 0\n",
+        )
+        .unwrap();
+        let merged = read_scripting_prefs_in(&dir);
+        assert_eq!(merged.mode.as_deref(), Some("Local (1)"));
+        assert_eq!(merged.auto_actions.as_deref(), Some("Allow all (2)"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

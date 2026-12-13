@@ -491,3 +491,64 @@ def test_quick_export_and_transcribe_strict_param_types():
 
         s.op({"op": "transcribe", "media": ["A001_RAW.MOV"], "speakerDetection": False})
         assert s.exec("result = [c.transcribe_calls for c in mp.GetRootFolder().GetClipList() if c.GetName() == 'A001_RAW.MOV'][0]") == [["transcribe", False]]
+
+
+def test_quick_export_preview_tracks_batch_timeline_switches():
+    with Serval() as s:
+        batch = [{"op": "set_timeline", "name": "Secondary Cut"}, {"op": "quick_export", "preset": "H.264"}]
+        dry = s.do(batch, "--dry-run")["data"]["results"][1]["result"]
+        assert dry["timeline"] == "Secondary Cut" and "timelineDependsOnEarlierOp" not in dry, dry
+        live = s.do(batch)["data"]["results"][1]["result"]
+        assert live["timeline"] == "Secondary Cut", live
+
+        for switch_op, expected in (
+            ({"op": "create_timeline", "name": "New Cut"}, "New Cut"),
+            ({"op": "duplicate_timeline", "name": "Dup Cut"}, "Dup Cut"),
+            ({"op": "import_timeline", "path": s.path("in.otio"), "timelineName": "Imp Cut"}, "Imp Cut"),
+            ({"op": "import_timeline", "path": s.path("in.otio"), "options": {"timelineName": "Opt Cut"}}, "Opt Cut"),
+        ):
+            r1 = s.do([switch_op, {"op": "quick_export", "preset": "H.264"}], "--dry-run")["data"]["results"][1]["result"]
+            assert r1["timeline"] == expected and "timelineDependsOnEarlierOp" not in r1, (switch_op, r1)
+
+        for uncertain_op in (
+            {"op": "exec", "code": "result = 1"},
+            {"op": "import_timeline", "path": s.path("in.otio")},
+        ):
+            r1 = s.do([uncertain_op, {"op": "quick_export", "preset": "H.264"}], "--dry-run")["data"]["results"][1]["result"]
+            assert r1["timeline"] is None and r1["timelineDependsOnEarlierOp"] is True, (uncertain_op, r1)
+
+        recovered = s.do([
+            {"op": "exec", "code": "result = 1"},
+            {"op": "set_timeline", "name": "Main Cut"},
+            {"op": "quick_export", "preset": "H.264"},
+        ], "--dry-run")["data"]["results"][2]["result"]
+        assert recovered["timeline"] == "Main Cut" and "timelineDependsOnEarlierOp" not in recovered, recovered
+
+
+def test_missing_resolve_apis_report_unsupported_api():
+    with Serval() as s:
+        s.exec("resolve.GetExtrasPackages = lambda: []")
+        assert s.data("extras") == {"count": 0, "installed": 0, "packages": []}
+        s.exec("del resolve.GetExtrasPackages\ntype(resolve).GetExtrasPackages = None")
+        s.err("UNSUPPORTED_API", "extras")
+
+    with Serval() as s:
+        s.exec("""
+type(resolve).InstallExtrasPackage = None
+type(timeline).DetectSceneCuts = None
+type(timeline).CreateSubtitlesFromAudio = None
+type(resolve).ValidateDCTL = None
+type(project).RefreshLUTList = None
+""")
+        s.env["SERVAL_LUT_DIR"] = s.path("luts")
+        os.makedirs(s.env["SERVAL_LUT_DIR"], exist_ok=True)
+        for spec in (
+            {"op": "install_extras", "name": "AI Voice Training", "confirmDownload": True},
+            {"op": "detect_scene_cuts"},
+            {"op": "create_subtitles"},
+            {"op": "validate_dctl", "source": "DEFINE_DCTL"},
+            {"op": "write_lut_file", "name": "fx.dctl", "content": "DEFINE_DCTL"},
+            {"op": "refresh_luts"},
+        ):
+            s.fails(spec, "UNSUPPORTED_API")
+        s.fails({"op": "write_lut_file", "name": "fx.dctl", "content": "DEFINE_DCTL"}, "UNSUPPORTED_API", "--dry-run")

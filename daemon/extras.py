@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
-from resolve_core import ServalError, iter_values, safe
+from resolve_core import ServalError, iter_values, resolve_method
 
 _IN_PROGRESS = ("downloading", "installing")
 _SKIP_STATUSES = ("installed", *_IN_PROGRESS)
@@ -11,7 +11,7 @@ _FIELDS = ("name", "status", "description", "downloadSize", "installedSize")
 
 def _packages(resolve: Any) -> List[Dict[str, Any]]:
     packages = []
-    for raw in iter_values(safe(resolve.GetExtrasPackages)):
+    for raw in iter_values(resolve_method(resolve, "GetExtrasPackages")()):
         if not isinstance(raw, dict) or not raw.get("name"):
             continue
         pkg = {k: raw[k] for k in _FIELDS if raw.get(k) not in (None, "")}
@@ -68,5 +68,5 @@ def op_install_extras(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     status = pkg.get("status")
     if status in _SKIP_STATUSES:
         return {"ok": True, "name": pkg["name"], "skipped": True, "status": status}
-    queued = bool(resolve.InstallExtrasPackage(pkg["name"]))
+    queued = bool(resolve_method(resolve, "InstallExtrasPackage")(pkg["name"]))
     return {"ok": queued, "name": pkg["name"], "queued": queued, "downloadSize": pkg.get("downloadSize")}

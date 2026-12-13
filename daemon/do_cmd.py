@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from resolve_core import ServalError, get_project, get_timeline, obj_key, require_object, safe
 from audit_log import append_audit_log
+from jobs import UNKNOWN_TIMELINE
 from lut_files import lut_dir_context
 from ops import run_op
 
@@ -83,6 +84,22 @@ def is_dry_run(args: Dict[str, Any]) -> bool:
     return bool(args.get("dry_run", False))
 
 
+def _next_preview_timeline(current: Any, spec: Dict[str, Any]) -> Any:
+    op = spec.get("op")
+    if op in ("set_timeline", "create_timeline", "duplicate_timeline"):
+        name = spec.get("name")
+        return name if isinstance(name, str) and name.strip() else UNKNOWN_TIMELINE
+    if op == "import_timeline":
+        opts = spec.get("options")
+        name = spec.get("timelineName")
+        if name is None and isinstance(opts, dict):
+            name = opts.get("timelineName")
+        return name if isinstance(name, str) and name.strip() else UNKNOWN_TIMELINE
+    if op in ("exec", "load_project"):
+        return UNKNOWN_TIMELINE
+    return current
+
+
 def cmd_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     with lut_dir_context(args["lutDir"]) if "lutDir" in args else contextlib.nullcontext():
         return _run_do(resolve, args)
@@ -133,13 +150,17 @@ def _run_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
                 exc.details = {**(exc.details or {}), "auditError": audit_error}
             raise
 
+    preview_tl: Any = None
     for idx, spec in enumerate(ops):
         t0 = time.perf_counter()
         try:
-            res = run_op(resolve, require_object(spec, f"Operation #{idx}"), dry_run=dry_run)
+            obj_spec = require_object(spec, f"Operation #{idx}")
+            res = run_op(resolve, obj_spec, dry_run=dry_run, preview_timeline=preview_tl if dry_run else None)
             step_ok = not (isinstance(res, dict) and res.get("ok") is False)
             if not step_ok:
                 failed += 1
+            elif dry_run:
+                preview_tl = _next_preview_timeline(preview_tl, obj_spec)
             results.append({
                 "index": idx,
                 "op": spec.get("op"),

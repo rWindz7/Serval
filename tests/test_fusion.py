@@ -203,3 +203,32 @@ def test_fusion_load_failure_stops_batch_before_import():
         assert partial["data"]["results"][0]["result"]["applied"] == 1 and partial["data"]["results"][0]["result"]["failedCount"] == 1
         title_after = s.data("fusion", "--target", "V3:0")["items"][0]["comps"][0]["tools"][0]["inputs"]["StyledText"]
         assert title_after == "Keep me", title_after
+
+
+def test_fusion_comp_numeric_name_ambiguity():
+    with Serval() as s:
+        s.op({"op": "add_fusion_comp", "target": "V3:0"})
+        s.op({"op": "rename_fusion_comp", "target": "V3:0", "comp": 2, "name": "1"})
+        names = lambda: [c["name"] for c in s.data("fusion", "--target", "V3:0")["items"][0]["comps"]]
+        assert names() == ["Composition 1", "1"]
+
+        for spec in (
+            {"op": "delete_fusion_comp", "target": "V3:0", "comp": "1"},
+            {"op": "load_fusion_comp", "target": "V3:0", "comp": "1"},
+            {"op": "rename_fusion_comp", "target": "V3:0", "comp": "1", "name": "Other"},
+            {"op": "fusion_set_inputs", "target": "V3:0", "comp": "1", "tool": "Template", "inputs": {"Size": 0.1}},
+        ):
+            res = s.op(spec, expect_ok=False)
+            assert res["failed"][0]["reason"] == "ambiguous_comp", (spec, res)
+            assert res["failed"][0]["byIndex"] == "Composition 1" and res["failed"][0]["byName"] == "1", res
+        assert names() == ["Composition 1", "1"]
+
+        read_exact = s.data("fusion", "--target", "V3:0", "--comp", "1")["items"][0]["comps"]
+        assert len(read_exact) == 1 and read_exact[0]["index"] == 2 and read_exact[0]["name"] == "1", read_exact
+
+        s.op({"op": "delete_fusion_comp", "target": "V3:0", "comp": 2})
+        assert names() == ["Composition 1"]
+
+        s.op({"op": "add_fusion_comp", "target": "V3:0"})
+        read_idx = s.data("fusion", "--target", "V3:0", "--comp", "2")["items"][0]["comps"]
+        assert len(read_idx) == 1 and read_idx[0]["index"] == 2 and read_idx[0]["name"] == "Composition 2", read_idx

@@ -203,3 +203,27 @@ def test_version_matches_manifests():
     for flag in ("--version", "-V"):
         p, _ = run_cli([flag], dict(os.environ))
         assert p.returncode == 0 and p.stdout == f"serval {cargo_version}\n", (p.returncode, p.stdout)
+
+
+def test_doctor_auto_actions_without_mode_and_launch_timeout():
+    if sys.platform != "win32":
+        with Serval() as s:
+            rel = (
+                "Library/Preferences/Blackmagic Design/DaVinci Resolve/"
+                if sys.platform == "darwin"
+                else ".local/share/DaVinciResolve/configs/"
+            )
+            s.env["HOME"] = s.tmp
+            s.write(rel + "config.dat", "System.Scripting.AutoActions = 2\n")
+            doc = s.data("doctor", "--no-probe")
+            assert doc["scriptingMode"] is None and doc["scriptingAutoActions"] == "Allow all (2)", doc
+            assert any("Allow safe" in w for w in doc["warnings"]), doc
+
+        with Serval() as s:
+            for name, outcome in (("pgrep", 0), ("open", 1)):
+                os.chmod(s.write(name, f"#!/bin/sh\nexit {outcome}\n"), 0o700)
+            s.env["PATH"] = s.tmp + os.pathsep + os.environ["PATH"]
+            with open(s.env["SERVAL_MOCK_DVR"], "a", encoding="utf-8") as fh:
+                fh.write("\nimport time\ndef scriptapp(name):\n    time.sleep(2)\n    return _INSTANCE\n")
+            late = s.call("launch", "--timeout", "1")
+            assert late["ok"] is False and late["alreadyRunning"] is True and late["launched"] is False and late["connected"] is False, late

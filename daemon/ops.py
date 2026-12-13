@@ -9,13 +9,13 @@ import fusion_ops
 import item_ops
 import lut_files
 import jobs
+import read_cmds
 import timeline_ops
 import wf_conform
 import wf_media
 import wf_render
 import wf_replace
 from exec_sandbox import cmd_exec
-from read_cmds import cmd_frame, cmd_thumbs
 from resolve_core import ServalError, abs_path, get_project, get_timeline, page_guard, require, require_list, resolve_target_items, safe
 
 
@@ -26,6 +26,7 @@ class Op(NamedTuple):
     run: Callable[..., Any]
     aliases: Tuple[Tuple[str, str], ...] = ()
     repair: Optional[Callable[[Dict[str, Any], List[str]], None]] = None
+    uses_preview_timeline: bool = False
 
 
 def _repair_op_spec(entry: Op, raw_spec: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
@@ -168,7 +169,7 @@ def _check_track_batch(value: Tuple[str, Any]) -> Callable[[str, Dict[str, Any]]
     return check
 
 
-def run_op(resolve: Any, spec: Dict[str, Any], *, dry_run: bool = False) -> Any:
+def run_op(resolve: Any, spec: Dict[str, Any], *, dry_run: bool = False, preview_timeline: Any = None) -> Any:
     op = spec.get("op")
     if not isinstance(op, str) or not op:
         raise ServalError(
@@ -184,7 +185,10 @@ def run_op(resolve: Any, spec: Dict[str, Any], *, dry_run: bool = False) -> Any:
     eff_dry = bool(dry_run or spec.get("dryRun", False))
     explicit_page = spec.get("requirePage")
     with page_guard(resolve, explicit_page if not eff_dry else None) as page_switched:
-        res = entry.run(resolve, spec, dry_run=eff_dry)
+        if entry.uses_preview_timeline:
+            res = entry.run(resolve, spec, dry_run=eff_dry, preview_timeline=preview_timeline)
+        else:
+            res = entry.run(resolve, spec, dry_run=eff_dry)
     if isinstance(res, dict):
         if repairs:
             res["repairedParams"] = repairs
@@ -234,17 +238,20 @@ def _standard(
     required: Tuple[Tuple[str, Any], ...] = (),
     numeric: Optional[Dict[str, Callable[[Any], Any]]] = None,
     check: Optional[Callable[[str, Dict[str, Any]], None]] = None,
-    preview: Callable[[Any, Dict[str, Any]], Any] = _target_preview,
+    preview: Callable[..., Any] = _target_preview,
+    uses_preview_timeline: bool = False,
 ) -> Op:
-    def run(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Any:
+    def run(resolve: Any, spec: Dict[str, Any], *, dry_run: bool, preview_timeline: Any = None) -> Any:
         op = spec["op"]
         _check_required(op, spec, required)
         if check:
             check(op, spec)
         _check_numeric(spec, numeric or {})
-        return preview(resolve, spec) if dry_run else fn(resolve, spec)
+        if dry_run:
+            return preview(resolve, spec, preview_timeline=preview_timeline) if uses_preview_timeline else preview(resolve, spec)
+        return fn(resolve, spec)
 
-    return Op(run, aliases, repair)
+    return Op(run, aliases, repair, uses_preview_timeline)
 
 
 _NAME = (("name", _TEXT),)
@@ -361,6 +368,7 @@ OPS: Dict[str, Op] = {
         jobs.op_quick_export,
         required=(("preset", _TEXT),),
         preview=jobs.preview_quick_export,
+        uses_preview_timeline=True,
     ),
     "set_lut": _standard(
         item_ops.items_op("SetLUT", lambda spec: (int(spec.get("node", 1)), spec["path"]), node_graph=True),
@@ -409,8 +417,13 @@ OPS: Dict[str, Op] = {
     "add_render_job": _standard(lambda r, _s: {"jobId": get_project(r).AddRenderJob()}),
     "start_render": _standard(timeline_ops.op_start_render),
     "stop_render": _standard(timeline_ops.op_stop_render),
-    "export_frame": _standard(cmd_frame, required=(("out", _TEXT),), numeric={"offset": int, "max_dim": int, "quality": int}),
-    "export_thumbnails": _standard(cmd_thumbs, required=(("out", _TEXT),), numeric={"max_dim": int, "quality": int, "count": int, "start": int, "end": int}),
+    "export_frame": _standard(read_cmds.cmd_frame, required=(("out", _TEXT),), numeric={"offset": int, "max_dim": int, "quality": int}),
+    "export_thumbnails": _standard(
+        read_cmds.cmd_thumbs,
+        required=(("out", _TEXT),),
+        check=read_cmds.check_thumbs,
+        numeric={"max_dim": int, "quality": int, "count": int, "start": int, "end": int},
+    ),
     "exec": _standard(cmd_exec, required=(("code", _TEXT),), numeric={"timeout": float}),
 }
 KNOWN_OPS = tuple(OPS)

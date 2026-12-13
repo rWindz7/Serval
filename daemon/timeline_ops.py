@@ -182,7 +182,7 @@ def insert_op(method: str, takes_name: bool = True) -> Callable[[Any, Dict[str, 
 
 
 def op_validate_dctl(resolve: Any, spec: Dict[str, Any]) -> Any:
-    err = resolve.ValidateDCTL(spec["source"])
+    err = resolve_method(resolve, "ValidateDCTL")(spec["source"])
     return {"valid": err is None, "error": err}
 
 

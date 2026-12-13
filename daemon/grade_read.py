@@ -94,6 +94,10 @@ def cmd_grade(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         if track is not None:
             out["track"] = track
         out["nodes"] = _nodes(resolve, safe(item.GetNodeGraph), item)
-    settings = safe(proj.GetSettings)
-    out["colorManagement"] = color_management(settings) if isinstance(settings, dict) else {}
+    proj_settings = safe(proj.GetSettings)
+    tl_settings = safe(tl.GetSettings)
+    settings: Dict[str, Any] = dict(proj_settings) if isinstance(proj_settings, dict) else {}
+    if isinstance(tl_settings, dict) and tl_settings.get("useCustomSettings") == "1":
+        settings.update(tl_settings)
+    out["colorManagement"] = color_management(settings) if settings else {}
     return out
