@@ -10,8 +10,14 @@ class MockGraph:
         self.enabled = {1: True}
         self.drx = []
         self.reset_count = 0
+        self.tools = {}
+        self.colors = {}
+        self.cache = {}
 
     def GetNumNodes(self): return 2
+    def GetToolsInNode(self, idx): return list(self.tools.get(idx, []))
+    def GetNodeColor(self, idx): return self.colors.get(idx, "")
+    def GetNodeCacheMode(self, idx): return self.cache.get(idx, -1.0)
     def SetLUT(self, idx, path): self.luts[idx] = path; return True
     def GetLUT(self, idx): return self.luts.get(idx, "")
     def SetNodeLabel(self, idx, label): self.labels[idx] = label; return True
@@ -57,6 +63,10 @@ class MockMediaPoolItem:
         self.replace_calls.append(("replace", path))
         self._props["File Path"] = path
         return True
+    def ExportFrame(self, offset, opts=None):
+        with open(opts["filePath"], "wb") as fh:
+            fh.write(f"FAKEJPG_MPI:{self._uid}:{offset}".encode())
+        return {"success": True, "width": 1920, "height": 1080}
     def ReplaceClipPreserveSubClip(self, path):
         self.replace_calls.append(("preserve", path))
         self._props["File Path"] = path
@@ -207,6 +217,11 @@ class MockItem:
             return False
         return self._markers.pop(frame, None) is not None
     def GetNodeGraph(self, layer=None): return self._graph
+    def GetTrackTypeAndIndex(self): return [self._tt, self._ti]
+    def GetCDL(self, idx):
+        if self._cdl.get("NodeIndex") == idx:
+            return dict(self._cdl)
+        return {"NodeIndex": idx, "Slope": "1.000000 1.000000 1.000000", "Offset": "0.000000 0.000000 0.000000", "Power": "1.000000 1.000000 1.000000", "Saturation": 1.0}
     def SetCDL(self, cdl):
         if self._tt == "transition":
             return False
@@ -258,7 +273,7 @@ class MockItem:
     def ExportFrame(self, offset, opts=None):
         fp = opts["filePath"]
         with open(fp, "wb") as fh:
-            fh.write(b"FAKEJPG_CLIP")
+            fh.write(f"FAKEJPG_CLIP:{offset}".encode())
         return {"success": True, "width": 640, "height": 360}
 
 class MockTimeline:
@@ -311,9 +326,11 @@ class MockTimeline:
         self.link_calls = []
         self.exports = []
         self.deleted_clips = []
+        self.graph = MockGraph()
 
     def GetUniqueId(self): return self._uid
     def GetName(self): return self._name
+    def GetNodeGraph(self): return self.graph
     def GetStartFrame(self): return 86400
     def GetEndFrame(self): return 87000
     def GetCurrentTimecode(self): return self._tc
@@ -401,6 +418,17 @@ class MockTimeline:
         with open(fp, "wb") as fh:
             fh.write(f"FAKESHEET:{frames}".encode())
         return {"success": True, "width": 1280, "height": 720, "columns": 2, "rows": 2, "cellWidth": 640, "cellHeight": 360}
+
+class MockPhoto:
+    def GetUniqueId(self): return "photo-1"
+    def GetName(self): return "Still_01.jpg"
+    def ExportFrame(self, opts=None):
+        with open(opts["filePath"], "wb") as fh:
+            fh.write(b"FAKEJPG_PHOTO")
+        return {"success": True, "width": 4000, "height": 3000}
+
+class MockPhotoAlbum:
+    def GetCurrentItem(self): return MockPhoto()
 
 class MockFolder:
     def __init__(self, name="Master", clips=None, subs=None):
@@ -528,7 +556,30 @@ class MockProject:
         self.start_render_calls = 0
         self.render_job_timelines = []
         self.start_render_timelines = []
+        self.lut_refreshes = 0
+        self.photo_album = MockPhotoAlbum()
+        self.settings = {
+            "colorScienceMode": "davinciYRGBColorManagedv2",
+            "isAutoColorManage": "0",
+            "rcmPresetMode": "Custom",
+            "separateColorSpaceAndGamma": "0",
+            "colorSpaceInput": "Rec.709 Gamma 2.4",
+            "colorSpaceInputGamma": "",
+            "colorSpaceTimeline": "DaVinci WG/Intermediate",
+            "colorSpaceTimelineGamma": "",
+            "colorSpaceOutput": "Rec.709 Gamma 2.4",
+            "colorSpaceOutputGamma": "",
+            "colorSpaceOutputToneMapping": "DaVinci",
+            "inputDRT": "None",
+            "outputDRT": "DaVinci",
+            "colorAcesIDT": "No Input Transform",
+            "colorAcesODT": "No Output Transform",
+            "timelineFrameRate": "24",
+        }
     def GetName(self): return self._name
+    def GetSettings(self): return dict(self.settings)
+    def RefreshLUTList(self): self.lut_refreshes += 1; return True
+    def GetCurrentPhotoAlbum(self): return self.photo_album
     def GetCurrentTimeline(self): return self._current
     def SetCurrentTimeline(self, tl): self._current = tl; return True
     def GetTimelineCount(self): return len(self._timelines)
@@ -576,12 +627,21 @@ class MockResolve:
     EXPORT_ALE = 8
     EXPORT_NONE = 0
     EXPORT_AAF_NEW = 1
+    CACHE_AUTO_ENABLED = -1.0
+    CACHE_DISABLED = 0.0
+    CACHE_ENABLED = 1.0
 
     def __init__(self):
         self._page = "edit"
         self._proj = MockProject()
         self._pm = MockPM(self._proj)
         self._valid_pages = {"media", "cut", "edit", "fusion", "color", "fairlight", "deliver"}
+        self.extras = [
+            {"name": "AI Slate ID", "description": "AI Slate ID", "status": "installed", "progress": 1.0, "downloadSize": 5643811969, "installedSize": 5643683348},
+            {"name": "AI Voice Training", "description": "Training for Voice Conversion", "status": "notInstalled", "progress": 0.0, "downloadSize": 328000860, "installedSize": 700415745},
+            {"name": "AI Depth Map", "description": "AI Depth Map", "status": "downloading", "progress": 0.25, "downloadSize": 900000000, "installedSize": 1200000000},
+        ]
+        self.installs = []
     def GetProductName(self): return "DaVinci Resolve Studio"
     def GetVersionString(self): return "21.2.1.0001"
     def GetCurrentPage(self): return self._page
@@ -592,6 +652,10 @@ class MockResolve:
         return True
     def GetProjectManager(self): return self._pm
     def Fusion(self): return None
+    def GetExtrasPackages(self): return [dict(p) for p in self.extras]
+    def InstallExtrasPackage(self, name):
+        self.installs.append(name)
+        return any(p["name"] == name for p in self.extras)
     def ValidateDCTL(self, src): return None if "DEFINE_DCTL" in src else "syntax error"
 
 _INSTANCE = MockResolve()

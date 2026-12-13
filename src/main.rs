@@ -44,9 +44,14 @@ COMMANDS:
   do [--ops JSON | --file PATH | --stdin] [--dry-run] [--snapshot] [--continue-on-error]
                                           Execute (or dry-run preview) a batch of Resolve 21.2 ops in one turn
   frame --out PATH [--offset N | --tc TC] [--max-dim N] [--quality 1-100] [--roi x,y,w,h] [--target SEL] [--timeline NAME]
+        [--source timeline|item|clip|photo] [--clip NAME|ID]
                                           Export frame via Resolve 21.2 native ExportFrame (any page)
-  thumbs --out PATH --frames 0,24,48 [--max-dim N] [--quality 1-100] [--timeline NAME]
+  thumbs --out PATH [--frames 0,24,48 | --count N [--start F] [--end F]] [--max-dim N] [--quality 1-100] [--timeline NAME]
                                           Export labelled thumbnail sheet via native ExportThumbnails
+  grade [--target SEL] [--source item|timeline] [--timeline NAME]
+                                          Read a node graph (tools, labels, LUTs, CDL) and color management
+  luts [--kind lut|dctl|all]              List LUT and DCTL files under Resolve's LUT folder
+  extras                                  List Extras packages (AI models) and their install status
   diff --a TL1 [--b TL2] --frames 0,24,48 [--max-dim N] [--quality 1-100] [--out-dir DIR]
                                           Compare two timelines frame-by-frame (ExportFrame + PSNR, restores active timeline)
   exec [--code PY | --file PATH | --stdin] [--timeout SEC]
@@ -65,6 +70,7 @@ ENV:
   SERVAL_PYTHON       Python interpreter for daemon (default: ResolvePython)
   SERVAL_DAEMON       Override path to daemon/serval_daemon.py
   SERVAL_API_DIR      Override directory containing DaVinciResolveScript.pyi, FusionTools.md and the --doc/--changelog files
+  SERVAL_LUT_DIR      Override Resolve's LUT folder used by luts and the LUT file ops
   SERVAL_AUDIT_LOG    JSONL write audit log path (default: ~/.local/state/serval/audit.jsonl; 'off' to disable)
   RESOLVE_SCRIPT_LIB  Override path to fusionscript.so"
     );

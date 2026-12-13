@@ -5,7 +5,9 @@ import math
 import os
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
+import extras
 import item_ops
+import lut_files
 import timeline_ops
 import wf_conform
 import wf_media
@@ -339,6 +341,15 @@ OPS: Dict[str, Op] = {
         numeric={"node": int},
     ),
     "reset_grades": _standard(item_ops.items_op("ResetAllGrades", node_graph=True)),
+    "write_lut_file": _standard(
+        lut_files.op_write_lut_file,
+        required=(("name", _TEXT), ("content", str)),
+        check=lut_files.check_lut_file,
+        preview=lut_files.preview_lut_file,
+    ),
+    "delete_lut_file": _standard(lut_files.op_delete_lut_file, required=_NAME, check=lut_files.check_lut_file, preview=lut_files.preview_lut_file),
+    "refresh_luts": _standard(lut_files.op_refresh_luts),
+    "install_extras": _standard(extras.op_install_extras, required=_NAME, preview=extras.preview_install_extras),
     "validate_dctl": _standard(timeline_ops.op_validate_dctl, required=(("source", str),), preview=timeline_ops.preview_validate_dctl),
     "load_render_preset": _standard(timeline_ops.op_load_render_preset, required=_NAME),
     "set_render_settings": _standard(timeline_ops.op_set_render_settings, required=(("settings", dict),)),
@@ -346,7 +357,7 @@ OPS: Dict[str, Op] = {
     "start_render": _standard(timeline_ops.op_start_render),
     "stop_render": _standard(timeline_ops.op_stop_render),
     "export_frame": _standard(cmd_frame, required=(("out", _TEXT),), numeric={"offset": int, "max_dim": int, "quality": int}),
-    "export_thumbnails": _standard(cmd_thumbs, required=(("out", _TEXT), ("frames", list)), numeric={"max_dim": int, "quality": int}),
+    "export_thumbnails": _standard(cmd_thumbs, required=(("out", _TEXT),), numeric={"max_dim": int, "quality": int, "count": int, "start": int, "end": int}),
     "exec": _standard(cmd_exec, required=(("code", _TEXT),), numeric={"timeout": float}),
 }
 KNOWN_OPS = tuple(OPS)
