@@ -19,11 +19,11 @@ DaVinci Resolve Studio 21.2+
 
 ## 能做什么
 
-- **一次调用读完整个工作区。** `serval inspect` 返回项目、当前时间线、每条轨道的元数据和片段。`serval audit` 返回只读的 conform 体检报告，包括离线素材、变速和倒放片段、分辨率和帧率不一致、启用中的 take，以及复合片段。`serval fusion`、`serval grade` 和 `serval jobs` 分别读取 Fusion 合成、带当前色彩管理设置的节点图，以及 AI 任务和渲染任务的状态。
-- **一次调用跑完一批编辑。** `serval do` 接收一个 JSON 操作列表，一次往返全部执行。它支持 85 种操作，覆盖修剪、变速、淡入淡出、转场、CDL 调色、标记、渲染任务、基于 take 的 conform、Fusion 合成编辑、LUT 文件和 Resolve 的 AI 任务。
+- **一次调用读完整个工作区。** `serval inspect` 返回项目、当前时间线、每条轨道的元数据、片段，以及可选的 `--include-transcript` 转写文本与说话人。`serval audit` 返回只读的 conform 体检报告，包括离线素材、变速和倒放片段、分辨率和帧率不一致、启用中的 take，以及复合片段。`serval fusion`、`serval grade`（支持时间线、片段、照片、节点栈层及按时间码/轨道选片）、`serval luts`（含 `--read` 读取 DCTL 源文件）和 `serval jobs` 分别读取 Fusion 合成、带当前色彩管理设置的节点图、LUT/DCTL 文件，以及 AI 任务和渲染任务的状态。
+- **一次调用跑完一批编辑。** `serval do` 接收一个 JSON 操作列表，一次往返全部执行。它支持 87 种操作，覆盖修剪、变速、淡入淡出、转场、CDL 调色、标记、渲染任务、基于 take 的 conform、Fusion 合成编辑、LUT/DCTL 文件、转写读取和 Resolve 的 AI 任务。默认在首个操作失败（包括返回结构化 `ok: false`）时停止后续步骤；传入 `--continue-on-error` 可继续执行。
 - **每次写入都能先预览、先备份。** `--dry-run` 只报告会改什么，不向 Resolve 写入任何东西。`--snapshot` 先复制一份时间线。Serval 从不自行调用 `SaveProject()`。
-- **agent 能看到结果。** `serval frame` 和 `serval thumbs` 用 Resolve 原生的 `ExportFrame` 和 `ExportThumbnails` 导出单帧或带标注的缩略图拼板，在任何页面都能用。`serval diff` 用 PSNR 逐帧比较两条时间线。
-- **不开 Resolve 也能查 API。** `serval api` 用 Rust 搜索本地的 `DaVinciResolveScript.pyi` 和 `FusionTools.md`，约 6 ms。`serval api --doc` 和 `--changelog` 读取本地 Developer 目录里的 README、DCTL 与 Fusion 工具参考，以及脚本 API 更新日志。
+- **agent 能看到结果。** `serval frame` 和 `serval thumbs` 用 Resolve 原生的 `ExportFrame` 和 `ExportThumbnails` 导出单帧或带标注的缩略图拼板，支持时间线（含时间码范围）、时间线片段、媒体池源片和相册，在任何页面都能用。`serval diff` 用 PSNR 逐帧比较两条时间线。
+- **不开 Resolve 也能查 API。** `serval api` 用 Rust 搜索本地的 `DaVinciResolveScript.pyi`、`FusionTools.md`，以及 ResolveMCP 自带的 `fusion_api.pyi` 和 `ui_api.pyi`（`--stub resolve|fusion|ui|all`），约 6 ms。`serval api --doc` 和 `--changelog` 读取本地 Developer 目录里的 README、DCTL 与 Fusion 工具参考，以及脚本 API 更新日志。
 - **agent 能据此行动的错误信息。** 错误以 `{code, message, fix, retryable}` 返回。写错操作名时会给出最接近的几个名字。每次实际执行的 `serval do` 都会在本地 JSONL 审计日志里记一条，`serval audit --history` 可以读回。
 
 ## 为什么用 CLI 而不是 MCP server
@@ -172,7 +172,9 @@ serval inspect --all-clips --rich   # 全部片段，含合成模式和链接数
 serval audit                        # 只读的 conform 体检报告
 serval audit --history 20           # 最新的 20 条审计日志
 serval inspect --edit --tracks V1,A1 --range 01:00:00:00..01:00:10:00   # 源范围、速度、淡入淡出、片段标记
-serval grade --target V1:0          # 节点图和色彩管理
+serval inspect --include-transcript # 按片段区间映射的转写文本和说话人
+serval grade --target V1:0          # 节点图和色彩管理（支持 --source item|timeline|photo、--layer N、--tc TC、--track N）
+serval luts --read Film/look.dctl   # 读取 Resolve LUT 目录下的 DCTL 源文件
 serval jobs                         # 场景检测、转写、快速导出、渲染队列
 ```
 
@@ -215,7 +217,8 @@ serval frame --out /tmp/preview.jpg --offset 24 --max-dim 1280 --quality 85
 serval frame --out /tmp/crop.jpg --tc 01:00:05:00 --roi 0.25,0.25,0.5,0.5 --max-dim 800
 serval frame --out /tmp/item.jpg --target V1:0 --tc 01:00:05:00     # 从单个片段导出，加 --source clip 导出未调色的素材帧
 serval thumbs --out /tmp/sheet.jpg --frames 0,36,72,120 --max-dim 1920
-serval thumbs --out /tmp/even.jpg --count 12
+serval thumbs --out /tmp/even.jpg --count 12 --start 01:00:00:00 --end 01:01:00:00
+serval thumbs --out /tmp/clip.jpg --source clip --clip A001_RAW.mov --count 6
 serval diff --a v01 --b v02 --frames 150,640,800
 ```
 

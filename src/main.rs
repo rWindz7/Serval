@@ -39,10 +39,11 @@ COMMANDS:
   status                                  Check Resolve connection, version, page, project, timeline
   doctor [--no-probe]                     Diagnose Resolve paths, scripting prefs, daemon, and live connectivity
   launch [--timeout SEC]                  Start Resolve if it is not running, then wait until the daemon connects (default 60 s)
-  inspect [--window SEC] [--max-clips N] [--all-clips] [--rich] [--edit] [--tracks V1,A2] [--range A..B]
-          [--media] [--markers] [--render] [--all] [--timeline NAME]
+  inspect [--window SEC] [--max-clips N] [--all-clips] [--rich] [--edit] [--include-transcript]
+          [--tracks V1,A2] [--range A..B] [--media] [--markers] [--render] [--all] [--timeline NAME]
                                           One-shot compact workspace snapshot (includes per-track metadata);
                                           --edit adds source range, speed, fades, clip markers and flags;
+                                          --include-transcript adds clip-mapped spoken words and speakers;
                                           --range takes frames or timecodes and keeps overlapping clips
   audit [--timeline NAME | --history [N]] Read-only conform health check, or tail local JSONL write audit log
   do [--ops JSON | --file PATH | --stdin] [--dry-run] [--snapshot] [--continue-on-error]
@@ -50,11 +51,13 @@ COMMANDS:
   frame --out PATH [--offset N | --tc TC] [--max-dim N] [--quality 1-100] [--roi x,y,w,h] [--target SEL] [--timeline NAME]
         [--source timeline|item|clip|photo] [--clip NAME|ID]
                                           Export frame via Resolve 21.2 native ExportFrame (any page)
-  thumbs --out PATH [--frames 0,24,48 | --count N [--start F] [--end F]] [--max-dim N] [--quality 1-100] [--timeline NAME]
+  thumbs --out PATH [--frames 0,24,48 | --count N [--start F|TC] [--end F|TC]] [--max-dim N] [--quality 1-100]
+         [--target SEL] [--source timeline|item|clip|photo] [--clip NAME|ID] [--timeline NAME]
                                           Export labelled thumbnail sheet via native ExportThumbnails
-  grade [--target SEL] [--source item|timeline] [--timeline NAME]
+  grade [--target SEL] [--source item|timeline|photo] [--layer N] [--tc TC] [--track N] [--timeline NAME]
                                           Read a node graph (tools, labels, LUTs, CDL) and color management
-  luts [--kind lut|dctl|all]              List LUT and DCTL files under Resolve's LUT folder
+  luts [--kind lut|dctl|all | --read PATH]
+                                          List LUT/DCTL files under Resolve's LUT folder, or read a DCTL source file
   extras                                  List Extras packages (AI models) and their install status
   diff --a TL1 [--b TL2] --frames 0,24,48 [--max-dim N] [--quality 1-100] [--out-dir DIR]
                                           Compare two timelines frame-by-frame (ExportFrame + PSNR, restores active timeline)
@@ -64,7 +67,7 @@ COMMANDS:
                                           quick export, smart reframe, slate analysis, clone, render queue)
   exec [--code PY | --file PATH | --stdin] [--timeout SEC]
                                           Run arbitrary Python in resident ResolvePython (zero cold start)
-  api [QUERY] [--class NAME] [--stub resolve|fusion|all] [--limit N]
+  api [QUERY] [--class NAME] [--stub resolve|fusion|ui|all] [--limit N]
                                           Pure-Rust local search over Resolve 21.2 API stubs (~4–5 ms)
   api --doc readme|dctl|fusion-ref [--section HEADING]
                                           Heading outline of a Developer doc, or one section of it

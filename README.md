@@ -19,11 +19,11 @@ DaVinci Resolve Studio 21.2+
 
 ## What you get
 
-- **One call reads the whole workspace.** `serval inspect` returns the project, the current timeline, per-track metadata, and clips. `serval audit` returns a read-only conform health report: offline media, retimed and reversed clips, resolution and FPS mismatches, active takes, and compound clips. `serval fusion`, `serval grade` and `serval jobs` read Fusion comps, node graphs with the active color management, and the status of AI and render jobs.
-- **One call runs a batch of edits.** `serval do` takes a JSON list of operations and runs them in one round trip. It knows 85 operations, from trims, speed changes, fades, and transitions to CDL grades, markers, render jobs, take-based conform, Fusion comp edits, LUT files, and Resolve's AI jobs.
+- **One call reads the whole workspace.** `serval inspect` returns the project, the current timeline, per-track metadata, clips, and optional `--include-transcript` spoken text and speakers. `serval audit` returns a read-only conform health report: offline media, retimed and reversed clips, resolution and FPS mismatches, active takes, and compound clips. `serval fusion`, `serval grade` (timeline, clip, photo, node stack layers, or timecode/track lookup), `serval luts` (including `--read` for DCTL source files), and `serval jobs` read Fusion comps, node graphs with active color management, LUT/DCTL files, and the status of AI and render jobs.
+- **One call runs a batch of edits.** `serval do` takes a JSON list of operations and runs them in one round trip. It knows 87 operations, from trims, speed changes, fades, and transitions to CDL grades, markers, render jobs, take-based conform, Fusion comp edits, LUT/DCTL files, transcriptions, and Resolve's AI jobs. By default a batch stops on the first failing operation (including structured `ok: false` results); pass `--continue-on-error` to keep going.
 - **Every write can be previewed and backed up.** `--dry-run` reports what would change and writes nothing to Resolve. `--snapshot` duplicates the timeline first. Serval never calls `SaveProject()` on its own.
-- **The agent can see the result.** `serval frame` and `serval thumbs` export a frame or a labelled contact sheet with Resolve's native `ExportFrame` and `ExportThumbnails`, on any page. `serval diff` compares two timelines frame by frame with PSNR.
-- **API lookup without Resolve.** `serval api` searches the local `DaVinciResolveScript.pyi` and `FusionTools.md` in Rust, in about 6 ms. `serval api --doc` and `--changelog` read the local Developer README, the DCTL and Fusion tool references, and the scripting changelog.
+- **The agent can see the result.** `serval frame` and `serval thumbs` export a frame or a labelled contact sheet with Resolve's native `ExportFrame` and `ExportThumbnails`, across timelines (including timecode bounds), timeline items, media pool clips, and photo albums, on any page. `serval diff` compares two timelines frame by frame with PSNR.
+- **API lookup without Resolve.** `serval api` searches the local `DaVinciResolveScript.pyi`, `FusionTools.md`, and ResolveMCP's `fusion_api.pyi` and `ui_api.pyi` (`--stub resolve|fusion|ui|all`) in Rust, in about 6 ms. `serval api --doc` and `--changelog` read the local Developer README, the DCTL and Fusion tool references, and the scripting changelog.
 - **Errors an agent can act on.** Errors come back as `{code, message, fix, retryable}`. An unknown operation name returns the closest matches. Every live `serval do` writes an entry to a local JSONL audit log that `serval audit --history` reads back.
 
 ## Why a CLI instead of an MCP server
@@ -172,7 +172,9 @@ serval inspect --all-clips --rich   # every clip, with composite mode and link c
 serval audit                        # read-only conform health report
 serval audit --history 20           # the newest 20 audit log entries
 serval inspect --edit --tracks V1,A1 --range 01:00:00:00..01:00:10:00   # source range, speed, fades, clip markers
-serval grade --target V1:0          # node graph and color management
+serval inspect --include-transcript # clip-mapped transcription text and speakers
+serval grade --target V1:0          # node graph and color management (--source item|timeline|photo, --layer N, --tc TC, --track N)
+serval luts --read Film/look.dctl   # read a DCTL source file under Resolve's LUT folder
 serval jobs                         # scene detection, transcription, quick export, render queue
 ```
 
@@ -215,7 +217,8 @@ serval frame --out /tmp/preview.jpg --offset 24 --max-dim 1280 --quality 85
 serval frame --out /tmp/crop.jpg --tc 01:00:05:00 --roi 0.25,0.25,0.5,0.5 --max-dim 800
 serval frame --out /tmp/item.jpg --target V1:0 --tc 01:00:05:00     # from one clip, ungraded media with --source clip
 serval thumbs --out /tmp/sheet.jpg --frames 0,36,72,120 --max-dim 1920
-serval thumbs --out /tmp/even.jpg --count 12
+serval thumbs --out /tmp/even.jpg --count 12 --start 01:00:00:00 --end 01:01:00:00
+serval thumbs --out /tmp/clip.jpg --source clip --clip A001_RAW.mov --count 6
 serval diff --a v01 --b v02 --frames 150,640,800
 ```
 
