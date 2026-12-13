@@ -10,6 +10,7 @@ mod ipc;
 mod json;
 mod launch;
 mod output;
+mod zip_read;
 
 use std::env;
 use std::process::ExitCode;
