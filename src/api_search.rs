@@ -45,7 +45,7 @@ impl Stub {
     }
 }
 
-fn developer_dirs() -> Vec<PathBuf> {
+pub fn developer_dirs() -> Vec<PathBuf> {
     let mut dirs = vec![
         PathBuf::from("/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer"),
         PathBuf::from("/opt/resolve/Developer"),
