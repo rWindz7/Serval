@@ -255,7 +255,7 @@ serval daemon status    # 也可以是 start、stop、restart、log
 | `SERVAL_PYTHON` | 守护进程使用的 Python 解释器，默认是 Resolve 自带的 `ResolvePython`。 |
 | `SERVAL_DAEMON` | `daemon/serval_daemon.py` 的路径。 |
 | `SERVAL_API_DIR` | 存放 `DaVinciResolveScript.pyi`、`FusionTools.md`，以及 `api --doc` 和 `--changelog` 所读文件的目录。 |
-| `SERVAL_LUT_DIR` | Resolve 的 LUT 目录，供 `serval luts` 和 LUT 文件操作使用。 |
+| `SERVAL_LUT_DIR` | Resolve 的 LUT 目录，供 `serval luts` 和 LUT 文件操作使用。每次调用都以 CLI 的当前工作目录为基准解析相对路径。 |
 | `SERVAL_SOCKET`、`SERVAL_PID`、`SERVAL_LOG` | 守护进程的 socket（Windows 上是端点文件）、PID 文件和日志文件。 |
 | `SERVAL_AUDIT_LOG` | JSONL 审计日志路径。默认是 `~/.local/state/serval/audit.jsonl`，Windows 上是 `%LOCALAPPDATA%\serval\audit.jsonl`。设为 `off` 可关闭日志。 |
 | `RESOLVE_SCRIPT_LIB` | Resolve 的 `fusionscript.so` 或 `fusionscript.dll` 路径。 |

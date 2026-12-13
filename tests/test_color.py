@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 import os
+import subprocess
 import sys
 
-from serval_harness import Serval
+from serval_harness import BIN, Serval
 
 
 def test_frame_target_converts_timeline_position_to_item_offset():
@@ -215,6 +217,24 @@ def test_lut_dir_switch_and_unset_per_call():
         assert s.pid == pid
 
 
+def test_relative_lut_dir_uses_callers_working_directory():
+    with Serval(SERVAL_LUT_DIR="luts") as s:
+        def call(folder, *args):
+            output = subprocess.check_output([BIN, *args], cwd=s.path(folder), env=s.env, timeout=15)
+            return json.loads(output)["data"]
+
+        first = s.write("first/luts/Serval/test.dctl", "first")
+        second = s.write("second/luts/Serval/test.dctl", "second")
+        assert call("first", "luts", "--read", "Serval/test.dctl")["content"] == "first"
+        pid = s.pid
+        assert call("second", "luts", "--read", "Serval/test.dctl")["content"] == "second"
+        delete = ("do", "--ops", '[{"op":"delete_lut_file","name":"test.dctl"}]')
+        preview = call("second", *delete, "--dry-run")["results"][0]["result"]
+        assert os.path.samefile(preview["root"], s.path("second/luts"))
+        assert call("second", *delete)["failed"] == 0
+        assert s.pid == pid and os.path.isfile(first) and not os.path.exists(second)
+
+
 def test_extras_listing_and_guarded_install():
     with Serval() as s:
         ex = s.data("extras")
@@ -294,6 +314,34 @@ photo._cdl = {'NodeIndex': 1, 'Slope': '1.2 1 1', 'Offset': '0 0 0', 'Power': '1
         s.err("TARGET_NOT_FOUND", "grade", "--source", "photo")
         s.exec("type(project).GetCurrentPhotoAlbum = None")
         s.err("UNSUPPORTED_API", "grade", "--source", "photo")
+
+
+def test_thumbs_preview_resolves_source_and_bounds_without_export():
+    with Serval() as s:
+        base = {"op": "export_thumbnails", "out": s.path("new/sheet.jpg")}
+        for opts, code in (
+            ({"start": "01:00:05:00", "end": "01:00:02:00"}, "INVALID_PARAMS"),
+            ({"start": "01:00:05:00", "end": 10}, "INVALID_PARAMS"),
+            ({"end": 600}, "INVALID_PARAMS"),
+            ({"frames": [{"frameOffset": -1}]}, "INVALID_PARAMS"),
+            ({"frames": [{"frameOffset": 0, "label": 1}]}, "INVALID_PARAMS"),
+            ({"source": "photo", "frames": [4]}, "INVALID_PARAMS"),
+            ({"clip": "missing"}, "TARGET_NOT_FOUND"),
+            ({"target": "V1:0", "end": 120}, "INVALID_PARAMS"),
+        ):
+            for flags in (["--dry-run"], []):
+                s.fails({**base, **opts}, code, *flags)
+        preview = s.op({**base, "target": "V1:0", "count": 2}, "--dry-run")
+        assert preview["frames"] == [0, 119] and preview["targets"][0]["id"] == "v1-0"
+        s.exec("project.GetTimelineByIndex(2).GetEndFrame = lambda: 86448")
+        switch = {"op": "set_timeline", "name": "Secondary Cut"}
+        for spec, last in ((base, 47), ({**base, "timeline": "Main Cut"}, 599)):
+            steps = s.do([switch, {**spec, "count": 2}], "--dry-run")["data"]["results"]
+            assert steps[1]["result"]["frames"] == [0, last], steps
+        uncertain = s.do([{"op": "exec", "code": "result = 1"}, base], "--dry-run")["data"]["results"][1]["result"]
+        assert uncertain["timelineDependsOnEarlierOp"] and "frames" not in uncertain
+        assert s.data("status")["timeline"] == "Main Cut"
+        assert not os.path.exists(s.path("new"))
 
 
 def test_thumbs_multi_source_and_timecode_bounds():

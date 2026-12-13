@@ -467,7 +467,7 @@ def test_async_jobs_report_status():
 
 def test_quick_export_and_transcribe_strict_param_types():
     with Serval() as s:
-        for bad_bool in ("false", "true", 1, 0):
+        for bad_bool in ("false", "true", 1, 0, None):
             for extra in (["--dry-run"], []):
                 s.fails({"op": "quick_export", "preset": "YouTube 1080p", "enableUpload": bad_bool}, "INVALID_PARAMS", *extra)
                 s.fails({"op": "transcribe", "media": ["A001_RAW.MOV"], "speakerDetection": bad_bool}, "INVALID_PARAMS", *extra)
@@ -523,6 +523,18 @@ def test_quick_export_preview_tracks_batch_timeline_switches():
             {"op": "quick_export", "preset": "H.264"},
         ], "--dry-run")["data"]["results"][2]["result"]
         assert recovered["timeline"] == "Main Cut" and "timelineDependsOnEarlierOp" not in recovered, recovered
+
+
+def test_quick_export_preview_ignores_preview_only_switches():
+    with Serval() as s:
+        for flag in ("dryRun", "dry_run"):
+            batch = [
+                {"op": "set_timeline", "name": "Secondary Cut", flag: True},
+                {"op": "quick_export", "preset": "H.264"},
+            ]
+            for flags in (["--dry-run"], []):
+                steps = s.do(batch, *flags)["data"]["results"]
+                assert steps[1]["result"]["timeline"] == "Main Cut", steps
 
 
 def test_missing_resolve_apis_report_unsupported_api():

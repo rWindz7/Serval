@@ -85,6 +85,8 @@ def is_dry_run(args: Dict[str, Any]) -> bool:
 
 
 def _next_preview_timeline(current: Any, spec: Dict[str, Any]) -> Any:
+    if spec.get("dryRun", spec.get("dry_run", False)):
+        return current
     op = spec.get("op")
     if op in ("set_timeline", "create_timeline", "duplicate_timeline"):
         name = spec.get("name")

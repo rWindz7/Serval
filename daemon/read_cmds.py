@@ -855,8 +855,7 @@ def _validate_thumb_bound(val: Any, key: str, source: str, min_bound: int) -> Op
     raise ServalError(f"Parameter {key!r} has invalid type {type(val).__name__}", code="INVALID_PARAMS")
 
 
-def check_thumbs(op: str, spec: Dict[str, Any]) -> None:
-    source = _resolve_thumbs_source(spec)
+def _check_thumbs(spec: Dict[str, Any], source: str) -> None:
     frames = spec.get("frames")
     if frames is not None and any(spec.get(k) is not None for k in ("count", "start", "end")):
         raise ServalError("Pass either 'frames' or 'count' with optional 'start'/'end', not both", code="INVALID_PARAMS")
@@ -871,16 +870,11 @@ def check_thumbs(op: str, spec: Dict[str, Any]) -> None:
                         code="INVALID_PARAMS",
                     )
                 continue
-            if isinstance(entry, bool):
-                raise ServalError(f"frames[{idx}] must be an integer frame offset or object, got {entry!r}", code="INVALID_PARAMS")
-            if isinstance(entry, int):
-                if entry < 0:
-                    raise ServalError(f"frames[{idx}] must be >= 0, got {entry!r}", code="INVALID_PARAMS")
-            elif isinstance(entry, dict):
-                if not entry:
-                    raise ServalError(f"frames[{idx}] object must not be empty", code="INVALID_PARAMS")
-            else:
-                raise ServalError(f"frames[{idx}] must be an integer frame offset or object, got {entry!r}", code="INVALID_PARAMS")
+            offset = entry.get("frameOffset") if isinstance(entry, dict) else entry
+            if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+                raise ServalError(f"frames[{idx}] needs a non-negative integer frame offset", code="INVALID_PARAMS")
+            if isinstance(entry, dict) and entry.get("label") is not None and not isinstance(entry["label"], str):
+                raise ServalError(f"frames[{idx}].label must be a string", code="INVALID_PARAMS")
         return
     if spec.get("count") is not None:
         count = _int_arg(spec, "count", 12)
@@ -910,8 +904,6 @@ def _resolve_span_frames(
     proj: Any = None,
 ) -> List[int]:
     count = _int_arg(args, "count", 12)
-    if not 1 <= count <= MAX_THUMB_COUNT:
-        raise ServalError(f"'count' must be 1..{MAX_THUMB_COUNT}, got {count}", code="INVALID_PARAMS")
     if duration <= 0:
         raise ServalError(f"Thumbnail source {source!r} has no frames to sample", code="INVALID_PARAMS")
     last_offset = first_offset + duration - 1
@@ -935,15 +927,28 @@ def _resolve_span_frames(
     return _sample_span(first, last, count)
 
 
-def cmd_thumbs(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
+def cmd_thumbs(
+    resolve: Any, args: Dict[str, Any], *, dry_run: bool = False, preview_timeline: Any = None,
+) -> Dict[str, Any]:
     out_path = args.get("out")
     if not out_path:
         raise ServalError("Missing required 'out' file path")
-    check_thumbs("thumbs", args)
     source = _resolve_thumbs_source(args)
+    _check_thumbs(args, source)
     frames = args.get("frames")
     proj = get_project(resolve)
     info: Dict[str, Any] = {}
+    if source in ("timeline", "item"):
+        inherited = dry_run and not args.get("timeline") and preview_timeline is not None
+        name = preview_timeline if inherited else args.get("timeline")
+        if inherited and not isinstance(name, str):
+            return {"dryRun": True, "op": args["op"], "timelineDependsOnEarlierOp": True}
+        try:
+            tl = get_timeline(resolve, name, proj=proj)
+        except ServalError as exc:
+            if inherited and exc.code == "TIMELINE_NOT_FOUND":
+                return {"dryRun": True, "op": args["op"], "timeline": name, "timelineDependsOnEarlierOp": True}
+            raise
 
     if source == "photo":
         album = resolve_method(proj, "GetCurrentPhotoAlbum")()
@@ -978,7 +983,6 @@ def cmd_thumbs(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         export_fn = resolve_method(clip, "ExportThumbnails")
         info = {"source": source, "id": safe(clip.GetUniqueId), "name": safe(clip.GetName)}
     elif source == "item":
-        tl = get_timeline(resolve, args.get("timeline"), proj=proj)
         item = resolve_target_items(tl, args.get("target"))[0]
         if frames is None:
             duration = int(safe(item.GetDuration, 0) or 0)
@@ -991,11 +995,19 @@ def cmd_thumbs(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         export_fn = resolve_method(item, "ExportThumbnails")
         info = {"source": source, "id": safe(item.GetUniqueId), "name": safe(item.GetName)}
     else:
-        tl = get_timeline(resolve, args.get("timeline"), proj=proj)
         if frames is None:
             duration = int(safe(tl.GetEndFrame, 0) or 0) - int(safe(tl.GetStartFrame, 0) or 0)
             frames = _resolve_span_frames(args, first_offset=0, duration=duration, source=source, tl=tl, proj=proj)
         export_fn = resolve_method(tl, "ExportThumbnails")
+
+    if dry_run:
+        preview = {"dryRun": True, "op": args["op"], "wouldExecute": True, **info, "frames": frames}
+        if source in ("timeline", "item"):
+            preview["timeline"] = safe(tl.GetName)
+        if source == "item":
+            preview["wouldAffectCount"] = 1
+            preview["targets"] = [{"id": info["id"], "name": info["name"]}]
+        return preview
 
     out_path = _prepare_out_path(out_path)
     res = _require_export(export_fn(frames, _export_opts(out_path, args)), "ExportThumbnails")

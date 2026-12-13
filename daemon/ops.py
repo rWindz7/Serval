@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import difflib
 import math
+from functools import partial
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 import extras
@@ -427,8 +428,9 @@ OPS: Dict[str, Op] = {
     "export_thumbnails": _standard(
         read_cmds.cmd_thumbs,
         required=(("out", _TEXT),),
-        check=read_cmds.check_thumbs,
-        numeric={"max_dim": int, "quality": int, "count": int},
+        preview=partial(read_cmds.cmd_thumbs, dry_run=True),
+        uses_preview_timeline=True,
+        numeric={"max_dim": int, "quality": int},
     ),
     "exec": _standard(cmd_exec, required=(("code", _TEXT),), numeric={"timeout": float}),
 }

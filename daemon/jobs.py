@@ -97,13 +97,12 @@ def media_items(resolve: Any, spec: Dict[str, Any]) -> List[Any]:
 
 def check_transcribe(op: str, spec: Dict[str, Any]) -> None:
     check_media_target(op, spec)
-    if spec.get("speakerDetection") is not None:
+    if "speakerDetection" in spec:
         require(spec, "speakerDetection", bool, fix="Pass JSON true or false for 'speakerDetection'.")
 
 
 def op_transcribe(resolve: Any, spec: Dict[str, Any]) -> Any:
-    speaker = require(spec, "speakerDetection", bool, fix="Pass JSON true or false for 'speakerDetection'.") if spec.get("speakerDetection") is not None else None
-    args = (speaker,) if speaker is not None else ()
+    args = (spec["speakerDetection"],) if "speakerDetection" in spec else ()
     res = apply_to_items(media_items(resolve, spec), lambda mpi: resolve_method(mpi, "TranscribeAudio")(*args))
     res["status"] = job_status(get_project(resolve), "transcription")
     return res
@@ -160,13 +159,11 @@ def _quick_export_request(resolve: Any, spec: Dict[str, Any], *, resolve_timelin
         target_dir = require(spec, "targetDir", str)
         if target_dir.strip():
             settings["TargetDir"] = abs_path(target_dir)
-    for key, api_key, kind, fix in (
-        ("customName", "CustomName", str, None),
-        ("videoQuality", "VideoQuality", int, None),
-        ("enableUpload", "EnableUpload", bool, "Pass JSON true or false for 'enableUpload'."),
-    ):
+    for key, api_key, kind in (("customName", "CustomName", str), ("videoQuality", "VideoQuality", int)):
         if spec.get(key) is not None:
-            settings[api_key] = require(spec, key, kind, fix=fix)
+            settings[api_key] = require(spec, key, kind)
+    if "enableUpload" in spec:
+        settings["EnableUpload"] = require(spec, "enableUpload", bool, fix="Pass JSON true or false for 'enableUpload'.")
     timeline_name = safe(get_timeline(resolve, proj=proj).GetName) if resolve_timeline else None
     return {"project": proj, "preset": preset, "settings": settings, "timeline": timeline_name}
 

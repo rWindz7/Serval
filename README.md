@@ -255,7 +255,7 @@ serval daemon status    # or: start, stop, restart, log
 | `SERVAL_PYTHON` | Python interpreter for the daemon. Defaults to Resolve's bundled `ResolvePython`. |
 | `SERVAL_DAEMON` | Path to `daemon/serval_daemon.py`. |
 | `SERVAL_API_DIR` | Directory that contains `DaVinciResolveScript.pyi`, `FusionTools.md`, and the files `api --doc` and `--changelog` read. |
-| `SERVAL_LUT_DIR` | Resolve's LUT folder, for `serval luts` and the LUT file operations. |
+| `SERVAL_LUT_DIR` | Resolve's LUT folder for `serval luts` and LUT file operations. Each call resolves relative paths against the CLI's working directory. |
 | `SERVAL_SOCKET`, `SERVAL_PID`, `SERVAL_LOG` | Daemon socket (the endpoint file on Windows), PID file, and log file. |
 | `SERVAL_AUDIT_LOG` | JSONL audit log path. Defaults to `~/.local/state/serval/audit.jsonl`, or `%LOCALAPPDATA%\serval\audit.jsonl` on Windows. Set it to `off` to turn the log off. |
 | `RESOLVE_SCRIPT_LIB` | Path to Resolve's `fusionscript.so` or `fusionscript.dll`. |
