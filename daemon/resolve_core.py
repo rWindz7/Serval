@@ -110,6 +110,24 @@ def live(fn: Callable[[], Any], what: str) -> Any:
         raise StaleHandleError(f"{what} raised {type(exc).__name__}: {exc}") from exc
 
 
+def api_class(obj: Any) -> str:
+    head = str(obj).partition(" (")[0]
+    return head if head.isidentifier() else type(obj).__name__
+
+
+def resolve_method(obj: Any, name: str) -> Callable[..., Any]:
+    fn = getattr(obj, name, None)
+    if fn is None:
+        owner = api_class(obj)
+        raise ServalError(
+            f"{owner}.{name} is not available on this Resolve object",
+            code="UNSUPPORTED_API",
+            fix=f"Resolve returns None for unknown method names; check the spelling and owner class with `serval api {name}`.",
+            details={"class": owner, "method": name},
+        )
+    return fn
+
+
 def iter_values(obj: Any) -> List[Any]:
     """Handle Resolve remote API quirk where GetClipList/GetSubFolders can return a dict."""
     if obj is None:
@@ -177,11 +195,10 @@ def timeline_fps(tl: Any, proj: Any = None) -> float:
     for obj in (tl, proj):
         if obj is None:
             continue
-        raw = safe(lambda o=obj: o.GetSetting("timelineFrameRate"))
+        settings = safe(obj.GetSettings)
+        raw = settings.get("timelineFrameRate") if isinstance(settings, dict) else None
         if raw is None:
-            settings = safe(obj.GetSettings)
-            if isinstance(settings, dict):
-                raw = settings.get("timelineFrameRate")
+            raw = safe(lambda o=obj: o.GetSetting("timelineFrameRate"))
         fps = parse_fps(raw, 0.0)
         if fps > 0:
             return fps
@@ -310,7 +327,7 @@ def page_guard(resolve: Any, required_page: Optional[str]) -> Iterator[bool]:
             safe(lambda: resolve.OpenPage(prev_lc))
 
 
-def _parse_track_label(label: str) -> Optional[Tuple[str, int]]:
+def parse_track_label(label: str) -> Optional[Tuple[str, int]]:
     upper = label.upper()
     if len(upper) >= 2 and upper[0] in _TRACK_LETTERS and upper[1:].isdigit():
         return _TRACK_LETTERS[upper[0]], int(upper[1:])
@@ -319,7 +336,7 @@ def _parse_track_label(label: str) -> Optional[Tuple[str, int]]:
 
 def _parse_string_selector(selector: str) -> Dict[str, Any]:
     track_part, sep, idx_part = selector.partition(":")
-    track = _parse_track_label(track_part) if sep else None
+    track = parse_track_label(track_part) if sep else None
     if track and idx_part and (idx_part.isdigit() or (idx_part[0] == "-" and idx_part[1:].isdigit())):
         return {"trackType": track[0], "trackIndex": track[1], "index": int(idx_part)}
     return {"name": selector}
@@ -363,7 +380,7 @@ def resolve_target_items(tl: Any, target: Any) -> List[Any]:
     track_index = target.get("trackIndex")
     track_spec = target.get("track")
     if isinstance(track_spec, str) and track_spec:
-        track_type, track_index = _parse_track_label(track_spec) or (track_spec.lower(), track_index)
+        track_type, track_index = parse_track_label(track_spec) or (track_spec.lower(), track_index)
     if track_type and track_type not in ALL_TRACK_TYPES:
         raise ServalError(
             f"Unsupported trackType {track_type!r}",

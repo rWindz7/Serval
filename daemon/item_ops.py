@@ -2,12 +2,12 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from resolve_core import ServalError, get_timeline, page_guard, resolve_target_items, safe, timeline_items
+from resolve_core import ServalError, get_timeline, page_guard, resolve_method, resolve_target_items, safe, timeline_items
 
 _GENERATOR_COLOR_NOTE = "DaVinci Resolve generators (e.g. Solid Color, Text) do not support SetClipColor and were skipped."
 
 
-def _apply_to_items(
+def apply_to_items(
     items: List[Any],
     fn: Callable[[Any], Any],
     *,
@@ -48,7 +48,7 @@ def items_op(
     def run(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
         items = resolve_target_items(get_timeline(resolve, spec.get("timeline")), spec.get("target"))
         call_args = args(spec)
-        return _apply_to_items(items, lambda obj: getattr(obj, method)(*call_args), require_node_graph=node_graph)
+        return apply_to_items(items, lambda obj: resolve_method(obj, method)(*call_args), require_node_graph=node_graph)
 
     return run
 
@@ -223,7 +223,7 @@ def op_set_clip_color(resolve: Any, spec: Dict[str, Any]) -> Any:
     color = spec["color"]
     non_gen = [it for it in items if safe(it.GetType) != "generator"]
     skipped_gen = len(items) - len(non_gen)
-    res = _apply_to_items(non_gen, lambda it: it.SetClipColor(color))
+    res = apply_to_items(non_gen, lambda it: it.SetClipColor(color))
     if skipped_gen:
         res["skippedGenerators"] = skipped_gen
         res["note"] = _GENERATOR_COLOR_NOTE
@@ -240,7 +240,7 @@ def op_add_marker(resolve: Any, spec: Dict[str, Any]) -> Any:
     custom = spec.get("customData")
     if spec.get("target") is not None:
         items = resolve_target_items(tl, spec["target"])
-        return _apply_to_items(
+        return apply_to_items(
             items,
             lambda it: it.AddMarker(frame_id, color, name, note, dur, custom)
             if custom is not None
@@ -255,7 +255,7 @@ def op_delete_marker(resolve: Any, spec: Dict[str, Any]) -> Any:
     frame_id = spec["frame"]
     if spec.get("target") is not None:
         items = resolve_target_items(tl, spec["target"])
-        return _apply_to_items(items, lambda it: it.DeleteMarkerAtFrame(frame_id))
+        return apply_to_items(items, lambda it: it.DeleteMarkerAtFrame(frame_id))
     return {"ok": bool(tl.DeleteMarkerAtFrame(frame_id))}
 
 
@@ -304,7 +304,7 @@ def op_apply_auto_color(resolve: Any, spec: Dict[str, Any]) -> Any:
     items = resolve_target_items(tl, spec.get("target"))
     auto_guard = bool(spec.get("pageGuard", True))
     with page_guard(resolve, "color" if auto_guard else None) as switched:
-        out_ac = _apply_to_items(items, lambda it: it.ApplyAutoColor())
+        out_ac = apply_to_items(items, lambda it: it.ApplyAutoColor())
     if switched:
         out_ac["pageGuarded"] = "color"
     return out_ac

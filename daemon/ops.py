@@ -9,6 +9,7 @@ import extras
 import fusion_ops
 import item_ops
 import lut_files
+import jobs
 import timeline_ops
 import wf_conform
 import wf_media
@@ -341,8 +342,16 @@ OPS: Dict[str, Op] = {
     ),
     "fusion_delete_tool": _standard(fusion_ops.op_fusion_delete_tool, required=(("tool", _TEXT),)),
     "fusion_connect": _standard(fusion_ops.op_fusion_connect, required=(("from", _TEXT), ("to", _TEXT)), check=fusion_ops.check_connect),
-    "detect_scene_cuts": _standard(timeline_ops.op_detect_scene_cuts),
-    "create_subtitles": _standard(timeline_ops.op_create_subtitles),
+    "detect_scene_cuts": _standard(jobs.op_detect_scene_cuts),
+    "create_subtitles": _standard(jobs.op_create_subtitles),
+    "transcribe": _standard(jobs.op_transcribe, check=jobs.check_media_target, preview=jobs.preview_media),
+    "clear_transcription": _standard(jobs.op_clear_transcription, check=jobs.check_media_target, preview=jobs.preview_media),
+    "quick_export": _standard(
+        jobs.op_quick_export,
+        required=(("preset", _TEXT),),
+        numeric={"videoQuality": int},
+        preview=jobs.preview_quick_export,
+    ),
     "set_lut": _standard(
         item_ops.items_op("SetLUT", lambda spec: (int(spec.get("node", 1)), spec["path"]), node_graph=True),
         aliases=_NODE_ALIASES + (("lutPath", "path"), ("lut", "path")),

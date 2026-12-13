@@ -305,3 +305,34 @@ def test_audit_rotation():
                 os.environ.pop("SERVAL_AUDIT_LOG", None)
             else:
                 os.environ["SERVAL_AUDIT_LOG"] = old_env
+
+
+def test_inspect_edit_tracks_and_range():
+    with Serval() as s:
+        s.do([
+            {"op": "add_marker", "target": "V1:0", "frame": 12, "color": "Red", "name": "Sync"},
+            {"op": "set_fades", "target": "V1:0", "fadeIn": 6},
+        ])
+        s.exec("timeline.GetItemListInTrack('video', 1)[0]._flags = ['Blue']")
+        tl = s.call("inspect", "--edit", "--tracks", "v1,A1", "--range", "86500..01:00:05:00")["data"]["timeline"]
+        assert [d["track"] for d in tl["trackDetails"]["video"]] == ["V1"] and tl["trackDetails"]["audio"][0]["track"] == "A1"
+        assert tl["tracks"] == {"video": 3, "audio": 1, "subtitle": 0} and tl["totalClips"] == 7
+        assert [c["id"] for c in tl["clips"]] == ["v1-0", "tr-0", "v1-1", "a1-0"], [c["id"] for c in tl["clips"]]
+        v10, tr, v11, a10 = tl["clips"]
+        assert v10["src"] == [24, 144] and v10["fadeIn"] == 6 and v10["flags"] == ["Blue"], v10
+        assert v10["markers"] == [{"frame": 12, "color": "Red", "name": "Sync", "duration": 1}], v10
+        assert "speed" not in v10 and "fadeOut" not in v10
+        assert "src" not in tr and v11["speed"] == 150.0 and "markers" not in v11 and "flags" not in v11, (tr, v11)
+        assert set(a10) - set(v10) == set() and "speed" not in a10
+
+        plain = s.call("inspect", "--range", "..86519")["data"]["timeline"]["clips"]
+        assert {c["id"] for c in plain} == {"v1-0", "tr-0", "v2-0", "v3-50p", "a1-0"} and "src" not in plain[0], plain
+
+        for args, code in (
+            (("--tracks", "V9"), "TARGET_NOT_FOUND"),
+            (("--tracks", "X1"), "INVALID_PARAMS"),
+            (("--range", "86520"), "INVALID_PARAMS"),
+            (("--range", "86600..86500"), "INVALID_PARAMS"),
+        ):
+            bad = s.call("inspect", *args)
+            assert bad["errorDetail"]["code"] == code, (args, bad)

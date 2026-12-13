@@ -38,8 +38,11 @@ COMMANDS:
   status                                  Check Resolve connection, version, page, project, timeline
   doctor [--no-probe]                     Diagnose Resolve paths, scripting prefs, daemon, and live connectivity
   launch [--timeout SEC]                  Start Resolve if it is not running, then wait until the daemon connects (default 60 s)
-  inspect [--window SEC] [--max-clips N] [--all-clips] [--rich] [--media] [--markers] [--render] [--all] [--timeline NAME]
-                                          One-shot compact workspace snapshot (includes per-track metadata)
+  inspect [--window SEC] [--max-clips N] [--all-clips] [--rich] [--edit] [--tracks V1,A2] [--range A..B]
+          [--media] [--markers] [--render] [--all] [--timeline NAME]
+                                          One-shot compact workspace snapshot (includes per-track metadata);
+                                          --edit adds source range, speed, fades, clip markers and flags;
+                                          --range takes frames or timecodes and keeps overlapping clips
   audit [--timeline NAME | --history [N]] Read-only conform health check, or tail local JSONL write audit log
   do [--ops JSON | --file PATH | --stdin] [--dry-run] [--snapshot] [--continue-on-error]
                                           Execute (or dry-run preview) a batch of Resolve 21.2 ops in one turn
@@ -56,6 +59,8 @@ COMMANDS:
                                           Compare two timelines frame-by-frame (ExportFrame + PSNR, restores active timeline)
   fusion [--target SEL] [--comp NAME|N] [--timeline NAME]
                                           Read Fusion comps (tools, non-default inputs, links, keyframes) on timeline items
+  jobs                                    Status of Resolve async jobs (scene cuts, subtitles, transcription,
+                                          quick export, smart reframe, slate analysis, clone, render queue)
   exec [--code PY | --file PATH | --stdin] [--timeout SEC]
                                           Run arbitrary Python in resident ResolvePython (zero cold start)
   api [QUERY] [--class NAME] [--stub resolve|fusion|all] [--limit N]

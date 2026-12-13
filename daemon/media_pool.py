@@ -102,8 +102,13 @@ def is_virtual_clip(clip_type: Any) -> bool:
     return str(clip_type or "").strip().lower() in _VIRTUAL_CLIP_TYPES
 
 
+def clip_props(mpi: Any) -> Dict[str, Any]:
+    props = safe(lambda: mpi.GetClipProperty())
+    return props if isinstance(props, dict) else {}
+
+
 def clip_prop(mpi: Any, key: str) -> Any:
-    return safe(lambda: mpi.GetClipProperty(key))
+    return clip_props(mpi).get(key)
 
 
 def iter_folders(folder: Any, path: str = "Master") -> Iterator[Tuple[str, Any]]:

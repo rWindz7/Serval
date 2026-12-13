@@ -10,6 +10,7 @@ from resolve_core import (
     expose_ordered_dict_to_bridge,
     get_timeline,
     iter_values,
+    resolve_method,
     resolve_target_items,
     safe,
     timeline_items,
@@ -306,7 +307,7 @@ def comp_name_op(method: str, reason: str, extra: Callable[[Dict[str, Any]], Tup
     def run(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
         def apply(item: Any) -> Dict[str, Any]:
             _idx, name, _comp = _comp_ref(item, spec["comp"])
-            res = getattr(item, method)(name, *extra(spec))
+            res = resolve_method(item, method)(name, *extra(spec))
             if res is None or res is False:
                 raise ItemFailed(reason, comp=name)
             return {"comp": name, "comps": _comp_names(item)}

@@ -44,6 +44,12 @@ class _ThreadLocalStream:
         return getattr(self._get(), name)
 
 
+_NONE_CALL = "'NoneType' object is not callable"
+_NONE_CALL_FIX = (
+    "Resolve objects return None for unknown attribute names, so the method is misspelled "
+    "or does not exist on that object. Check the name and owner class with `serval api <Name>`."
+)
+
 _STREAM_INSTALL_LOCK = threading.Lock()
 _STDOUT_PROXY: Optional[_ThreadLocalStream] = None
 _STDERR_PROXY: Optional[_ThreadLocalStream] = None
@@ -137,7 +143,12 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     if error is not None:
         audit_error = audit(False, False)
         parts = [p for p in (output, err_output, error) if p]
-        raise ServalError("\n".join(parts).strip(), code="EXEC_ERROR", details={"auditError": audit_error} if audit_error else None)
+        raise ServalError(
+            "\n".join(parts).strip(),
+            code="EXEC_ERROR",
+            fix=_NONE_CALL_FIX if _NONE_CALL in error else None,
+            details={"auditError": audit_error} if audit_error else None,
+        )
 
     payload: Dict[str, Any] = {}
     if output:

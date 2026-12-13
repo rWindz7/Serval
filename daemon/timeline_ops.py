@@ -12,6 +12,7 @@ from resolve_core import (
     get_project,
     get_timeline,
     iter_values,
+    resolve_method,
     safe,
 )
 
@@ -185,7 +186,7 @@ def track_op(apply: Callable[[Any, str, int, Dict[str, Any]], Any]) -> Callable[
 
 def insert_op(method: str) -> Callable[[Any, Dict[str, Any]], Any]:
     def run(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-        it = getattr(get_timeline(resolve, spec.get("timeline")), method)(spec["name"])
+        it = resolve_method(get_timeline(resolve, spec.get("timeline")), method)(spec["name"])
         return {"ok": it is not None, "id": safe(it.GetUniqueId) if it else None}
 
     return run
@@ -194,17 +195,6 @@ def insert_op(method: str) -> Callable[[Any, Dict[str, Any]], Any]:
 def op_delete_gaps(resolve: Any, spec: Dict[str, Any]) -> Any:
     tl = get_timeline(resolve, spec.get("timeline"))
     return {"ok": bool(tl.DeleteGaps())}
-
-
-def op_detect_scene_cuts(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = get_timeline(resolve, spec.get("timeline"))
-    return {"started": bool(tl.DetectSceneCuts())}
-
-
-def op_create_subtitles(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = get_timeline(resolve, spec.get("timeline"))
-    opts = spec.get("options")
-    return {"started": bool(tl.CreateSubtitlesFromAudio(opts) if opts else tl.CreateSubtitlesFromAudio())}
 
 
 def op_validate_dctl(resolve: Any, spec: Dict[str, Any]) -> Any:

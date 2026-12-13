@@ -7,6 +7,7 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 from media_pool import (
     MediaPoolIndex,
     clip_prop,
+    clip_props,
     image_sequence_exists,
     is_compound_clip,
     is_image_sequence_path,
@@ -67,10 +68,10 @@ def _clip_props(mpi: Any, cache: Dict[Any, Dict[str, Any]]) -> Callable[[str], A
     uid = safe(mpi.GetUniqueId)
     props = cache.get(uid) if uid is not None else None
     if props is None:
-        props = safe(mpi.GetClipProperty) or {}
+        props = clip_props(mpi)
         if uid is not None:
             cache[uid] = props
-    return lambda key: props[key] if key in props else clip_prop(mpi, key)
+    return props.get
 
 
 def _audit_entry(it: Any, track: str, index: int) -> Dict[str, Any]:

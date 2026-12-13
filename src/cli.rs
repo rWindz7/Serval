@@ -67,6 +67,9 @@ const INSPECT: &[Flag] = &[
     Flag(&["--render"], Field::True(&["render"])),
     Flag(&["--all-clips"], Field::True(&["all_clips"])),
     Flag(&["--rich"], Field::True(&["rich"])),
+    Flag(&["--edit"], Field::True(&["edit"])),
+    Flag(&["--tracks"], Field::Str("tracks")),
+    Flag(&["--range"], Field::Str("range")),
     TIMELINE,
     Flag(
         &["--all"],
@@ -391,6 +394,7 @@ pub fn run(sub: &str, args: &[String]) -> Result<Output, CliError> {
         "luts" => (parse_flags("luts", args, LUTS)?.build(), 30),
         "extras" => (parse_flags("extras", args, &[])?.build(), 30),
         "fusion" => (parse_flags("fusion", args, FUSION)?.build(), 60),
+        "jobs" => (parse_flags("jobs", args, &[])?.build(), 30),
         "exec" => exec_payload(args)?,
         "api" => return cmd_api(args),
         "daemon" => return cmd_daemon(args),
@@ -430,6 +434,15 @@ mod tests {
         assert_eq!(
             build("inspect", &["--all", "--max-clips", "3"], INSPECT).unwrap(),
             r#"{"media":true,"markers":true,"render":true,"all_clips":true,"max_clips":3}"#
+        );
+        assert_eq!(
+            build(
+                "inspect",
+                &["--edit", "--tracks", "V1,A2", "--range", "01:00:00:00..86500"],
+                INSPECT
+            )
+            .unwrap(),
+            r#"{"edit":true,"tracks":"V1,A2","range":"01:00:00:00..86500"}"#
         );
         assert_eq!(
             build("frame", &["-o"], FRAME).unwrap_err(),
