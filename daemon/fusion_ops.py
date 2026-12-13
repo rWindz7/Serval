@@ -37,11 +37,7 @@ def _number(val: Any) -> Any:
 def _list_index(key: Any) -> Optional[int]:
     if isinstance(key, bool):
         return None
-    if isinstance(key, int):
-        return key
-    if isinstance(key, float) and key.is_integer():
-        return int(key)
-    if isinstance(key, str) and key.isdigit():
+    if isinstance(key, int) or (isinstance(key, float) and key.is_integer()) or (isinstance(key, str) and key.isdigit()):
         return int(key)
     return None
 
@@ -52,10 +48,8 @@ def _key(key: Any) -> str:
 
 
 def plain(val: Any) -> Any:
-    if isinstance(val, float):
-        return _number(val)
     if not isinstance(val, dict):
-        return val
+        return _number(val)
     if val.get("__ctor") == "FuID":
         return plain(next((v for k, v in val.items() if _list_index(k) == 1), None))
     body = {k: v for k, v in val.items() if k not in ("__flags", "__ctor")}
@@ -108,17 +102,13 @@ def _settings_table(comp: Any) -> Dict[str, Any]:
     return table
 
 
-def _comp_range(comp: Any) -> List[Any]:
-    attrs = safe(comp.GetAttrs) or {}
-    return [_number(attrs.get("COMPN_RenderStart")), _number(attrs.get("COMPN_RenderEnd"))]
-
-
 def comp_entry(index: int, name: Any, comp: Any) -> Dict[str, Any]:
     table = _settings_table(comp)
+    attrs = safe(comp.GetAttrs) or {}
     return {
         "index": index,
         "name": name,
-        "range": _comp_range(comp),
+        "range": [_number(attrs.get("COMPN_RenderStart")), _number(attrs.get("COMPN_RenderEnd"))],
         "tools": [tool_entry(str(n), raw) for n, raw in table.items() if isinstance(raw, dict)],
     }
 
@@ -127,8 +117,7 @@ def _comp_names(item: Any) -> List[str]:
     return [str(n) for n in iter_values(safe(item.GetFusionCompNameList))]
 
 
-def _comp_index(item: Any, ref: Any) -> Optional[int]:
-    names = _comp_names(item)
+def _comp_index(names: List[str], ref: Any) -> Optional[int]:
     if ref is None:
         ref = 1
     idx = _list_index(ref)
@@ -138,22 +127,12 @@ def _comp_index(item: Any, ref: Any) -> Optional[int]:
 
 
 def _comp_ref(item: Any, ref: Any) -> Tuple[int, str, Any]:
-    idx = _comp_index(item, ref)
+    names = _comp_names(item)
+    idx = _comp_index(names, ref)
     comp = safe(lambda: item.GetFusionCompByIndex(idx)) if idx else None
     if comp is None:
         raise ItemFailed("no_fusion_comp", comp=ref if ref is not None else 1)
-    return idx, _comp_names(item)[idx - 1], comp
-
-
-def _item_header(item: Any) -> Dict[str, Any]:
-    kind = iter_values(safe(item.GetTrackTypeAndIndex))
-    return {
-        "id": safe(item.GetUniqueId),
-        "name": safe(item.GetName),
-        "track": track_label(str(kind[0]), int(kind[1])) if len(kind) == 2 else None,
-        "start": safe(item.GetStart),
-        "end": safe(item.GetEnd),
-    }
+    return idx, names[idx - 1], comp
 
 
 def cmd_fusion(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -166,19 +145,34 @@ def cmd_fusion(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     rows = []
     for item in items:
         names = _comp_names(item)
-        picked = range(1, len(names) + 1) if want is None else [i for i in [_comp_index(item, want)] if i]
+        picked = range(1, len(names) + 1) if want is None else [i for i in [_comp_index(names, want)] if i]
         comps = [
             comp_entry(i, names[i - 1], comp)
             for i in picked
             for comp in [safe(lambda i=i: item.GetFusionCompByIndex(i))]
             if comp is not None
         ]
-        rows.append({**_item_header(item), "comps": comps})
+        kind = iter_values(safe(item.GetTrackTypeAndIndex))
+        rows.append({
+            "id": safe(item.GetUniqueId),
+            "name": safe(item.GetName),
+            "track": track_label(str(kind[0]), int(kind[1])) if len(kind) == 2 else None,
+            "start": safe(item.GetStart),
+            "end": safe(item.GetEnd),
+            "comps": comps,
+        })
     return {"timeline": safe(tl.GetName), "count": len(rows), "items": rows}
 
 
-def _per_item(resolve: Any, spec: Dict[str, Any], fn: Callable[[Any], Dict[str, Any]]) -> Dict[str, Any]:
-    items = resolve_target_items(get_timeline(resolve, spec.get("timeline")), spec.get("target"))
+def _per_item(
+    resolve: Any,
+    spec: Dict[str, Any],
+    fn: Callable[[Any], Dict[str, Any]],
+    *,
+    items: Optional[List[Any]] = None,
+) -> Dict[str, Any]:
+    if items is None:
+        items = resolve_target_items(get_timeline(resolve, spec.get("timeline")), spec.get("target"))
     results: List[Dict[str, Any]] = []
     failed: List[Dict[str, Any]] = []
     for item in items:
@@ -215,12 +209,6 @@ def _find_tool(comp: Any, name: str) -> Any:
     return tool
 
 
-def _input_value(val: Any) -> Any:
-    if isinstance(val, list):
-        return {i + 1: v for i, v in enumerate(val)}
-    return val
-
-
 def _matches(want: Any, got: Any) -> bool:
     if isinstance(want, list):
         return isinstance(got, list) and len(got) >= len(want) and all(_matches(w, g) for w, g in zip(want, got))
@@ -229,32 +217,27 @@ def _matches(want: Any, got: Any) -> bool:
     return want == got
 
 
-def _input_time(comp: Any, spec: Dict[str, Any]) -> float:
-    if spec.get("time") is not None:
-        return float(spec["time"])
-    return float((safe(comp.GetAttrs) or {}).get("COMPN_RenderStart") or 0.0)
-
-
-def _set_inputs(tool: Any, inputs: Dict[str, Any], at: float) -> List[Dict[str, Any]]:
+def _apply_inputs(comp: Any, tool: Any, tool_name: Any, inputs: Dict[str, Any], spec: Dict[str, Any]) -> Any:
+    at = float(spec["time"]) if spec.get("time") is not None else float((safe(comp.GetAttrs) or {}).get("COMPN_RenderStart") or 0.0)
     mismatches = []
     for in_id, want in inputs.items():
-        tool.SetInput(in_id, _input_value(want), at)
+        val = {i + 1: v for i, v in enumerate(want)} if isinstance(want, list) else want
+        tool.SetInput(in_id, val, at)
         got = plain(safe(lambda i=in_id: tool.GetInput(i, at)))
         if not _matches(want, got):
             mismatches.append({"input": in_id, "want": want, "got": got})
-    return mismatches
-
-
-def _comp_label(item: Any) -> Dict[str, Any]:
-    names = _comp_names(item)
-    return {"comp": names[-1] if names else None, "compCount": len(names)}
+    time_val = _number(at)
+    if mismatches:
+        raise ItemFailed("input_mismatch", tool=tool_name, time=time_val, mismatches=mismatches)
+    return time_val
 
 
 def op_add_fusion_comp(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     def add(item: Any) -> Dict[str, Any]:
         if item.AddFusionComp() is None:
             raise ItemFailed("add_failed")
-        return _comp_label(item)
+        names = _comp_names(item)
+        return {"comp": names[-1] if names else None, "compCount": len(names)}
 
     return _per_item(resolve, spec, add)
 
@@ -282,7 +265,7 @@ def op_import_fusion_comp(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     return _per_item(resolve, spec, imp)
 
 
-def require_single_target(resolve: Any, spec: Dict[str, Any]) -> None:
+def require_single_target(resolve: Any, spec: Dict[str, Any]) -> List[Any]:
     items = resolve_target_items(get_timeline(resolve, spec.get("timeline")), spec.get("target"))
     if len(items) != 1:
         raise ServalError(
@@ -290,10 +273,11 @@ def require_single_target(resolve: Any, spec: Dict[str, Any]) -> None:
             code="INVALID_PARAMS",
             fix="Narrow 'target' to one item, e.g. {\"id\": \"...\"} or \"V2:0\".",
         )
+    return items
 
 
 def op_export_fusion_comp(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-    require_single_target(resolve, spec)
+    items = require_single_target(resolve, spec)
     path = fusion_file(spec)
 
     def export(item: Any) -> Dict[str, Any]:
@@ -302,7 +286,7 @@ def op_export_fusion_comp(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
             raise ItemFailed("export_failed", path=path)
         return {"comp": name, "path": path}
 
-    return _per_item(resolve, spec, export)
+    return _per_item(resolve, spec, export, items=items)
 
 
 def comp_name_op(method: str, reason: str, extra: Callable[[Dict[str, Any]], Tuple[Any, ...]] = lambda spec: ()) -> Callable[[Any, Dict[str, Any]], Any]:
@@ -317,11 +301,6 @@ def comp_name_op(method: str, reason: str, extra: Callable[[Dict[str, Any]], Tup
         return _per_item(resolve, spec, apply)
 
     return run
-
-
-def op_insert_fusion_composition(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-    item = get_timeline(resolve, spec.get("timeline")).InsertFusionCompositionIntoTimeline()
-    return {"ok": item is not None, "id": safe(item.GetUniqueId) if item else None}
 
 
 def op_create_fusion_clip(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
@@ -351,11 +330,8 @@ def comp_edit_op(edit: Callable[[Any, Dict[str, Any]], Dict[str, Any]]) -> Calla
 
 def _edit_set_inputs(comp: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     tool = _find_tool(comp, str(spec["tool"]))
-    at = _input_time(comp, spec)
-    mismatches = _set_inputs(tool, spec["inputs"], at)
-    if mismatches:
-        raise ItemFailed("input_mismatch", tool=spec["tool"], time=_number(at), mismatches=mismatches)
-    return {"tool": spec["tool"], "time": _number(at), "set": list(spec["inputs"])}
+    at = _apply_inputs(comp, tool, spec["tool"], spec["inputs"], spec)
+    return {"tool": spec["tool"], "time": at, "set": list(spec["inputs"])}
 
 
 def _edit_add_tool(comp: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
@@ -368,10 +344,7 @@ def _edit_add_tool(comp: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     name = (safe(tool.GetAttrs) or {}).get("TOOLS_Name")
     out: Dict[str, Any] = {"tool": name, "type": spec["id"]}
     if spec.get("inputs"):
-        at = _input_time(comp, spec)
-        mismatches = _set_inputs(tool, spec["inputs"], at)
-        if mismatches:
-            raise ItemFailed("input_mismatch", tool=name, time=_number(at), mismatches=mismatches)
+        _apply_inputs(comp, tool, name, spec["inputs"], spec)
         out["set"] = list(spec["inputs"])
     return out
 

@@ -79,7 +79,7 @@ def check_media_target(op: str, spec: Dict[str, Any]) -> None:
         )
 
 
-def _media_items(resolve: Any, spec: Dict[str, Any]) -> List[Any]:
+def media_items(resolve: Any, spec: Dict[str, Any]) -> List[Any]:
     if spec.get("media") is not None:
         index = MediaPoolIndex(get_project(resolve).GetMediaPool())
         refs = [{"name": m} if isinstance(m, str) else m for m in spec["media"]]
@@ -91,26 +91,15 @@ def _media_items(resolve: Any, spec: Dict[str, Any]) -> List[Any]:
     return list(mpis.values())
 
 
-def preview_media(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-    mpis = _media_items(resolve, spec)
-    return {
-        "dryRun": True,
-        "op": spec["op"],
-        "wouldExecute": True,
-        "wouldAffectCount": len(mpis),
-        "targets": [{"id": safe(m.GetUniqueId), "name": safe(m.GetName)} for m in mpis[:25]],
-    }
-
-
 def op_transcribe(resolve: Any, spec: Dict[str, Any]) -> Any:
     args = (bool(spec["speakerDetection"]),) if spec.get("speakerDetection") is not None else ()
-    res = apply_to_items(_media_items(resolve, spec), lambda mpi: resolve_method(mpi, "TranscribeAudio")(*args))
+    res = apply_to_items(media_items(resolve, spec), lambda mpi: resolve_method(mpi, "TranscribeAudio")(*args))
     res["status"] = job_status(get_project(resolve), "transcription")
     return res
 
 
 def op_clear_transcription(resolve: Any, spec: Dict[str, Any]) -> Any:
-    return apply_to_items(_media_items(resolve, spec), lambda mpi: resolve_method(mpi, "ClearTranscription")())
+    return apply_to_items(media_items(resolve, spec), lambda mpi: resolve_method(mpi, "ClearTranscription")())
 
 
 def _quick_export_request(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:

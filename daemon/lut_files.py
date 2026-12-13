@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import sys
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 from resolve_core import ServalError, get_project, safe
 
@@ -55,7 +55,7 @@ def _within(parent: str, child: str) -> bool:
         return False
 
 
-def serval_lut_path(name: Any) -> str:
+def _serval_lut_path(name: Any) -> Tuple[str, str]:
     if not isinstance(name, str) or not name.strip():
         raise ServalError("'name' must be a non-empty string", code="INVALID_PARAMS")
     parts = name.replace("\\", "/").split("/")
@@ -75,7 +75,7 @@ def serval_lut_path(name: Any) -> str:
     path = os.path.join(folder, *parts)
     if not (_within(folder, path) and _within(root, folder)):
         raise ServalError(f"LUT name {name!r} resolves outside {folder}", code="INVALID_PARAMS")
-    return path
+    return path, _rel(root, path)
 
 
 def _permission_error(action: str, path: str, exc: OSError) -> ServalError:
@@ -98,20 +98,16 @@ def _refreshed(resolve: Any) -> bool:
     return bool(safe(lambda: get_project(resolve).RefreshLUTList(), False))
 
 
-def check_lut_file(op: str, spec: Dict[str, Any]) -> None:
-    serval_lut_path(spec.get("name"))
-
-
 def preview_lut_file(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-    path = serval_lut_path(spec["name"])
-    preview = {"dryRun": True, "op": spec["op"], "path": _rel(lut_root(), path), "exists": os.path.isfile(path)}
+    path, rel = _serval_lut_path(spec["name"])
+    preview = {"dryRun": True, "op": spec["op"], "path": rel, "exists": os.path.isfile(path)}
     if spec["op"] == "write_lut_file":
         _validate_dctl(resolve, path, spec["content"])
     return preview
 
 
 def op_write_lut_file(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-    path = serval_lut_path(spec["name"])
+    path, rel = _serval_lut_path(spec["name"])
     content = spec["content"]
     _validate_dctl(resolve, path, content)
     replaced = os.path.isfile(path)
@@ -121,18 +117,18 @@ def op_write_lut_file(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
             fh.write(content)
     except OSError as exc:
         raise _permission_error("write", path, exc) from exc
-    return {"ok": True, "path": _rel(lut_root(), path), "replaced": replaced, "refreshed": _refreshed(resolve)}
+    return {"ok": True, "path": rel, "replaced": replaced, "refreshed": _refreshed(resolve)}
 
 
 def op_delete_lut_file(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-    path = serval_lut_path(spec["name"])
+    path, rel = _serval_lut_path(spec["name"])
     if not os.path.isfile(path):
         raise ServalError(f"No LUT file at {path}", code="FILE_NOT_FOUND")
     try:
         os.remove(path)
     except OSError as exc:
         raise _permission_error("delete", path, exc) from exc
-    return {"ok": True, "path": _rel(lut_root(), path), "refreshed": _refreshed(resolve)}
+    return {"ok": True, "path": rel, "refreshed": _refreshed(resolve)}
 
 
 def op_refresh_luts(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:

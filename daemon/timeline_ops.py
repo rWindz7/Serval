@@ -17,8 +17,12 @@ from resolve_core import (
 )
 
 
-def op_open_page(resolve: Any, spec: Dict[str, Any]) -> Any:
-    return {"changed": bool(resolve.OpenPage(str(spec["page"])))}
+def tl_ok(fn: Callable[[Any, Dict[str, Any]], Any]) -> Callable[[Any, Dict[str, Any]], Dict[str, Any]]:
+    return lambda resolve, spec: {"ok": bool(fn(get_timeline(resolve, spec.get("timeline")), spec))}
+
+
+def proj_ok(fn: Callable[[Any, Dict[str, Any]], Any]) -> Callable[[Any, Dict[str, Any]], Dict[str, Any]]:
+    return lambda resolve, spec: {"ok": bool(fn(get_project(resolve), spec))}
 
 
 def op_save_project(resolve: Any, spec: Dict[str, Any]) -> Any:
@@ -63,11 +67,6 @@ def op_duplicate_timeline(resolve: Any, spec: Dict[str, Any]) -> Any:
     if dup is None:
         raise ServalError(f"DuplicateTimeline({new_name!r}) failed")
     return {"timeline": safe(dup.GetName)}
-
-
-def op_set_timecode(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = get_timeline(resolve, spec.get("timeline"))
-    return {"ok": bool(tl.SetCurrentTimecode(spec["tc"]))}
 
 
 def op_import_timeline(resolve: Any, spec: Dict[str, Any]) -> Any:
@@ -147,19 +146,6 @@ def op_append_clips(resolve: Any, spec: Dict[str, Any]) -> Any:
     }
 
 
-def op_add_track(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = get_timeline(resolve, spec.get("timeline"))
-    tt = str(spec.get("trackType", "video"))
-    sub = spec.get("subType")
-    ok = tl.AddTrack(tt, sub) if sub else tl.AddTrack(tt)
-    return {"ok": bool(ok)}
-
-
-def op_delete_track(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = get_timeline(resolve, spec.get("timeline"))
-    return {"ok": bool(tl.DeleteTrack(spec["trackType"], spec["trackIndex"]))}
-
-
 def track_op(apply: Callable[[Any, str, int, Dict[str, Any]], Any]) -> Callable[[Any, Dict[str, Any]], Any]:
     def run(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
         tl = get_timeline(resolve, spec.get("timeline"))
@@ -184,42 +170,18 @@ def track_op(apply: Callable[[Any, str, int, Dict[str, Any]], Any]) -> Callable[
     return run
 
 
-def insert_op(method: str) -> Callable[[Any, Dict[str, Any]], Any]:
+def insert_op(method: str, takes_name: bool = True) -> Callable[[Any, Dict[str, Any]], Any]:
     def run(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-        it = resolve_method(get_timeline(resolve, spec.get("timeline")), method)(spec["name"])
+        fn = resolve_method(get_timeline(resolve, spec.get("timeline")), method)
+        it = fn(spec["name"]) if takes_name else fn()
         return {"ok": it is not None, "id": safe(it.GetUniqueId) if it else None}
 
     return run
 
 
-def op_delete_gaps(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = get_timeline(resolve, spec.get("timeline"))
-    return {"ok": bool(tl.DeleteGaps())}
-
-
 def op_validate_dctl(resolve: Any, spec: Dict[str, Any]) -> Any:
     err = resolve.ValidateDCTL(spec["source"])
     return {"valid": err is None, "error": err}
-
-
-def preview_validate_dctl(resolve: Any, spec: Dict[str, Any]) -> Any:
-    return {"dryRun": True, **op_validate_dctl(resolve, spec)}
-
-
-def op_load_render_preset(resolve: Any, spec: Dict[str, Any]) -> Any:
-    proj = get_project(resolve)
-    return {"ok": bool(proj.LoadRenderPreset(spec["name"]))}
-
-
-def op_set_render_settings(resolve: Any, spec: Dict[str, Any]) -> Any:
-    proj = get_project(resolve)
-    return {"ok": bool(proj.SetRenderSettings(dict(spec["settings"])))}
-
-
-def op_add_render_job(resolve: Any, spec: Dict[str, Any]) -> Any:
-    proj = get_project(resolve)
-    jid = proj.AddRenderJob()
-    return {"jobId": jid}
 
 
 def op_start_render(resolve: Any, spec: Dict[str, Any]) -> Any:
@@ -229,9 +191,3 @@ def op_start_render(resolve: Any, spec: Dict[str, Any]) -> Any:
         jids = [jids]
     ok = bool(proj.StartRendering(jids)) if jids else bool(proj.StartRendering())
     return {"started": ok}
-
-
-def op_stop_render(resolve: Any, spec: Dict[str, Any]) -> Any:
-    proj = get_project(resolve)
-    proj.StopRendering()
-    return {"stopped": True}
