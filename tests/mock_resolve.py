@@ -85,6 +85,7 @@ class MockItem:
         self._transitions = []
         self._effects = []
         self._markers = {}
+        self._flags = []
         self._cdl = {}
         self._auto_color = 0
         self._linked = []
@@ -206,6 +207,8 @@ class MockItem:
         if self._tt == "transition":
             return False
         return self._markers.pop(frame, None) is not None
+    def GetMarkers(self): return dict(self._markers)
+    def GetFlagList(self): return list(self._flags)
     def GetNodeGraph(self, layer=None): return self._graph
     def SetCDL(self, cdl):
         if self._tt == "transition":

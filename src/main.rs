@@ -35,8 +35,11 @@ USAGE:
 COMMANDS:
   status                                  Check Resolve connection, version, page, project, timeline
   doctor [--no-probe]                     Diagnose Resolve paths, scripting prefs, daemon, and live connectivity
-  inspect [--window SEC] [--max-clips N] [--all-clips] [--rich] [--media] [--markers] [--render] [--all] [--timeline NAME]
-                                          One-shot compact workspace snapshot (includes per-track metadata)
+  inspect [--window SEC] [--max-clips N] [--all-clips] [--rich] [--edit] [--tracks V1,A2] [--range A..B]
+          [--media] [--markers] [--render] [--all] [--timeline NAME]
+                                          One-shot compact workspace snapshot (includes per-track metadata);
+                                          --edit adds source range, speed, fades, clip markers and flags;
+                                          --range takes frames or timecodes and keeps overlapping clips
   audit [--timeline NAME | --history [N]] Read-only conform health check, or tail local JSONL write audit log
   do [--ops JSON | --file PATH | --stdin] [--dry-run] [--snapshot] [--continue-on-error]
                                           Execute (or dry-run preview) a batch of Resolve 21.2 ops in one turn

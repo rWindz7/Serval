@@ -7,7 +7,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from media_pool import clip_prop, clip_props, iter_folders
 from resolve_core import (
@@ -19,6 +19,7 @@ from resolve_core import (
     iter_values,
     live,
     obj_key,
+    parse_track_label,
     resolve_target_items,
     safe,
     tc_to_frames,
@@ -40,6 +41,7 @@ def _clip_summary(
     end: Any,
     *,
     rich: bool = False,
+    edit: bool = False,
 ) -> Dict[str, Any]:
     dur = safe(item.GetDuration)
     summary: Dict[str, Any] = {
@@ -65,7 +67,74 @@ def _clip_summary(
         summary["opacity"] = props.get("Opacity", False)
         summary["fusionCount"] = int(safe(lambda: item.GetFusionCompCount(), 0) or 0)
         summary["linkedCount"] = len(iter_values(safe(lambda: item.GetLinkedItems())))
+    if edit and itype != "transition":
+        summary.update(_edit_fields(item))
     return summary
+
+
+def _edit_fields(item: Any) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    src = [safe(item.GetSourceStartFrame), safe(item.GetSourceEndFrame)]
+    if None not in src:
+        out["src"] = src
+    speed = safe(item.GetSpeed)
+    pct = speed.get("Percentage") if isinstance(speed, dict) else None
+    if pct is not None and float(pct) != 100.0:
+        out["speed"] = pct
+    fades = safe(item.GetFades)
+    if isinstance(fades, dict):
+        for api_key, key in (("FadeIn", "fadeIn"), ("FadeOut", "fadeOut")):
+            if fades.get(api_key):
+                out[key] = fades[api_key]
+    markers = safe(item.GetMarkers)
+    if isinstance(markers, dict) and markers:
+        out["markers"] = [
+            {"frame": frame, **{k: v for k, v in info.items() if v not in ("", None)}}
+            for frame, info in sorted(markers.items(), key=lambda kv: float(kv[0]))
+        ]
+    flags = iter_values(safe(item.GetFlagList))
+    if flags:
+        out["flags"] = flags
+    return out
+
+
+def _parse_tracks(raw: Any, tl: Any) -> Optional[Set[Tuple[str, int]]]:
+    if raw is None:
+        return None
+    labels = [p.strip() for p in str(raw).split(",") if p.strip()]
+    if not labels:
+        raise ServalError("--tracks needs at least one track label such as V1 or A2", code="INVALID_PARAMS")
+    wanted: Set[Tuple[str, int]] = set()
+    for label in labels:
+        track = parse_track_label(label)
+        if track is None:
+            raise ServalError(f"Invalid track label {label!r}", code="INVALID_PARAMS", fix="Use labels like V1, A2 or S1.")
+        if not 0 < track[1] <= track_count(tl, track[0]):
+            raise ServalError(f"Track {label.upper()} does not exist on this timeline", code="TARGET_NOT_FOUND")
+        wanted.add(track)
+    return wanted
+
+
+def _parse_frame_or_tc(raw: str, fps: float, default: float) -> float:
+    raw = raw.strip()
+    if not raw:
+        return default
+    if raw.lstrip("-").isdigit():
+        return float(int(raw))
+    return float(tc_to_frames(raw, fps))
+
+
+def _parse_range(raw: Any, fps: float) -> Optional[Tuple[float, float]]:
+    if raw is None:
+        return None
+    lo_raw, sep, hi_raw = str(raw).partition("..")
+    if not sep:
+        raise ServalError(f"Invalid --range {raw!r}", code="INVALID_PARAMS", fix="Use a..b with frames or timecodes, e.g. 86400..86520 or 01:00:00:00..01:00:05:00.")
+    lo = _parse_frame_or_tc(lo_raw, fps, float("-inf"))
+    hi = _parse_frame_or_tc(hi_raw, fps, float("inf"))
+    if lo > hi:
+        raise ServalError(f"--range start {lo_raw.strip()} is after end {hi_raw.strip()}", code="INVALID_PARAMS")
+    return lo, hi
 
 
 def _current_library(pm: Any) -> Any:
@@ -117,8 +186,21 @@ def _track_detail(tl: Any, tt: str, ti: int, clip_count: int, transition_count: 
     return detail
 
 
-def _inspect_timeline(tl: Any, proj: Any, *, window_seconds: Any, max_clips: int, rich: bool, markers: bool) -> Dict[str, Any]:
+def _inspect_timeline(
+    tl: Any,
+    proj: Any,
+    *,
+    window_seconds: Any,
+    max_clips: int,
+    rich: bool,
+    edit: bool,
+    markers: bool,
+    tracks: Any,
+    frame_range: Any,
+) -> Dict[str, Any]:
     fps = timeline_fps(tl, proj)
+    wanted = _parse_tracks(tracks, tl)
+    span = _parse_range(frame_range, fps)
     tc = safe(tl.GetCurrentTimecode)
     start_f = safe(tl.GetStartFrame)
     end_f = safe(tl.GetEndFrame)
@@ -131,12 +213,15 @@ def _inspect_timeline(tl: Any, proj: Any, *, window_seconds: Any, max_clips: int
     truncated = False
     win_frames = int(float(window_seconds) * fps) if window_seconds is not None else None
     windowed = win_frames is not None and playhead_f is not None
+    filtered = windowed or span is not None
 
     for tt in ALL_TRACK_TYPES:
         tcount = track_count(tl, tt)
         tracks_info[tt] = tcount
         track_details[tt] = []
         for ti in range(1, tcount + 1):
+            if wanted is not None and (tt, ti) not in wanted:
+                continue
             items = track_items(tl, tt, ti)
             total_clips += len(items)
             t_trans = 0
@@ -144,7 +229,7 @@ def _inspect_timeline(tl: Any, proj: Any, *, window_seconds: Any, max_clips: int
                 itype = safe(item.GetType)
                 if itype == "transition":
                     t_trans += 1
-                if max_clips > 0 and len(clips) >= max_clips and not windowed:
+                if max_clips > 0 and len(clips) >= max_clips and not filtered:
                     truncated = True
                     continue
                 s_f = safe(item.GetStart)
@@ -153,10 +238,12 @@ def _inspect_timeline(tl: Any, proj: Any, *, window_seconds: Any, max_clips: int
                     e_f < playhead_f - win_frames or s_f > playhead_f + win_frames
                 ):
                     continue
+                if span is not None and s_f is not None and e_f is not None and (e_f <= span[0] or s_f > span[1]):
+                    continue
                 if max_clips > 0 and len(clips) >= max_clips:
                     truncated = True
                     continue
-                clips.append(_clip_summary(item, tt, ti, c_idx, itype, s_f, e_f, rich=rich))
+                clips.append(_clip_summary(item, tt, ti, c_idx, itype, s_f, e_f, rich=rich, edit=edit))
             track_details[tt].append(_track_detail(tl, tt, ti, len(items) - t_trans, t_trans))
 
     cur_item = safe(tl.GetCurrentVideoItem)
@@ -246,7 +333,10 @@ def cmd_inspect(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
             window_seconds=window_seconds,
             max_clips=max_clips,
             rich=bool(args.get("rich", False)),
+            edit=bool(args.get("edit", False)),
             markers=bool(args.get("markers", False)),
+            tracks=args.get("tracks"),
+            frame_range=args.get("range"),
         )
 
     if args.get("media"):
