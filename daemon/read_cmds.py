@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from media_pool import clip_prop, clip_props, iter_clips, iter_folders
+from media_pool import clip_frame_count, clip_prop, clip_props, iter_clips, iter_folders
 from resolve_core import (
     ALL_TRACK_TYPES,
     ServalError,
@@ -19,19 +19,120 @@ from resolve_core import (
     get_project,
     get_project_manager,
     get_timeline,
+    is_timecode_syntax,
     iter_values,
     live,
     obj_key,
+    parse_fps,
     parse_track_label,
+    resolve_method,
     resolve_target_items,
     safe,
     tc_to_frames,
     tc_to_frames_or_none,
     timeline_fps,
+    timeline_tc_to_offset,
     track_count,
     track_items,
     track_label,
 )
+
+
+def _clean_transcript_text(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    return " ".join(raw.replace("(...)", " ").split())
+
+
+def _transcript_segments(mpi: Any) -> List[Tuple[Optional[str], List[Tuple[int, int, str]]]]:
+    transcription = safe(mpi.GetTranscription)
+    if not isinstance(transcription, dict):
+        return []
+    raw_segments = transcription.get("segments")
+    if not isinstance(raw_segments, list) or not raw_segments:
+        return []
+    props = clip_props(mpi)
+    fps = parse_fps(props.get("FPS"), 0.0)
+    if fps <= 0:
+        return []
+    source_start = tc_to_frames_or_none(props.get("Start TC"), fps)
+    if source_start is None:
+        return []
+    segments: List[Tuple[Optional[str], List[Tuple[int, int, str]]]] = []
+    for seg in raw_segments:
+        if not isinstance(seg, dict):
+            continue
+        raw_words = seg.get("words")
+        entries = raw_words if isinstance(raw_words, list) and raw_words else [seg]
+        words: List[Tuple[int, int, str]] = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            w_start = tc_to_frames_or_none(entry.get("start"), fps)
+            w_end = tc_to_frames_or_none(entry.get("end"), fps)
+            if w_start is None or w_end is None:
+                continue
+            text = _clean_transcript_text(entry.get("text"))
+            if text:
+                words.append((w_start - source_start, w_end - source_start, text))
+        if words:
+            speaker = seg.get("speaker")
+            segments.append((speaker if isinstance(speaker, str) and speaker else None, words))
+    return segments
+
+
+def _item_transcript(
+    item: Any,
+    rec_start: Any,
+    rec_end: Any,
+    src: Optional[List[Any]],
+    active_range: Tuple[float, float],
+    cache: Dict[Any, List[Tuple[Optional[str], List[Tuple[int, int, str]]]]],
+) -> List[List[Any]]:
+    if rec_start is None or rec_end is None:
+        return []
+    r0, r1 = float(rec_start), float(rec_end)
+    if r1 <= r0:
+        return []
+    if src is None:
+        s0_raw, s1_raw = safe(item.GetSourceStartFrame), safe(item.GetSourceEndFrame)
+        if s0_raw is None or s1_raw is None:
+            return []
+        s0, s1 = float(s0_raw), float(s1_raw)
+    else:
+        s0, s1 = float(src[0]), float(src[1])
+    src_span = s1 - s0
+    if src_span == 0:
+        return []
+    mpi = safe(item.GetMediaPoolItem)
+    if mpi is None:
+        return []
+    media_key = obj_key(mpi)
+    if media_key not in cache:
+        cache[media_key] = _transcript_segments(mpi)
+    segments = cache[media_key]
+    if not segments:
+        return []
+    scale = (r1 - r0) / src_span
+    low = max(r0, active_range[0])
+    high = min(r1, active_range[1])
+    if high < low:
+        return []
+    entries: List[List[Any]] = []
+    for speaker, words in segments:
+        played: List[Tuple[float, str]] = []
+        for w_start, w_end, text in words:
+            p_start = r0 + (w_start - s0) * scale
+            p_end = r0 + (w_end - s0) * scale
+            seg_lo, seg_hi = (p_start, p_end) if p_start <= p_end else (p_end, p_start)
+            if seg_hi > low and seg_lo < high:
+                played.append((seg_lo, text))
+        if played:
+            first_frame = max(int(rec_start), round(min(p for p, _ in played)))
+            text = " ".join(t for _, t in played)
+            entry: List[Any] = [first_frame, text, speaker] if speaker else [first_frame, text]
+            entries.append(entry)
+    return entries
 
 
 def _clip_summary(
@@ -45,6 +146,8 @@ def _clip_summary(
     *,
     rich: bool = False,
     edit: bool = False,
+    transcripts: Optional[Dict[Any, List[Tuple[Optional[str], List[Tuple[int, int, str]]]]]] = None,
+    active_range: Tuple[float, float] = (float("-inf"), float("inf")),
 ) -> Dict[str, Any]:
     dur = safe(item.GetDuration)
     summary: Dict[str, Any] = {
@@ -72,6 +175,10 @@ def _clip_summary(
         summary["linkedCount"] = len(iter_values(safe(lambda: item.GetLinkedItems())))
     if edit and itype != "transition":
         summary.update(_edit_fields(item))
+    if transcripts is not None and itype != "transition":
+        transcript = _item_transcript(item, start, end, summary.get("src"), active_range, transcripts)
+        if transcript:
+            summary["transcript"] = transcript
     return summary
 
 
@@ -195,6 +302,7 @@ def _inspect_timeline(
     max_clips: int,
     rich: bool,
     edit: bool,
+    include_transcript: bool,
     markers: bool,
     tracks: Any,
     frame_range: Any,
@@ -215,6 +323,16 @@ def _inspect_timeline(
     win_frames = int(float(window_seconds) * fps) if window_seconds is not None else None
     windowed = win_frames is not None and playhead_f is not None
     filtered = windowed or span is not None
+    active_lo = float("-inf")
+    active_hi = float("inf")
+    if windowed:
+        active_lo = max(active_lo, float(playhead_f - win_frames))
+        active_hi = min(active_hi, float(playhead_f + win_frames))
+    if span is not None:
+        active_lo = max(active_lo, span[0])
+        active_hi = min(active_hi, span[1])
+    active_range = (active_lo, active_hi)
+    transcripts: Optional[Dict[Any, List[Tuple[Optional[str], List[Tuple[int, int, str]]]]]] = {} if include_transcript else None
 
     for tt in ALL_TRACK_TYPES:
         tcount = track_count(tl, tt)
@@ -244,7 +362,21 @@ def _inspect_timeline(
                 if max_clips > 0 and len(clips) >= max_clips:
                     truncated = True
                     continue
-                clips.append(_clip_summary(item, tt, ti, c_idx, itype, s_f, e_f, rich=rich, edit=edit))
+                clips.append(
+                    _clip_summary(
+                        item,
+                        tt,
+                        ti,
+                        c_idx,
+                        itype,
+                        s_f,
+                        e_f,
+                        rich=rich,
+                        edit=edit,
+                        transcripts=transcripts,
+                        active_range=active_range,
+                    )
+                )
             track_details[tt].append(_track_detail(tl, tt, ti, len(items) - t_trans, t_trans))
 
     cur_item = safe(tl.GetCurrentVideoItem)
@@ -335,6 +467,7 @@ def cmd_inspect(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
             max_clips=max_clips,
             rich=bool(args.get("rich", False)),
             edit=bool(args.get("edit", False)),
+            include_transcript=bool(args.get("include_transcript", False)),
             markers=bool(args.get("markers", False)),
             tracks=args.get("tracks"),
             frame_range=args.get("range"),
@@ -448,11 +581,12 @@ def _frame_source(resolve: Any, args: Dict[str, Any]) -> Tuple[Callable[[Dict[st
 
     if source == "photo":
         _reject_position(args, source, ("offset", "tc"))
-        album = safe(proj.GetCurrentPhotoAlbum)
-        photo = safe(album.GetCurrentItem) if album is not None else None
+        album = resolve_method(proj, "GetCurrentPhotoAlbum")()
+        photo = resolve_method(album, "GetCurrentItem")() if album is not None else None
         if photo is None:
             raise ServalError("No current photo album item", code="TARGET_NOT_FOUND")
-        return photo.ExportFrame, {"source": source, "id": safe(photo.GetUniqueId), "name": safe(photo.GetName)}
+        export_fn = resolve_method(photo, "ExportFrame")
+        return export_fn, {"source": source, "id": safe(photo.GetUniqueId), "name": safe(photo.GetName)}
 
     if source == "clip":
         _reject_position(args, source, ("tc",))
@@ -463,18 +597,21 @@ def _frame_source(resolve: Any, args: Dict[str, Any]) -> Tuple[Callable[[Dict[st
         offset = int(args.get("offset") or 0)
         if offset < 0:
             raise ServalError(f"--offset must not be negative, got {offset}", code="INVALID_PARAMS")
+        export_fn = resolve_method(clip, "ExportFrame")
         info = {"source": source, "frameOffset": offset, "id": safe(clip.GetUniqueId), "name": safe(clip.GetName)}
-        return lambda opts: clip.ExportFrame(offset, opts), info
+        return lambda opts: export_fn(offset, opts), info
 
     tl = get_timeline(resolve, args.get("timeline"), proj=proj)
     if source == "item":
         item = resolve_target_items(tl, target)[0]
         offset = _item_offset(item, tl, proj, args)
+        export_fn = resolve_method(item, "ExportFrame")
         info = {"source": source, "frameOffset": offset, "id": safe(item.GetUniqueId), "name": safe(item.GetName)}
-        return lambda opts: item.ExportFrame(offset, opts), info
+        return lambda opts: export_fn(offset, opts), info
 
     offset = _timeline_offset(tl, proj, args)
-    return lambda opts: tl.ExportFrame(offset, opts), {"source": source, "frameOffset": offset}
+    export_fn = resolve_method(tl, "ExportFrame")
+    return lambda opts: export_fn(offset, opts), {"source": source, "frameOffset": offset}
 
 
 def cmd_frame(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -597,10 +734,11 @@ def cmd_diff(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
                 code="TIMELINE_SWITCH_FAILED",
                 retryable=True,
             )
+        export_fn = resolve_method(tl_obj, "ExportFrame")
         paths: Dict[int, str] = {}
         for fr in frames:
             fp = os.path.join(out_dir, f"{tag}_{fr}.jpg")
-            res = tl_obj.ExportFrame(
+            res = export_fn(
                 fr,
                 {"outputType": "file", "filePath": fp, "maxDimension": max_dim, "quality": quality},
             )
@@ -660,7 +798,65 @@ def _int_arg(args: Dict[str, Any], key: str, default: int) -> int:
     return val
 
 
+def _resolve_thumbs_source(spec: Dict[str, Any]) -> str:
+    raw_source = spec.get("source")
+    target = spec.get("target")
+    clip = spec.get("clip")
+    if raw_source is None:
+        if target is not None and clip is not None:
+            raise ServalError("Cannot combine 'target' and 'clip'", code="INVALID_PARAMS")
+        if target is not None:
+            source = "item"
+        elif clip is not None:
+            source = "clip"
+        else:
+            source = "timeline"
+    else:
+        if not isinstance(raw_source, str) or raw_source not in _FRAME_SOURCES:
+            raise ServalError(
+                f"Unknown thumbnail source {raw_source!r}",
+                code="INVALID_PARAMS",
+                fix=f"Use one of {', '.join(_FRAME_SOURCES)}.",
+            )
+        source = raw_source
+    if source != "item" and target is not None:
+        raise ServalError(f"'target' only applies to source 'item', not {source!r}", code="INVALID_PARAMS")
+    if source != "clip" and clip is not None:
+        raise ServalError(f"'clip' only applies to source 'clip', not {source!r}", code="INVALID_PARAMS")
+    if source == "clip" and (not isinstance(clip, str) or not clip.strip()):
+        raise ServalError("source 'clip' requires a non-empty 'clip' name or id", code="INVALID_PARAMS")
+    if source in ("clip", "photo") and spec.get("timeline") is not None:
+        raise ServalError(f"'timeline' cannot be used with source {source!r}", code="INVALID_PARAMS")
+    return source
+
+
+def _validate_thumb_bound(val: Any, key: str, source: str, min_bound: int) -> Optional[int]:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        expected = "an integer or timecode" if source == "timeline" else "an integer"
+        raise ServalError(f"Parameter {key!r} must be {expected}, got {val!r}", code="INVALID_PARAMS")
+    if isinstance(val, int):
+        if val < min_bound:
+            raise ServalError(f"Parameter {key!r} must be >= {min_bound} for source {source!r}, got {val}", code="INVALID_PARAMS")
+        return val
+    if isinstance(val, str):
+        if source != "timeline":
+            raise ServalError(
+                f"Parameter {key!r} must be an integer for source {source!r}; only source 'timeline' accepts a timecode, got {val!r}",
+                code="INVALID_PARAMS",
+            )
+        if not is_timecode_syntax(val):
+            raise ServalError(
+                f"Invalid timecode for {key!r}: {val!r}; expected HH:MM:SS:FF or integer frame offset",
+                code="INVALID_PARAMS",
+            )
+        return None
+    raise ServalError(f"Parameter {key!r} has invalid type {type(val).__name__}", code="INVALID_PARAMS")
+
+
 def check_thumbs(op: str, spec: Dict[str, Any]) -> None:
+    source = _resolve_thumbs_source(spec)
     frames = spec.get("frames")
     if frames is not None and any(spec.get(k) is not None for k in ("count", "start", "end")):
         raise ServalError("Pass either 'frames' or 'count' with optional 'start'/'end', not both", code="INVALID_PARAMS")
@@ -668,6 +864,13 @@ def check_thumbs(op: str, spec: Dict[str, Any]) -> None:
         if not isinstance(frames, list) or not frames:
             raise ServalError("'frames' must be a non-empty list", code="INVALID_PARAMS")
         for idx, entry in enumerate(frames):
+            if source == "photo":
+                if isinstance(entry, bool) or not isinstance(entry, int) or entry < 1:
+                    raise ServalError(
+                        f"frames[{idx}] must be a 1-based photo position (>= 1), got {entry!r}",
+                        code="INVALID_PARAMS",
+                    )
+                continue
             if isinstance(entry, bool):
                 raise ServalError(f"frames[{idx}] must be an integer frame offset or object, got {entry!r}", code="INVALID_PARAMS")
             if isinstance(entry, int):
@@ -683,32 +886,53 @@ def check_thumbs(op: str, spec: Dict[str, Any]) -> None:
         count = _int_arg(spec, "count", 12)
         if not 1 <= count <= MAX_THUMB_COUNT:
             raise ServalError(f"'count' must be 1..{MAX_THUMB_COUNT}, got {count}", code="INVALID_PARAMS")
-    start = _int_arg(spec, "start", 0) if spec.get("start") is not None else None
-    end = _int_arg(spec, "end", 0) if spec.get("end") is not None else None
-    if start is not None and start < 0:
-        raise ServalError(f"'start' must be >= 0, got {start}", code="INVALID_PARAMS")
-    if end is not None and end < 0:
-        raise ServalError(f"'end' must be >= 0, got {end}", code="INVALID_PARAMS")
-    if start is not None and end is not None and start > end:
-        raise ServalError(f"Sampling range {start}..{end} must have start <= end", code="INVALID_PARAMS")
+    min_bound = 1 if source == "photo" else 0
+    start_int = _validate_thumb_bound(spec.get("start"), "start", source, min_bound)
+    end_int = _validate_thumb_bound(spec.get("end"), "end", source, min_bound)
+    if start_int is not None and end_int is not None and start_int > end_int:
+        raise ServalError(f"Sampling range {start_int}..{end_int} must have start <= end", code="INVALID_PARAMS")
 
 
-def sample_frames(tl: Any, args: Dict[str, Any]) -> List[int]:
-    count = _int_arg(args, "count", 12)
-    if not 1 <= count <= MAX_THUMB_COUNT:
-        raise ServalError(f"'count' must be 1..{MAX_THUMB_COUNT}, got {count}", code="INVALID_PARAMS")
-    length = int(safe(tl.GetEndFrame, 0) or 0) - int(safe(tl.GetStartFrame, 0) or 0)
-    first = _int_arg(args, "start", 0)
-    last = _int_arg(args, "end", length - 1)
-    if not 0 <= first <= last < max(length, 1):
-        raise ServalError(
-            f"Sampling range {first}..{last} must lie within timeline offsets 0..{length - 1}",
-            code="INVALID_PARAMS",
-        )
+def _sample_span(first: int, last: int, count: int) -> List[int]:
     if count == 1:
         return [first]
     span = last - first
     return sorted({first + round(i * span / (count - 1)) for i in range(count)})
+
+
+def _resolve_span_frames(
+    args: Dict[str, Any],
+    *,
+    first_offset: int,
+    duration: int,
+    source: str,
+    tl: Any = None,
+    proj: Any = None,
+) -> List[int]:
+    count = _int_arg(args, "count", 12)
+    if not 1 <= count <= MAX_THUMB_COUNT:
+        raise ServalError(f"'count' must be 1..{MAX_THUMB_COUNT}, got {count}", code="INVALID_PARAMS")
+    if duration <= 0:
+        raise ServalError(f"Thumbnail source {source!r} has no frames to sample", code="INVALID_PARAMS")
+    last_offset = first_offset + duration - 1
+    fps = timeline_fps(tl, proj) if tl is not None else 24.0
+
+    def _bound(key: str, default: int) -> int:
+        raw = args.get(key)
+        if raw is None:
+            return default
+        if isinstance(raw, str):
+            return timeline_tc_to_offset(tl, raw.strip(), fps, proj)
+        return int(raw)
+
+    first = _bound("start", first_offset)
+    last = _bound("end", last_offset)
+    if not first_offset <= first <= last <= last_offset:
+        raise ServalError(
+            f"Sampling range {first}..{last} must lie within {source} offsets {first_offset}..{last_offset}",
+            code="INVALID_PARAMS",
+        )
+    return _sample_span(first, last, count)
 
 
 def cmd_thumbs(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -716,15 +940,69 @@ def cmd_thumbs(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     if not out_path:
         raise ServalError("Missing required 'out' file path")
     check_thumbs("thumbs", args)
+    source = _resolve_thumbs_source(args)
     frames = args.get("frames")
+    proj = get_project(resolve)
+    info: Dict[str, Any] = {}
 
-    tl = get_timeline(resolve, args.get("timeline"))
-    frames = frames if frames is not None else sample_frames(tl, args)
+    if source == "photo":
+        album = resolve_method(proj, "GetCurrentPhotoAlbum")()
+        if album is None:
+            raise ServalError("No current photo album open", code="TARGET_NOT_FOUND")
+        photos = iter_values(resolve_method(album, "GetPhotoList")())
+        if not photos:
+            raise ServalError(f"Photo album {safe(album.GetName)!r} has no photos", code="TARGET_NOT_FOUND")
+        if frames is None:
+            frames = _resolve_span_frames(args, first_offset=1, duration=len(photos), source=source)
+        else:
+            for idx, pos in enumerate(frames):
+                if not 1 <= pos <= len(photos):
+                    raise ServalError(
+                        f"frames[{idx}] position {pos} out of range for album with {len(photos)} photo(s)",
+                        code="INVALID_PARAMS",
+                    )
+        export_fn = resolve_method(album, "ExportThumbnails")
+        info = {"source": source, "album": safe(album.GetName), "photosInAlbum": len(photos)}
+    elif source == "clip":
+        clip = _find_clip(proj, args["clip"].strip())
+        if frames is None:
+            props = clip_props(clip)
+            clip_fps = parse_fps(props.get("FPS"), 0.0) or None
+            duration = clip_frame_count(props, clip_fps) or 0
+            if duration <= 0:
+                raise ServalError(
+                    f"Could not read frame count of media pool clip {safe(clip.GetName)!r}",
+                    code="INVALID_PARAMS",
+                )
+            frames = _resolve_span_frames(args, first_offset=0, duration=duration, source=source)
+        export_fn = resolve_method(clip, "ExportThumbnails")
+        info = {"source": source, "id": safe(clip.GetUniqueId), "name": safe(clip.GetName)}
+    elif source == "item":
+        tl = get_timeline(resolve, args.get("timeline"), proj=proj)
+        item = resolve_target_items(tl, args.get("target"))[0]
+        if frames is None:
+            duration = int(safe(item.GetDuration, 0) or 0)
+            if duration <= 0:
+                raise ServalError(
+                    f"Timeline item {safe(item.GetName)!r} has no duration",
+                    code="INVALID_PARAMS",
+                )
+            frames = _resolve_span_frames(args, first_offset=0, duration=duration, source=source)
+        export_fn = resolve_method(item, "ExportThumbnails")
+        info = {"source": source, "id": safe(item.GetUniqueId), "name": safe(item.GetName)}
+    else:
+        tl = get_timeline(resolve, args.get("timeline"), proj=proj)
+        if frames is None:
+            duration = int(safe(tl.GetEndFrame, 0) or 0) - int(safe(tl.GetStartFrame, 0) or 0)
+            frames = _resolve_span_frames(args, first_offset=0, duration=duration, source=source, tl=tl, proj=proj)
+        export_fn = resolve_method(tl, "ExportThumbnails")
+
     out_path = _prepare_out_path(out_path)
-    res = _require_export(tl.ExportThumbnails(frames, _export_opts(out_path, args)), "ExportThumbnails")
+    res = _require_export(export_fn(frames, _export_opts(out_path, args)), "ExportThumbnails")
 
     return {
         "path": out_path,
+        **info,
         "frames": frames,
         "width": res.get("width"),
         "height": res.get("height"),

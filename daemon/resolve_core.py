@@ -223,16 +223,37 @@ def timeline_fps(tl: Any, proj: Any = None) -> float:
     return 24.0
 
 
-def tc_to_frames(tc: str, fps: float) -> int:
-    is_df = ";" in tc
-    parts = tc.replace(";", ":").split(":")
-    if len(parts) != 4:
+def timeline_drop_frame(tl: Any, proj: Any = None) -> bool:
+    for obj in (tl, proj):
+        if obj is None:
+            continue
+        settings = safe(obj.GetSettings)
+        raw = settings.get("timelineDropFrameTimecode") if isinstance(settings, dict) else None
+        if raw is None:
+            raw = safe(lambda o=obj: o.GetSetting("timelineDropFrameTimecode"))
+        if raw is not None:
+            return str(raw) == "1"
+    return False
+
+
+def is_timecode_syntax(raw: str) -> bool:
+    parts = raw.strip().replace(";", ":").split(":")
+    return len(parts) == 4 and all(p.isdigit() for p in parts)
+
+
+def tc_to_frames(tc: str, fps: float, *, drop_frame: Optional[bool] = None) -> int:
+    text = tc.strip()
+    is_df = (";" in text) if drop_frame is None else bool(drop_frame or (";" in text))
+    parts = text.replace(";", ":").split(":")
+    if len(parts) != 4 or not all(p.isdigit() for p in parts):
         raise ServalError(f"Invalid timecode {tc!r}; expected HH:MM:SS:FF", code="INVALID_PARAMS")
-    try:
-        h, m, s, f = (int(p) for p in parts)
-    except ValueError as exc:
-        raise ServalError(f"Invalid timecode {tc!r}; expected numeric HH:MM:SS:FF", code="INVALID_PARAMS") from exc
+    h, m, s, f = (int(p) for p in parts)
     nominal = int(round(fps)) if fps > 0 else 24
+    if f >= nominal:
+        raise ServalError(
+            f"Timecode frame field {f} is out of range for {nominal} fps in {tc!r}",
+            code="INVALID_PARAMS",
+        )
     total_frames = ((h * 3600 + m * 60 + s) * nominal) + f
     if is_df and nominal in (30, 60):
         drop = 2 if nominal == 30 else 4
@@ -241,13 +262,30 @@ def tc_to_frames(tc: str, fps: float) -> int:
     return total_frames
 
 
-def tc_to_frames_or_none(tc: Any, fps: float) -> Optional[int]:
+def tc_to_frames_or_none(tc: Any, fps: float, *, drop_frame: Optional[bool] = None) -> Optional[int]:
     if not tc or not isinstance(tc, str):
         return None
     try:
-        return tc_to_frames(tc, fps)
+        return tc_to_frames(tc, fps, drop_frame=drop_frame)
     except ServalError:
         return None
+
+
+def timeline_tc_to_frame(tl: Any, tc: str, fps: float, proj: Any = None) -> int:
+    df = timeline_drop_frame(tl, proj) or (";" in tc)
+    target = tc_to_frames(tc, fps, drop_frame=df)
+    start_tc = safe(tl.GetStartTimecode)
+    start_f = safe(tl.GetStartFrame)
+    if isinstance(start_tc, str) and start_tc and start_f is not None:
+        start_tc_f = tc_to_frames_or_none(start_tc, fps, drop_frame=df)
+        if start_tc_f is not None:
+            return int(start_f) + target - start_tc_f
+    return target
+
+
+def timeline_tc_to_offset(tl: Any, tc: str, fps: float, proj: Any = None) -> int:
+    start_f = int(safe(tl.GetStartFrame, 0) or 0)
+    return timeline_tc_to_frame(tl, tc, fps, proj) - start_f
 
 
 def find_folder_by_path(mp: Any, folder_path: str, *, create: bool = False) -> Any:

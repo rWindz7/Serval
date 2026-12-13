@@ -314,3 +314,88 @@ def test_inspect_edit_tracks_and_range():
             (("--range", "86600..86500"), "INVALID_PARAMS"),
         ):
             s.err(code, "inspect", *args)
+
+
+def test_inspect_include_transcript_and_get_transcription():
+    with Serval() as s:
+        # Enforce zero-arg GetClipProperty() on the transcription read path
+        s.exec("""
+def whole_only(self, k=None):
+    if k is not None:
+        raise RuntimeError('single-key GetClipProperty is forbidden')
+    return dict(self._props)
+type(mp.GetRootFolder().GetClipList()[0]).GetClipProperty = whole_only
+""")
+        tl = s.data("inspect", "--include-transcript", "--all-clips")["timeline"]
+        by_id = {c["id"]: c for c in tl["clips"]}
+        assert "src" not in by_id["v1-0"], by_id["v1-0"]
+        assert by_id["v1-0"]["transcript"] == [
+            [86412, "Hello world", "Speaker 1"],
+            [86472, "Second line"],
+        ], by_id["v1-0"]
+        assert by_id["a1-0"]["transcript"] == [
+            [86400, "Before Hello world", "Speaker 1"],
+            [86486, "Second line"],
+        ], by_id["a1-0"]
+        for no_tr_id in ("tr-0", "v1-gen", "v2-0", "v1-1"):
+            assert "transcript" not in by_id[no_tr_id], (no_tr_id, by_id[no_tr_id])
+        # Cached once per unique MediaPoolItem across V1:0 and A1:0
+        assert s.exec("result = len(project._mpis['proxy'].transcription_calls)") == 1
+
+        # Range and window clipping
+        ranged = s.data("inspect", "--transcript", "--tracks", "V1", "--range", "86420..86460")["timeline"]["clips"]
+        assert ranged[0]["transcript"] == [[86412, "Hello world", "Speaker 1"]], ranged[0]
+        windowed = s.data("inspect", "--include-transcript", "--tracks", "V1", "--window", "1")["timeline"]["clips"]
+        assert windowed[0]["transcript"] == [[86424, "world", "Speaker 1"]], windowed[0]
+
+        # Drop-frame ';' timecodes and retimed 200% speed linear mapping
+        s.exec("""
+raw = project._mpis['raw']
+raw._props['FPS'] = '29.97 DF'
+raw._props['Start TC'] = '01:00:00;00'
+raw._transcription = {
+    'language': 'en',
+    'segments': [{
+        'start': '01:01:00;02',
+        'end': '01:01:01;02',
+        'speaker': 'Host',
+        'words': [
+            {'start': '01:01:00;02', 'end': '01:01:00;17', 'text': 'Drop'},
+            {'start': '01:01:00;17', 'end': '01:01:01;02', 'text': 'frame'},
+        ],
+    }],
+}
+# Clip on V2:2 (v2-frz): rec 86900..86950 (50 frames), src 1780..1880 (100 source frames -> 200% speed)
+frz = timeline.GetItemListInTrack('video', 2)[2]
+frz._src_start = 1780
+frz._src_end = 1880
+""")
+        df_clips = {c["id"]: c for c in s.data("inspect", "--include-transcript", "--tracks", "V2")["timeline"]["clips"]}
+        # source 1800 is 20 frames into src (1780..1880) * (50/100) = +10 rec frames -> 86910
+        assert df_clips["v2-frz"]["transcript"] == [[86910, "Drop frame", "Host"]], df_clips["v2-frz"]
+
+        # get_transcription op: dry-run, live target, media + useNestedClipTranscription, invalid params
+        prev = s.op({"op": "get_transcription", "target": "V1:0"}, "--dry-run")
+        assert prev["wouldAffectCount"] == 1 and prev["targets"] == [{"id": "mpi-proxy-0001", "name": "A001_PROXY.mov"}], prev
+        got = s.op({"op": "get_transcription", "target": "V1:0"})
+        assert len(got["items"]) == 1 and got["items"][0]["id"] == "mpi-proxy-0001"
+        assert got["items"][0]["transcription"]["language"] == "en"
+        assert s.exec("result = project._mpis['proxy'].transcription_calls[-1]") is False
+
+        nested = s.op({"op": "get_transcription", "media": ["A001_PROXY.mov"], "useNestedClipTranscription": True})
+        assert nested["items"][0]["name"] == "A001_PROXY.mov"
+        assert s.exec("result = project._mpis['proxy'].transcription_calls[-1]") is True
+
+        for bad_spec in (
+            {"op": "get_transcription", "media": ["A001_PROXY.mov"], "target": "V1:0"},
+            {"op": "get_transcription", "media": ["A001_PROXY.mov"], "useNestedClipTranscription": "true"},
+            {"op": "get_transcription", "media": ["A001_PROXY.mov"], "useNestedClipTranscription": 1},
+        ):
+            for extra in (["--dry-run"], []):
+                s.fails(bad_spec, "INVALID_PARAMS", *extra)
+
+        # Missing GetTranscription: inspect still succeeds (omits transcript), op raises UNSUPPORTED_API
+        s.exec("type(project._mpis['proxy']).GetTranscription = None")
+        safe_tl = s.data("inspect", "--include-transcript", "--tracks", "V1")["timeline"]
+        assert "transcript" not in safe_tl["clips"][0]
+        s.fails({"op": "get_transcription", "target": "V1:0"}, "UNSUPPORTED_API")

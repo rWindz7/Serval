@@ -364,6 +364,11 @@ OPS: Dict[str, Op] = {
     "create_subtitles": _standard(jobs.op_create_subtitles),
     "transcribe": _standard(jobs.op_transcribe, check=jobs.check_transcribe, preview=_preview_with(jobs.media_items)),
     "clear_transcription": _standard(jobs.op_clear_transcription, check=jobs.check_media_target, preview=_preview_with(jobs.media_items)),
+    "get_transcription": _standard(
+        jobs.op_get_transcription,
+        check=jobs.check_get_transcription,
+        preview=_preview_with(jobs.media_items),
+    ),
     "quick_export": _standard(
         jobs.op_quick_export,
         required=(("preset", _TEXT),),
@@ -405,6 +410,7 @@ OPS: Dict[str, Op] = {
         preview=lut_files.preview_lut_file,
     ),
     "delete_lut_file": _standard(lut_files.op_delete_lut_file, required=_NAME, preview=lut_files.preview_lut_file),
+    "read_dctl": _standard(lut_files.op_read_dctl, required=_PATH, preview=lut_files.preview_read_dctl),
     "refresh_luts": _standard(lut_files.op_refresh_luts),
     "install_extras": _standard(extras.op_install_extras, required=_NAME, preview=extras.preview_install_extras),
     "validate_dctl": _standard(
@@ -422,7 +428,7 @@ OPS: Dict[str, Op] = {
         read_cmds.cmd_thumbs,
         required=(("out", _TEXT),),
         check=read_cmds.check_thumbs,
-        numeric={"max_dim": int, "quality": int, "count": int, "start": int, "end": int},
+        numeric={"max_dim": int, "quality": int, "count": int},
     ),
     "exec": _standard(cmd_exec, required=(("code", _TEXT),), numeric={"timeout": float}),
 }

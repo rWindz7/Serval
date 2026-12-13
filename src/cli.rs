@@ -46,6 +46,7 @@ enum Field {
     U32(&'static str),
     Usize(&'static str),
     I64(&'static str),
+    FrameOrTc(&'static str),
     Roi,
     Frames,
     True(&'static [&'static str]),
@@ -60,6 +61,7 @@ const QUALITY: Flag = Flag(&["--quality"], Field::U32("quality"));
 const FRAMES: Flag = Flag(&["--frames"], Field::Frames);
 const TARGET: Flag = Flag(&["--target"], Field::Target);
 const SOURCE: Flag = Flag(&["--source"], Field::Str("source"));
+const CLIP: Flag = Flag(&["--clip"], Field::Str("clip"));
 
 const INSPECT: &[Flag] = &[
     Flag(&["--window"], Field::Num("window")),
@@ -70,6 +72,10 @@ const INSPECT: &[Flag] = &[
     Flag(&["--all-clips"], Field::True(&["all_clips"])),
     Flag(&["--rich"], Field::True(&["rich"])),
     Flag(&["--edit"], Field::True(&["edit"])),
+    Flag(
+        &["--include-transcript", "--transcript"],
+        Field::True(&["include_transcript"]),
+    ),
     Flag(&["--tracks"], Field::Str("tracks")),
     Flag(&["--range"], Field::Str("range")),
     TIMELINE,
@@ -87,21 +93,34 @@ const FRAME: &[Flag] = &[
     Flag(&["--roi"], Field::Roi),
     TARGET,
     SOURCE,
-    Flag(&["--clip"], Field::Str("clip")),
+    CLIP,
     TIMELINE,
 ];
 const THUMBS: &[Flag] = &[
     OUT,
     FRAMES,
     Flag(&["--count"], Field::U32("count")),
-    Flag(&["--start"], Field::I64("start")),
-    Flag(&["--end"], Field::I64("end")),
+    Flag(&["--start"], Field::FrameOrTc("start")),
+    Flag(&["--end"], Field::FrameOrTc("end")),
     MAX_DIM,
     QUALITY,
+    TARGET,
+    SOURCE,
+    CLIP,
     TIMELINE,
 ];
-const GRADE: &[Flag] = &[TARGET, TIMELINE, SOURCE];
-const LUTS: &[Flag] = &[Flag(&["--kind"], Field::Str("kind"))];
+const GRADE: &[Flag] = &[
+    TARGET,
+    TIMELINE,
+    SOURCE,
+    Flag(&["--layer"], Field::Usize("layer")),
+    Flag(&["--tc", "--timecode"], Field::Str("tc")),
+    Flag(&["--track"], Field::Usize("track")),
+];
+const LUTS: &[Flag] = &[
+    Flag(&["--kind"], Field::Str("kind")),
+    Flag(&["--read"], Field::Str("read")),
+];
 const FUSION: &[Flag] = &[TARGET, Flag(&["--comp"], Field::Str("comp")), TIMELINE];
 const DIFF: &[Flag] = &[
     Flag(&["--a"], Field::Str("a")),
@@ -164,6 +183,13 @@ fn take_flag(
         Field::U32(key) => f.raw(key, parse_int::<u32>(next_val(args, i, name)?, name)?),
         Field::Usize(key) => f.raw(key, parse_int::<usize>(next_val(args, i, name)?, name)?),
         Field::I64(key) => f.raw(key, parse_int::<i64>(next_val(args, i, name)?, name)?),
+        Field::FrameOrTc(key) => {
+            let raw = next_val(args, i, name)?;
+            match raw.trim().parse::<i64>() {
+                Ok(n) => f.raw(key, n),
+                Err(_) => f.str(key, raw),
+            }
+        }
         Field::Roi => {
             let nums = next_val(args, i, name)?
                 .split(',')
@@ -511,6 +537,63 @@ mod tests {
         assert_eq!(
             build("luts", &["--kind"], LUTS).unwrap_err().message,
             "Missing value for --kind"
+        );
+        assert_eq!(
+            build("luts", &["--read", "Film/look.dctl"], LUTS).unwrap(),
+            r#"{"read":"Film/look.dctl"}"#
+        );
+        assert_eq!(
+            build("inspect", &["--include-transcript"], INSPECT).unwrap(),
+            r#"{"include_transcript":true}"#
+        );
+        assert_eq!(
+            build("inspect", &["--transcript"], INSPECT).unwrap(),
+            r#"{"include_transcript":true}"#
+        );
+        assert_eq!(
+            build(
+                "grade",
+                &[
+                    "--source",
+                    "item",
+                    "--layer",
+                    "2",
+                    "--timecode",
+                    "01:00:02:00",
+                    "--track",
+                    "1"
+                ],
+                GRADE
+            )
+            .unwrap(),
+            r#"{"source":"item","layer":2,"tc":"01:00:02:00","track":1}"#
+        );
+        assert_eq!(
+            build(
+                "thumbs",
+                &[
+                    "--source",
+                    "timeline",
+                    "--start",
+                    "01:00:01:00",
+                    "--end",
+                    "01:00:05:00",
+                    "--count",
+                    "4"
+                ],
+                THUMBS
+            )
+            .unwrap(),
+            r#"{"source":"timeline","start":"01:00:01:00","end":"01:00:05:00","count":4}"#
+        );
+        assert_eq!(
+            build(
+                "thumbs",
+                &["--source", "clip", "--clip", "A001.mov", "--count", "3"],
+                THUMBS
+            )
+            .unwrap(),
+            r#"{"source":"clip","clip":"A001.mov","count":3}"#
         );
         assert_eq!(
             build("diff", &["--frames", ""], DIFF).unwrap_err().message,

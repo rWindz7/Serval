@@ -29,7 +29,7 @@ class MockGraph:
 
 class MockMediaPoolItem:
     def __init__(self, uid, name, file_path, clip_type="Video", fps="24", res="1920x1080",
-                 start_tc="01:00:00:00", frames="240", usage="1", online_status=None):
+                 start_tc="01:00:00:00", frames="240", usage="1", online_status=None, transcription=None):
         self._uid = uid
         self._name = name
         self._props = {
@@ -46,8 +46,10 @@ class MockMediaPoolItem:
         }
         if online_status is not None:
             self._props["Online Status"] = online_status
+        self._transcription = transcription
         self.replace_calls = []
         self.transcribe_calls = []
+        self.transcription_calls = []
 
     def GetUniqueId(self): return self._uid
     def TranscribeAudio(self, *args):
@@ -56,7 +58,11 @@ class MockMediaPoolItem:
         return True
     def ClearTranscription(self, *args):
         self.transcribe_calls.append(("clear",) + args)
+        self._transcription = None
         return True
+    def GetTranscription(self, useNestedClipTranscription=False):
+        self.transcription_calls.append(bool(useNestedClipTranscription))
+        return self._transcription
     def GetName(self): return self._name
     def GetClipProperty(self, k=None):
         if k is None:
@@ -75,6 +81,10 @@ class MockMediaPoolItem:
         with open(opts["filePath"], "wb") as fh:
             fh.write(f"FAKEJPG_MPI:{self._uid}:{offset}".encode())
         return {"success": True, "width": 1920, "height": 1080}
+    def ExportThumbnails(self, frames, opts=None):
+        with open(opts["filePath"], "wb") as fh:
+            fh.write(f"FAKESHEET_MPI:{self._uid}:{frames}".encode())
+        return {"success": True, "width": 1280, "height": 720, "columns": 2, "rows": 2, "cellWidth": 640, "cellHeight": 360}
     def ReplaceClipPreserveSubClip(self, path):
         self.replace_calls.append(("preserve", path))
         self._props["File Path"] = path
@@ -256,6 +266,7 @@ class MockItem(MockFusionHost):
         self._fades = {"FadeIn": 0, "FadeOut": 0}
         self._props = {"ZoomX": 1.0, "ZoomY": 1.0, "Pan": 0.0, "Tilt": 0.0, "Opacity": 100.0}
         self._graph = None if (track_type == "transition" or mpi is None) else MockGraph()
+        self._layer_graphs = {} if self._graph is None else {1: self._graph, 2: MockGraph()}
         self._transitions = []
         self._effects = []
         self._markers = {}
@@ -383,7 +394,12 @@ class MockItem(MockFusionHost):
         return self._markers.pop(frame, None) is not None
     def GetMarkers(self): return dict(self._markers)
     def GetFlagList(self): return list(self._flags)
-    def GetNodeGraph(self, layer=None): return self._graph
+    def GetNodeGraph(self, layer=None):
+        if self._graph is None:
+            return None
+        if layer is None or layer == 1:
+            return self._graph
+        return self._layer_graphs.get(layer)
     def GetTrackTypeAndIndex(self): return [self._tt, self._ti]
     def GetCDL(self, idx):
         if self._cdl.get("NodeIndex") == idx:
@@ -442,6 +458,10 @@ class MockItem(MockFusionHost):
         with open(fp, "wb") as fh:
             fh.write(f"FAKEJPG_CLIP:{offset}".encode())
         return {"success": True, "width": 640, "height": 360}
+    def ExportThumbnails(self, frames, opts=None):
+        with open(opts["filePath"], "wb") as fh:
+            fh.write(f"FAKESHEET_ITEM:{self._uid}:{frames}".encode())
+        return {"success": True, "width": 1280, "height": 720, "columns": 2, "rows": 2, "cellWidth": 640, "cellHeight": 360}
 
 class MockTimeline:
     def __init__(self, name="Main Cut", mpis=None, proj=None, empty=False):
@@ -449,6 +469,7 @@ class MockTimeline:
         self._uid = f"tl-{name}"
         self._proj = proj
         self._tc = "01:00:02:00"
+        self._start_tc = "01:00:00:00"
         self._markers = {48: {"color": "Green", "name": "Intro"}}
         mpis = mpis or {}
         if empty:
@@ -501,6 +522,7 @@ class MockTimeline:
     def GetNodeGraph(self): return self.graph
     def GetStartFrame(self): return 86400
     def GetEndFrame(self): return 87000
+    def GetStartTimecode(self): return self._start_tc
     def GetCurrentTimecode(self): return self._tc
     def SetCurrentTimecode(self, tc): self._tc = tc; return True
     def GetSetting(self, k):
@@ -605,15 +627,42 @@ class MockTimeline:
         return {"success": True, "width": 1280, "height": 720, "columns": 2, "rows": 2, "cellWidth": 640, "cellHeight": 360}
 
 class MockPhoto:
-    def GetUniqueId(self): return "photo-1"
-    def GetName(self): return "Still_01.jpg"
+    def __init__(self, uid="photo-1", name="Still_01.jpg"):
+        self._uid = uid
+        self._name = name
+        self._graphs = {1: MockGraph(), 2: MockGraph()}
+        self._cdl = {}
+
+    def GetUniqueId(self): return self._uid
+    def GetName(self): return self._name
+    def GetNodeGraph(self, layer=None):
+        return self._graphs.get(1 if layer is None else layer)
+    def GetCDL(self, idx):
+        if self._cdl.get("NodeIndex") == idx:
+            return dict(self._cdl)
+        return {"NodeIndex": idx, "Slope": "1.000000 1.000000 1.000000", "Offset": "0.000000 0.000000 0.000000", "Power": "1.000000 1.000000 1.000000", "Saturation": 1.0}
     def ExportFrame(self, opts=None):
         with open(opts["filePath"], "wb") as fh:
             fh.write(b"FAKEJPG_PHOTO")
         return {"success": True, "width": 4000, "height": 3000}
 
 class MockPhotoAlbum:
-    def GetCurrentItem(self): return MockPhoto()
+    def __init__(self, name="Selects"):
+        self._name = name
+        self._photos = [
+            MockPhoto("photo-1", "Still_01.jpg"),
+            MockPhoto("photo-2", "Still_02.jpg"),
+            MockPhoto("photo-3", "Still_03.jpg"),
+        ]
+        self._current = self._photos[0]
+
+    def GetName(self): return self._name
+    def GetCurrentItem(self): return self._current
+    def GetPhotoList(self): return list(self._photos)
+    def ExportThumbnails(self, frames, opts=None):
+        with open(opts["filePath"], "wb") as fh:
+            fh.write(f"FAKESHEET_PHOTO:{frames}".encode())
+        return {"success": True, "width": 1280, "height": 720, "columns": 2, "rows": 2, "cellWidth": 640, "cellHeight": 360}
 
 class MockFolder:
     def __init__(self, name="Master", clips=None, subs=None):
@@ -715,8 +764,43 @@ class MockProject:
         for fp in (raw_file, still_old_file, still_new_file, rev_file, seq_first, proxy_50p_file, raw_50p_file, late_raw_file):
             if not os.path.exists(fp):
                 with open(fp, "wb") as fh: fh.write(b"media")
+        proxy_transcription = {
+            "language": "en",
+            "segments": [
+                {
+                    "start": "01:00:00:00",
+                    "end": "01:00:03:00",
+                    "text": "Before (...) Hello world (...)",
+                    "speaker": "Speaker 1",
+                    "words": [
+                        {"start": "01:00:00:00", "end": "01:00:00:12", "text": "Before"},
+                        {"start": "01:00:00:12", "end": "01:00:01:00", "text": "(...)"},
+                        {"start": "01:00:01:12", "end": "01:00:02:00", "text": "Hello"},
+                        {"start": "01:00:02:00", "end": "01:00:03:00", "text": "  world   (...) "},
+                    ],
+                },
+                {
+                    "start": "01:00:04:00",
+                    "end": "01:00:05:00",
+                    "text": "  Second   line  ",
+                    "speaker": None,
+                },
+                {
+                    "start": "01:00:05:00",
+                    "end": "01:00:05:12",
+                    "text": "(...)",
+                    "speaker": "Speaker 2",
+                },
+                {
+                    "start": "01:00:07:00",
+                    "end": "01:00:08:00",
+                    "text": "After cut",
+                    "speaker": "Speaker 1",
+                },
+            ],
+        }
         self._mpis = {
-            "proxy": MockMediaPoolItem("mpi-proxy-0001", "A001_PROXY.mov", "/nonexistent/offline/A001_PROXY.mov", "Video", "24", "1280x720", "01:00:00:00", frames="240"),
+            "proxy": MockMediaPoolItem("mpi-proxy-0001", "A001_PROXY.mov", "/nonexistent/offline/A001_PROXY.mov", "Video", "24", "1280x720", "01:00:00:00", frames="240", transcription=proxy_transcription),
             "raw": MockMediaPoolItem("mpi-raw-0002", "A001_RAW.MOV", raw_file, "Video", "24", "3840x2160", "01:00:00:00", frames="240"),
             "rev": MockMediaPoolItem("mpi-rev-0003", "A002_REV.mov", rev_file, "Video", "24", "1920x1080", "01:00:00:00", frames="240", usage="3"),
             "still_old": MockMediaPoolItem("mpi-still-0004", "Title_Old.png", still_old_file, "Still", "24", "1920x1080", frames="1"),
@@ -758,6 +842,7 @@ class MockProject:
             "colorAcesIDT": "No Input Transform",
             "colorAcesODT": "No Output Transform",
             "timelineFrameRate": "24",
+            "nodeStackLayers": "2",
         }
         self._jobs = {}
         self.quick_exports = []
