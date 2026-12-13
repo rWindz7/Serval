@@ -12,6 +12,7 @@ from resolve_core import (
     get_timeline,
     iter_values,
     obj_key,
+    require,
     resolve_method,
     resolve_target_items,
     safe,
@@ -92,8 +93,15 @@ def media_items(resolve: Any, spec: Dict[str, Any]) -> List[Any]:
     return list(mpis.values())
 
 
+def check_transcribe(op: str, spec: Dict[str, Any]) -> None:
+    check_media_target(op, spec)
+    if spec.get("speakerDetection") is not None:
+        require(spec, "speakerDetection", bool, fix="Pass JSON true or false for 'speakerDetection'.")
+
+
 def op_transcribe(resolve: Any, spec: Dict[str, Any]) -> Any:
-    args = (bool(spec["speakerDetection"]),) if spec.get("speakerDetection") is not None else ()
+    speaker = require(spec, "speakerDetection", bool, fix="Pass JSON true or false for 'speakerDetection'.") if spec.get("speakerDetection") is not None else None
+    args = (speaker,) if speaker is not None else ()
     res = apply_to_items(media_items(resolve, spec), lambda mpi: resolve_method(mpi, "TranscribeAudio")(*args))
     res["status"] = job_status(get_project(resolve), "transcription")
     return res
@@ -116,11 +124,17 @@ def _quick_export_request(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
             details={"presets": presets},
         )
     settings: Dict[str, Any] = {}
-    if spec.get("targetDir"):
-        settings["TargetDir"] = abs_path(spec["targetDir"])
-    for key, api_key, kind in (("customName", "CustomName", str), ("videoQuality", "VideoQuality", int), ("enableUpload", "EnableUpload", bool)):
+    if spec.get("targetDir") is not None:
+        target_dir = require(spec, "targetDir", str)
+        if target_dir.strip():
+            settings["TargetDir"] = abs_path(target_dir)
+    for key, api_key, kind, fix in (
+        ("customName", "CustomName", str, None),
+        ("videoQuality", "VideoQuality", int, None),
+        ("enableUpload", "EnableUpload", bool, "Pass JSON true or false for 'enableUpload'."),
+    ):
         if spec.get(key) is not None:
-            settings[api_key] = kind(spec[key])
+            settings[api_key] = require(spec, key, kind, fix=fix)
     return {"project": proj, "preset": preset, "settings": settings, "timeline": safe(get_timeline(resolve, proj=proj).GetName)}
 
 

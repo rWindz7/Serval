@@ -4,6 +4,7 @@ use std::io::{self, Read};
 use crate::api_docs;
 use crate::api_search;
 use crate::audit::read_audit_history;
+use crate::config::env_nonempty;
 use crate::daemon::{log_path, restart_daemon, rpc, rpc_no_spawn, stop_daemon};
 use crate::doctor::run_doctor;
 use crate::error::CliError;
@@ -40,6 +41,7 @@ fn parse_number(raw: &str, flag: &str) -> Result<String, String> {
 
 enum Field {
     Str(&'static str),
+    Target,
     Num(&'static str),
     U32(&'static str),
     Usize(&'static str),
@@ -56,7 +58,7 @@ const TIMELINE: Flag = Flag(&["--timeline"], Field::Str("timeline"));
 const MAX_DIM: Flag = Flag(&["--max-dim"], Field::U32("max_dim"));
 const QUALITY: Flag = Flag(&["--quality"], Field::U32("quality"));
 const FRAMES: Flag = Flag(&["--frames"], Field::Frames);
-const TARGET: Flag = Flag(&["--target"], Field::Str("target"));
+const TARGET: Flag = Flag(&["--target"], Field::Target);
 const SOURCE: Flag = Flag(&["--source"], Field::Str("source"));
 
 const INSPECT: &[Flag] = &[
@@ -113,13 +115,13 @@ const DIFF: &[Flag] = &[
 fn scan<'a>(
     cmd: &str,
     args: &'a [String],
-    mut take: impl FnMut(&'a str, &mut usize) -> Result<bool, String>,
-) -> Result<(), String> {
+    mut take: impl FnMut(&'a str, &mut usize) -> Result<bool, CliError>,
+) -> Result<(), CliError> {
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
         if !take(arg, &mut i)? {
-            return Err(format!("Unknown {cmd} flag: {arg}"));
+            return Err(format!("Unknown {cmd} flag: {arg}").into());
         }
         i += 1;
     }
@@ -131,7 +133,7 @@ fn take_flag(
     fields: &mut json::Obj,
     args: &[String],
     i: &mut usize,
-) -> Result<bool, String> {
+) -> Result<bool, CliError> {
     let Some(Flag(names, field)) = table.iter().find(|f| f.0.contains(&args[*i].as_str())) else {
         return Ok(false);
     };
@@ -140,6 +142,24 @@ fn take_flag(
     *fields = match field {
         Field::True(keys) => keys.iter().fold(f, |f, k| f.raw(k, true)),
         Field::Str(key) => f.str(key, next_val(args, i, name)?),
+        Field::Target => {
+            let raw = next_val(args, i, name)?;
+            if raw.trim_start().starts_with('{') {
+                let obj = json::parse_object(raw, "Target selector must be a JSON object")
+                    .map_err(|e| {
+                        CliError::new(
+                            "INVALID_PARAMS",
+                            format!("Target selector is not valid JSON: {e}"),
+                            false,
+                            None,
+                        )
+                    })?
+                    .compact();
+                f.raw("target", obj)
+            } else {
+                f.str("target", raw)
+            }
+        }
         Field::Num(key) => f.raw(key, parse_number(next_val(args, i, name)?, name)?),
         Field::U32(key) => f.raw(key, parse_int::<u32>(next_val(args, i, name)?, name)?),
         Field::Usize(key) => f.raw(key, parse_int::<usize>(next_val(args, i, name)?, name)?),
@@ -170,7 +190,7 @@ fn take_flag(
     Ok(true)
 }
 
-fn parse_flags(cmd: &str, args: &[String], table: &[Flag]) -> Result<json::Obj, String> {
+fn parse_flags(cmd: &str, args: &[String], table: &[Flag]) -> Result<json::Obj, CliError> {
     let mut fields = json::Obj::default();
     scan(cmd, args, |_, i| take_flag(table, &mut fields, args, i))?;
     Ok(fields)
@@ -180,7 +200,7 @@ fn parse_int<T: std::str::FromStr>(raw: &str, flag: &str) -> Result<T, String> {
     raw.parse::<T>().map_err(|_| format!("Invalid {flag}"))
 }
 
-fn audit_args(args: &[String]) -> Result<(json::Obj, Option<usize>), String> {
+fn audit_args(args: &[String]) -> Result<(json::Obj, Option<usize>), CliError> {
     let mut fields = json::Obj::default();
     let mut history = None;
     scan("audit", args, |arg, i| {
@@ -204,8 +224,8 @@ fn read_source<'a>(
     cmd: &str,
     args: &'a [String],
     inline: &[&str],
-    mut take: impl FnMut(&'a str, &mut usize) -> Result<bool, String>,
-) -> Result<String, String> {
+    mut take: impl FnMut(&'a str, &mut usize) -> Result<bool, CliError>,
+) -> Result<String, CliError> {
     let mut source = None;
     scan(cmd, args, |arg, i| {
         source = Some(match arg {
@@ -220,10 +240,10 @@ fn read_source<'a>(
         });
         Ok(true)
     })?;
-    source.map_or_else(read_stdin_all, Ok)
+    source.map_or_else(|| read_stdin_all().map_err(CliError::from), Ok)
 }
 
-fn do_payload(args: &[String]) -> Result<String, String> {
+fn do_payload_with(args: &[String], lut_dir: Option<String>) -> Result<String, CliError> {
     let (mut dry_run, mut snapshot, mut stop_on_error) = (false, false, true);
     let ops_json = read_source("do", args, &["--ops"], |arg, _| {
         match arg {
@@ -241,12 +261,20 @@ fn do_payload(args: &[String]) -> Result<String, String> {
     let single_line = json::parse_container(trimmed)
         .map_err(|e| format!("Invalid ops JSON: {e}"))?
         .compact();
-    Ok(format!(
-        "{{\"ops\":{single_line},\"dry_run\":{dry_run},\"snapshot\":{snapshot},\"stop_on_error\":{stop_on_error}}}"
-    ))
+    Ok(json::Obj::default()
+        .raw("ops", single_line)
+        .raw("dry_run", dry_run)
+        .raw("snapshot", snapshot)
+        .raw("stop_on_error", stop_on_error)
+        .opt_str("lutDir", lut_dir)
+        .build())
 }
 
-fn diff_payload(args: &[String]) -> Result<String, String> {
+fn do_payload(args: &[String]) -> Result<String, CliError> {
+    do_payload_with(args, env_nonempty("SERVAL_LUT_DIR"))
+}
+
+fn diff_payload(args: &[String]) -> Result<String, CliError> {
     let fields = parse_flags("diff", args, DIFF)?;
     if !fields.has("a") {
         return Err("diff requires --a <timelineA>".into());
@@ -257,7 +285,7 @@ fn diff_payload(args: &[String]) -> Result<String, String> {
     Ok(fields.build())
 }
 
-fn exec_payload(args: &[String]) -> Result<(String, u64), String> {
+fn exec_payload(args: &[String]) -> Result<(String, u64), CliError> {
     let mut timeout: u64 = 30;
     let src = read_source("exec", args, &["--code", "-c"], |arg, i| {
         if arg != "--timeout" {
@@ -381,7 +409,12 @@ pub fn run(sub: &str, args: &[String]) -> Result<Output, CliError> {
         "thumbs" => (parse_flags("thumbs", args, THUMBS)?.build(), 120),
         "diff" => (diff_payload(args)?, 180),
         "grade" => (parse_flags("grade", args, GRADE)?.build(), 60),
-        "luts" => (parse_flags("luts", args, LUTS)?.build(), 30),
+        "luts" => (
+            parse_flags("luts", args, LUTS)?
+                .opt_str("lutDir", env_nonempty("SERVAL_LUT_DIR"))
+                .build(),
+            30,
+        ),
         "extras" => (parse_flags("extras", args, &[])?.build(), 30),
         "fusion" => (parse_flags("fusion", args, FUSION)?.build(), 60),
         "jobs" => (parse_flags("jobs", args, &[])?.build(), 30),
@@ -441,11 +474,13 @@ mod tests {
             r#"{"edit":true,"tracks":"V1,A2","range":"01:00:00:00..86500"}"#
         );
         assert_eq!(
-            build("frame", &["-o"], FRAME).unwrap_err(),
+            build("frame", &["-o"], FRAME).unwrap_err().message,
             "Missing value for --out"
         );
         assert_eq!(
-            build("thumbs", &["--max-dim", "-1"], THUMBS).unwrap_err(),
+            build("thumbs", &["--max-dim", "-1"], THUMBS)
+                .unwrap_err()
+                .message,
             "Invalid --max-dim"
         );
         assert_eq!(
@@ -466,16 +501,24 @@ mod tests {
             r#"{"target":"V1:0","source":"item"}"#
         );
         assert_eq!(
-            build("luts", &["--kind"], LUTS).unwrap_err(),
+            build("fusion", &["--target", r#" {"ids": ["v1-0"]} "#], FUSION).unwrap(),
+            r#"{"target":{"ids":["v1-0"]}}"#
+        );
+        let bad_target = build("fusion", &["--target", r#"{"ids": ["#], FUSION).unwrap_err();
+        assert_eq!(bad_target.code, "INVALID_PARAMS");
+        let trailing = build("fusion", &["--target", r#"{"a":1}{"b":2}"#], FUSION).unwrap_err();
+        assert_eq!(trailing.code, "INVALID_PARAMS");
+        assert_eq!(
+            build("luts", &["--kind"], LUTS).unwrap_err().message,
             "Missing value for --kind"
         );
         assert_eq!(
-            build("diff", &["--frames", ""], DIFF).unwrap_err(),
+            build("diff", &["--frames", ""], DIFF).unwrap_err().message,
             "Invalid frame offset: "
         );
         let history = |a: &[&str]| audit_args(&args(a)).map(|(_, n)| n);
         assert_eq!(
-            history(&["--history", "x"]).unwrap_err(),
+            history(&["--history", "x"]).unwrap_err().message,
             "Invalid --history count: x"
         );
         assert_eq!(history(&["--history"]), Ok(Some(20)));
@@ -488,8 +531,20 @@ mod tests {
             r#"{"target":"V2:0","comp":"2"}"#
         );
         assert_eq!(
-            build("status", &["x"], &[]).unwrap_err(),
+            build("status", &["x"], &[]).unwrap_err().message,
             "Unknown status flag: x"
+        );
+        assert_eq!(
+            do_payload_with(&args(&["--ops", r#"[{"op":"save_project"}]"#]), None).unwrap(),
+            r#"{"ops":[{"op":"save_project"}],"dry_run":false,"snapshot":false,"stop_on_error":true,"lutDir":null}"#
+        );
+        assert_eq!(
+            do_payload_with(
+                &args(&["--ops", r#"[{"op":"save_project"}]"#]),
+                Some("/tmp/luts".into())
+            )
+            .unwrap(),
+            r#"{"ops":[{"op":"save_project"}],"dry_run":false,"snapshot":false,"stop_on_error":true,"lutDir":"/tmp/luts"}"#
         );
     }
 

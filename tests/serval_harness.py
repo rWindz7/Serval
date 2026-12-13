@@ -123,10 +123,10 @@ class Serval:
     def do_err(self, code, ops, *flags):
         return self.err(code, "do", *flags, "--stdin", stdin=json.dumps(ops))
 
-    def op(self, spec, *flags):
+    def op(self, spec, *flags, expect_ok=True):
         res = self.do([spec], *flags)
         r0 = res["data"]["results"][0]
-        assert res["ok"] and r0["ok"], res
+        assert res["ok"] and r0["ok"] is expect_ok and res["data"]["failed"] == (0 if expect_ok else 1), res
         return r0["result"]
 
     def fails(self, spec, code, *flags):

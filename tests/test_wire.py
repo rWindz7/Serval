@@ -164,3 +164,22 @@ def test_api_and_client_side_rejection():
 
         s.err("CLI_ERROR", "do", "--dry-run", "--stdin", stdin='[]},"cmd":"exec","args":{"code":"result=999"},"_":{"a":0')
         assert not os.path.exists(s.env["SERVAL_SOCKET"]), "Invalid JSON must be rejected before spawning the daemon"
+
+        s.err("INVALID_PARAMS", "fusion", "--target", '{"ids": [')
+        assert not os.path.exists(s.env["SERVAL_SOCKET"]), "Invalid --target JSON must be rejected before spawning the daemon"
+
+
+def test_do_string_target_matches_brace_clip_names_literally():
+    with Serval() as s:
+        brace_name = '{"track":"V1"}'
+        s.op({"op": "rename", "target": "V3:0", "name": brace_name})
+        preview = s.op({"op": "rename", "target": brace_name, "name": "updated"}, "--dry-run")
+        assert [t["id"] for t in preview["targets"]] == ["v3-50p"], preview
+
+        bad_json_name = "{unclosed"
+        s.op({"op": "rename", "target": "V3:0", "name": bad_json_name})
+        preview2 = s.op({"op": "rename", "target": bad_json_name, "name": "updated2"}, "--dry-run")
+        assert [t["id"] for t in preview2["targets"]] == ["v3-50p"], preview2
+
+        by_cli = s.data("grade", "--target", '{"ids": ["v1-0"]}')
+        assert by_cli["id"] == "v1-0", by_cli

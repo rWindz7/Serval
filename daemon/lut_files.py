@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import contextlib
+from contextvars import ContextVar
 import os
 import sys
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, Iterator, List, Tuple
 
 from resolve_core import ServalError, abs_path, get_project, safe
 
@@ -11,10 +13,29 @@ DCTL_EXTS = (".dctl", ".dctle")
 WRITABLE_EXTS = (".cube", ".3dl", ".lut", ".dat", ".olut", ".dctl")
 SERVAL_FOLDER = "Serval"
 _KINDS = {"lut": LUT_EXTS, "dctl": DCTL_EXTS, "all": LUT_EXTS + DCTL_EXTS}
+_UNSET: Any = object()
+_LUT_DIR_OVERRIDE: ContextVar[Any] = ContextVar("serval_lut_dir_override", default=_UNSET)
+
+
+@contextlib.contextmanager
+def lut_dir_context(override: Any) -> Iterator[None]:
+    if override is not None and not isinstance(override, str):
+        raise ServalError("'lutDir' must be a string or null", code="INVALID_PARAMS")
+    if isinstance(override, str):
+        override = override.strip() or None
+    token = _LUT_DIR_OVERRIDE.set(override)
+    try:
+        yield
+    finally:
+        _LUT_DIR_OVERRIDE.reset(token)
 
 
 def lut_root() -> str:
-    override = os.environ.get("SERVAL_LUT_DIR")
+    override = _LUT_DIR_OVERRIDE.get()
+    if override is _UNSET:
+        override = os.environ.get("SERVAL_LUT_DIR")
+        if isinstance(override, str):
+            override = override.strip() or None
     if override:
         return abs_path(override)
     if sys.platform == "win32":
@@ -30,21 +51,22 @@ def _rel(root: str, path: str) -> str:
 
 
 def cmd_luts(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
-    kind = args.get("kind") or "all"
-    if kind not in _KINDS:
-        raise ServalError(f"Unknown LUT kind {kind!r}", code="INVALID_PARAMS", fix="Use lut, dctl or all.")
-    exts = _KINDS[kind]
-    root = lut_root()
-    if not os.path.isdir(root):
-        raise ServalError(f"LUT folder not found: {root}", code="FILE_NOT_FOUND", fix="Set SERVAL_LUT_DIR to Resolve's LUT folder.")
-    files: List[Dict[str, Any]] = []
-    for folder, dirs, names in os.walk(root):
-        dirs.sort()
-        for name in sorted(names):
-            ext = os.path.splitext(name)[1].lower()
-            if ext in exts:
-                files.append({"path": _rel(root, os.path.join(folder, name)), "kind": "dctl" if ext in DCTL_EXTS else "lut"})
-    return {"root": root, "count": len(files), "files": files}
+    with lut_dir_context(args["lutDir"]) if "lutDir" in args else contextlib.nullcontext():
+        kind = args.get("kind") or "all"
+        if kind not in _KINDS:
+            raise ServalError(f"Unknown LUT kind {kind!r}", code="INVALID_PARAMS", fix="Use lut, dctl or all.")
+        exts = _KINDS[kind]
+        root = lut_root()
+        if not os.path.isdir(root):
+            raise ServalError(f"LUT folder not found: {root}", code="FILE_NOT_FOUND", fix="Set SERVAL_LUT_DIR to Resolve's LUT folder.")
+        files: List[Dict[str, Any]] = []
+        for folder, dirs, names in os.walk(root):
+            dirs.sort()
+            for name in sorted(names):
+                ext = os.path.splitext(name)[1].lower()
+                if ext in exts:
+                    files.append({"path": _rel(root, os.path.join(folder, name)), "kind": "dctl" if ext in DCTL_EXTS else "lut"})
+        return {"root": root, "count": len(files), "files": files}
 
 
 def _within(parent: str, child: str) -> bool:
@@ -100,7 +122,7 @@ def _refreshed(resolve: Any) -> bool:
 
 def preview_lut_file(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     path, rel = _serval_lut_path(spec["name"])
-    preview = {"dryRun": True, "op": spec["op"], "path": rel, "exists": os.path.isfile(path)}
+    preview = {"dryRun": True, "op": spec["op"], "root": lut_root(), "path": rel, "exists": os.path.isfile(path)}
     if spec["op"] == "write_lut_file":
         _validate_dctl(resolve, path, spec["content"])
     return preview

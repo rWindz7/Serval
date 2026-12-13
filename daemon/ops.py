@@ -355,12 +355,11 @@ OPS: Dict[str, Op] = {
     "fusion_connect": _standard(fusion_ops.op_fusion_connect, required=(("from", _TEXT), ("to", _TEXT)), check=fusion_ops.check_connect),
     "detect_scene_cuts": _standard(jobs.op_detect_scene_cuts),
     "create_subtitles": _standard(jobs.op_create_subtitles),
-    "transcribe": _standard(jobs.op_transcribe, check=jobs.check_media_target, preview=_preview_with(jobs.media_items)),
+    "transcribe": _standard(jobs.op_transcribe, check=jobs.check_transcribe, preview=_preview_with(jobs.media_items)),
     "clear_transcription": _standard(jobs.op_clear_transcription, check=jobs.check_media_target, preview=_preview_with(jobs.media_items)),
     "quick_export": _standard(
         jobs.op_quick_export,
         required=(("preset", _TEXT),),
-        numeric={"videoQuality": int},
         preview=jobs.preview_quick_export,
     ),
     "set_lut": _standard(

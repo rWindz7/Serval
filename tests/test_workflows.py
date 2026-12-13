@@ -314,11 +314,11 @@ def test_workflow_failed_skipped_types():
         fin = s.op({"op": "finalize_takes"})
         _assert_report_types(fin, failed=0, skipped=None)
 
-        col = s.op({"op": "set_clip_color", "mapping": {"tr-0": "Blue", "v1-0": "Blue"}})
+        col = s.op({"op": "set_clip_color", "mapping": {"tr-0": "Blue", "v1-0": "Blue"}}, expect_ok=False)
         _assert_report_types(col, failed=1, skipped=None)
         assert col["failed"][0]["id"] == "tr-0", col
 
-        trk = s.op({"op": "set_track_name", "trackType": "video", "trackIndex": 99, "name": "X"})
+        trk = s.op({"op": "set_track_name", "trackType": "video", "trackIndex": 99, "name": "X"}, expect_ok=False)
         _assert_report_types(trk, failed=1, skipped=None)
         ok_trk = s.op({"op": "set_track_name", "trackType": "video", "trackIndex": 1, "name": "X"})
         _assert_report_types(ok_trk, failed=0, skipped=None)
@@ -329,8 +329,9 @@ def test_eager_multi_item_ops():
         eag = s.do([
             {"op": "set_clip_color", "target": {"track": "V1"}, "color": "Orange"},
             {"op": "set_lut", "target": {"track": "V1"}, "nodeIndex": 1, "lutPath": "/tmp/test.cube"},
-        ])
-        assert eag["ok"] and eag["data"]["failed"] == 0, eag
+        ], "--continue-on-error")
+        assert eag["ok"] and eag["data"]["failed"] == 2, eag
+        assert eag["data"]["results"][0]["ok"] is False and eag["data"]["results"][1]["ok"] is False, eag
         col_r = eag["data"]["results"][0]["result"]
         assert col_r["ok"] is False and col_r["count"] == 4 and col_r["applied"] == 3 and col_r["failedCount"] == 1 and col_r["skippedGenerators"] == 1, col_r
         lut_r = eag["data"]["results"][1]["result"]
@@ -462,3 +463,31 @@ def test_async_jobs_report_status():
 
         s.exec("type(project).GetSmartReframeStatus = None")
         assert s.data("jobs")["smartReframe"]["error"]["code"] == "UNSUPPORTED_API"
+
+
+def test_quick_export_and_transcribe_strict_param_types():
+    with Serval() as s:
+        for bad_bool in ("false", "true", 1, 0):
+            for extra in (["--dry-run"], []):
+                s.fails({"op": "quick_export", "preset": "YouTube 1080p", "enableUpload": bad_bool}, "INVALID_PARAMS", *extra)
+                s.fails({"op": "transcribe", "media": ["A001_RAW.MOV"], "speakerDetection": bad_bool}, "INVALID_PARAMS", *extra)
+        for bad_spec in (
+            {"op": "quick_export", "preset": "YouTube 1080p", "customName": 123},
+            {"op": "quick_export", "preset": "YouTube 1080p", "videoQuality": True},
+            {"op": "quick_export", "preset": "YouTube 1080p", "videoQuality": "0"},
+            {"op": "quick_export", "preset": "YouTube 1080p", "videoQuality": 1.5},
+            {"op": "quick_export", "preset": "YouTube 1080p", "targetDir": 123},
+        ):
+            for extra in (["--dry-run"], []):
+                s.fails(bad_spec, "INVALID_PARAMS", *extra)
+        assert s.exec("result = project.quick_exports") == []
+
+        default_prev = s.op({"op": "quick_export", "preset": "YouTube 1080p"}, "--dry-run")
+        assert "EnableUpload" not in default_prev["settings"], default_prev
+        s.op({"op": "quick_export", "preset": "YouTube 1080p", "enableUpload": False})
+        assert s.exec("result = project.quick_exports[-1][1]") == {"EnableUpload": False}
+        s.op({"op": "quick_export", "preset": "YouTube 1080p", "enableUpload": True})
+        assert s.exec("result = project.quick_exports[-1][1]") == {"EnableUpload": True}
+
+        s.op({"op": "transcribe", "media": ["A001_RAW.MOV"], "speakerDetection": False})
+        assert s.exec("result = [c.transcribe_calls for c in mp.GetRootFolder().GetClipList() if c.GetName() == 'A001_RAW.MOV'][0]") == [["transcribe", False]]

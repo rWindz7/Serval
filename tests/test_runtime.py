@@ -136,7 +136,7 @@ def test_malformed_track_selectors_are_invalid_params():
             ], "--continue-on-error")
             assert res["ok"] and res["data"]["failed"] == 1 and res["data"]["executed"] == 2, (target, res)
             assert res["data"]["results"][0]["errorDetail"]["code"] == "INVALID_PARAMS", (target, res)
-        ok = s.op({"op": "set_clip_color", "target": {"trackType": "video", "trackIndex": "1"}, "color": "Blue"})
+        ok = s.op({"op": "set_clip_color", "target": {"trackType": "video", "trackIndex": "1"}, "color": "Blue"}, expect_ok=False)
         assert ok["applied"] >= 1, ok
 
 

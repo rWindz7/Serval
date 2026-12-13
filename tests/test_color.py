@@ -121,7 +121,7 @@ def test_luts_listing_and_lut_file_ops():
 
         cube = "LUT_3D_SIZE 2\n0 0 0\n1 1 1\n"
         preview = s.op({"op": "write_lut_file", "name": "show/look.cube", "content": cube}, "--dry-run")
-        assert preview["path"] == "Serval/show/look.cube" and preview["exists"] is False
+        assert preview["root"] == root and preview["path"] == "Serval/show/look.cube" and preview["exists"] is False
         assert not os.path.exists(os.path.join(root, "Serval"))
         wrote = s.op({"op": "write_lut_file", "name": "show/look.cube", "content": cube})
         assert wrote == {"ok": True, "path": "Serval/show/look.cube", "replaced": False, "refreshed": True}, wrote
@@ -156,6 +156,36 @@ def test_luts_listing_and_lut_file_ops():
                 assert "fix" in denied["errorDetail"], denied
             finally:
                 os.chmod(locked, 0o700)
+
+
+def test_lut_dir_switch_and_unset_per_call():
+    with Serval() as s:
+        first, second = s.path("lut_first"), s.path("lut_second")
+        for root, body in ((first, "first"), (second, "second")):
+            os.makedirs(os.path.join(root, "Serval"))
+            with open(os.path.join(root, "Serval", "x.cube"), "w", encoding="utf-8") as fh:
+                fh.write(body)
+
+        s.env["SERVAL_LUT_DIR"] = first
+        assert s.data("luts")["root"] == first
+        pid = s.pid
+
+        s.env["SERVAL_LUT_DIR"] = second
+        assert s.data("luts")["root"] == second
+        preview = s.op({"op": "delete_lut_file", "name": "x.cube"}, "--dry-run")
+        assert preview["root"] == second and preview["exists"] is True, preview
+        s.op({"op": "delete_lut_file", "name": "x.cube"})
+        assert os.path.isfile(os.path.join(first, "Serval", "x.cube"))
+        assert not os.path.exists(os.path.join(second, "Serval", "x.cube"))
+
+        s.op({"op": "write_lut_file", "name": "new.cube", "content": "LUT_3D_SIZE 2\n"})
+        assert os.path.isfile(os.path.join(second, "Serval", "new.cube"))
+        assert not os.path.exists(os.path.join(first, "Serval", "new.cube"))
+
+        s.env.pop("SERVAL_LUT_DIR", None)
+        unset_preview = s.op({"op": "delete_lut_file", "name": "x.cube"}, "--dry-run")
+        assert unset_preview["root"] not in (first, second), unset_preview
+        assert s.pid == pid
 
 
 def test_extras_listing_and_guarded_install():

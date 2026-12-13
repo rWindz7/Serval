@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import itertools
 import threading
 import time
@@ -7,6 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from resolve_core import ServalError, get_project, get_timeline, obj_key, require_object, safe
 from audit_log import append_audit_log
+from lut_files import lut_dir_context
 from ops import run_op
 
 
@@ -82,6 +84,11 @@ def is_dry_run(args: Dict[str, Any]) -> bool:
 
 
 def cmd_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
+    with lut_dir_context(args["lutDir"]) if "lutDir" in args else contextlib.nullcontext():
+        return _run_do(resolve, args)
+
+
+def _run_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     ops = args.get("ops")
     if isinstance(ops, dict):
         ops = [ops]
@@ -130,13 +137,18 @@ def cmd_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         t0 = time.perf_counter()
         try:
             res = run_op(resolve, require_object(spec, f"Operation #{idx}"), dry_run=dry_run)
+            step_ok = not (isinstance(res, dict) and res.get("ok") is False)
+            if not step_ok:
+                failed += 1
             results.append({
                 "index": idx,
                 "op": spec.get("op"),
-                "ok": True,
+                "ok": step_ok,
                 "ms": round((time.perf_counter() - t0) * 1000, 2),
                 "result": res,
             })
+            if not step_ok and stop_on_error:
+                break
         except Exception as exc:
             code = exc.code if isinstance(exc, ServalError) else None
             if code in ("TIMEOUT", "CONNECTION_LOST"):

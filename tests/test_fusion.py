@@ -92,13 +92,13 @@ def test_fusion_comp_ops():
         exp = s.op({"op": "export_fusion_comp", "target": "V3:0", "path": out, "comp": "Composition 2"})
         assert exp["ok"] and exp["results"][0]["comp"] == "Composition 2", exp
         assert s.read(out) == "COMP:Composition 2"
-        none = s.op({"op": "export_fusion_comp", "target": "V1:1", "path": s.path("none.comp")})
+        none = s.op({"op": "export_fusion_comp", "target": "V1:1", "path": s.path("none.comp")}, expect_ok=False)
         assert none["failedCount"] == 1 and none["failed"][0]["reason"] == "no_fusion_comp" and not os.path.exists(s.path("none.comp")), none
 
         assert s.op({"op": "load_fusion_comp", "target": "V3:0", "comp": 2})["results"][0]["comp"] == "Composition 2"
         ren = s.op({"op": "rename_fusion_comp", "target": "V3:0", "comp": "Composition 2", "name": "Lower Third"})
         assert ren["results"][0]["comps"] == ["Composition 1", "Lower Third"], ren
-        dele = s.op({"op": "delete_fusion_comp", "target": {"ids": ["v3-50p", "v1-1"]}, "comp": "Lower Third"})
+        dele = s.op({"op": "delete_fusion_comp", "target": {"ids": ["v3-50p", "v1-1"]}, "comp": "Lower Third"}, expect_ok=False)
         assert dele["applied"] == 1 and dele["failed"] == [{"id": "v1-1", "name": "A002_REV.mov", "reason": "no_fusion_comp", "comp": "Lower Third"}], dele
         assert s.exec("result = timeline.GetItemListInTrack('video', 3)[0].GetFusionCompNameList()") == ["Composition 1"]
         s.fails({"op": "rename_fusion_comp", "target": "V3:0", "comp": 1}, "INVALID_PARAMS", "--dry-run")
@@ -119,13 +119,14 @@ def test_fusion_timeline_inserts():
             {"op": "insert_fusion_generator", "name": "Noise Gradient"},
             {"op": "insert_fusion_generator", "name": "Nope"},
             {"op": "create_fusion_clip", "target": {"ids": ["v1-0", "v1-1"]}},
-        ])
+        ], "--continue-on-error")
+        assert res["ok"] and res["data"]["failed"] == 1 and res["data"]["results"][2]["ok"] is False, res
         rows = [r["result"] for r in res["data"]["results"]]
         assert rows[0] == {"ok": True, "id": "fu-5"} and rows[1]["ok"] is True and rows[2] == {"ok": False, "id": None}, rows
         assert rows[3] == {"ok": True, "count": 2, "id": "fu-7"}, rows
         assert s.data("fusion")["count"] == 4
         s.exec("timeline.fusion_clip_overrun = 368553598\nresult = True")
-        blown = s.op({"op": "create_fusion_clip", "target": "V1:2"})
+        blown = s.op({"op": "create_fusion_clip", "target": "V1:2"}, expect_ok=False)
         assert blown["ok"] is False and blown["durationMismatch"] == {"expected": 120, "got": 368553718}, blown
 
 
@@ -141,28 +142,28 @@ def test_fusion_graph_edits():
         assert calls == [["Size", 0.2, 0.0], ["Center", {"1": 0.25, "2": 0.75}, 0.0]], calls
         assert s.exec(_COMP_EVENTS)["events"] == ["Lock", ["StartUndo", "Serval"], ["EndUndo", True], "Unlock"]
 
-        mm = s.op({"op": "fusion_set_inputs", "target": "V3:0", "tool": "Template", "inputs": {"Bogus": 1}, "time": 10})
+        mm = s.op({"op": "fusion_set_inputs", "target": "V3:0", "tool": "Template", "inputs": {"Bogus": 1}, "time": 10}, expect_ok=False)
         assert mm["ok"] is False and mm["failed"][0]["reason"] == "input_mismatch", mm
         assert mm["failed"][0]["mismatches"] == [{"input": "Bogus", "want": 1, "got": None}] and mm["failed"][0]["time"] == 10
         assert s.exec(_COMP_EVENTS)["events"][-2:] == [["EndUndo", True], "Unlock"]
 
-        missing = s.op({"op": "fusion_set_inputs", "target": {"ids": ["v3-50p", "v1-0"]}, "tool": "Nope", "inputs": {"Size": 1}})
+        missing = s.op({"op": "fusion_set_inputs", "target": {"ids": ["v3-50p", "v1-0"]}, "tool": "Nope", "inputs": {"Size": 1}}, expect_ok=False)
         assert sorted(f["reason"] for f in missing["failed"]) == ["no_fusion_comp", "tool_not_found"], missing
 
         add = s.op({"op": "fusion_add_tool", "target": "V3:0", "id": "Blur", "name": "Soften", "inputs": {"XBlurSize": 2}})
         assert add["results"][0]["tool"] == "Soften" and add["results"][0]["set"] == ["XBlurSize"], add
         auto = s.op({"op": "fusion_add_tool", "target": "V3:0", "id": "Blur", "pos": [10, 20]})
         assert auto["results"][0]["tool"] == "Blur2", auto
-        assert s.op({"op": "fusion_add_tool", "target": "V3:0", "id": "NoSuchTool"})["failed"][0]["reason"] == "add_tool_failed"
+        assert s.op({"op": "fusion_add_tool", "target": "V3:0", "id": "NoSuchTool"}, expect_ok=False)["failed"][0]["reason"] == "add_tool_failed"
         s.fails({"op": "fusion_add_tool", "target": "V3:0", "id": "Blur", "pos": [1]}, "INVALID_PARAMS", "--dry-run")
 
         con = s.op({"op": "fusion_connect", "target": "V3:0", "from": "Template", "to": "Soften.Input"})
         assert con["results"][0]["from"] == "Template.Output" and con["results"][0]["to"] == "Soften.Input", con
         con2 = s.op({"op": "fusion_connect", "target": "V3:0", "from": "Soften.Output", "to": "MediaOut1.Input"})
         assert con2["ok"], con2
-        bad_out = s.op({"op": "fusion_connect", "target": "V3:0", "from": "Soften.Mask", "to": "MediaOut1.Input"})
+        bad_out = s.op({"op": "fusion_connect", "target": "V3:0", "from": "Soften.Mask", "to": "MediaOut1.Input"}, expect_ok=False)
         assert bad_out["failed"][0]["reason"] == "output_not_found", bad_out
-        bad_in = s.op({"op": "fusion_connect", "target": "V3:0", "from": "Soften", "to": "MediaOut1.Nope"})
+        bad_in = s.op({"op": "fusion_connect", "target": "V3:0", "from": "Soften", "to": "MediaOut1.Nope"}, expect_ok=False)
         assert bad_in["failed"][0]["reason"] == "connect_failed", bad_in
         s.fails({"op": "fusion_connect", "target": "V3:0", "from": "Soften", "to": "MediaOut1"}, "INVALID_PARAMS", "--dry-run")
 
@@ -171,5 +172,34 @@ def test_fusion_graph_edits():
 
         gone = s.op({"op": "fusion_delete_tool", "target": "V3:0", "tool": "Blur2"})
         assert gone["results"][0]["deleted"] == "Blur2", gone
-        assert s.op({"op": "fusion_delete_tool", "target": "V3:0", "tool": "Blur2"})["failed"][0]["reason"] == "tool_not_found"
+        assert s.op({"op": "fusion_delete_tool", "target": "V3:0", "tool": "Blur2"}, expect_ok=False)["failed"][0]["reason"] == "tool_not_found"
         assert "Blur2" not in s.exec(_COMP_EVENTS)["tools"]
+
+
+def test_fusion_load_failure_stops_batch_before_import():
+    with Serval() as s:
+        s.op({"op": "fusion_set_inputs", "target": "V3:0", "tool": "Template", "inputs": {"StyledText": "Keep me"}})
+        comp_file = s.write("test.comp", "{}")
+        batch = [
+            {"op": "load_fusion_comp", "target": "V3:0", "comp": "Typo"},
+            {"op": "import_fusion_comp", "target": "V3:0", "path": comp_file},
+        ]
+        res = s.do(batch)
+        assert res["ok"], res
+        data = res["data"]
+        assert data["failed"] == 1 and data["executed"] == 1 and data["total"] == 2, data
+        r0 = data["results"][0]
+        assert r0["ok"] is False and r0["result"]["ok"] is False and r0["result"]["failed"][0]["reason"] == "no_fusion_comp", r0
+        title = s.data("fusion", "--target", "V3:0")["items"][0]["comps"][0]["tools"][0]["inputs"]["StyledText"]
+        assert title == "Keep me", title
+        audit = s.audited_batches()[-1]
+        assert audit["failed"] == 1 and audit["executed"] == 1 and audit["ops"] == ["load_fusion_comp"], audit
+
+        partial = s.do([
+            {"op": "load_fusion_comp", "target": {"ids": ["v3-50p", "v1-0"]}, "comp": "Composition 1"},
+            {"op": "import_fusion_comp", "target": "V3:0", "path": comp_file},
+        ])
+        assert partial["data"]["failed"] == 1 and partial["data"]["executed"] == 1, partial
+        assert partial["data"]["results"][0]["result"]["applied"] == 1 and partial["data"]["results"][0]["result"]["failedCount"] == 1
+        title_after = s.data("fusion", "--target", "V3:0")["items"][0]["comps"][0]["tools"][0]["inputs"]["StyledText"]
+        assert title_after == "Keep me", title_after
