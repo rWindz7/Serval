@@ -176,32 +176,26 @@ pub fn find_python() -> String {
     }
     #[cfg(windows)]
     {
-        let prog_files = env::var("PROGRAMFILES").unwrap_or_else(|_| r"C:\Program Files".into());
-        let win_candidates = [
-            PathBuf::from(&prog_files)
-                .join("Blackmagic Design")
-                .join("DaVinci Resolve")
+        [
+            crate::config::win_resolve_dir()
                 .join("ResolvePython")
                 .join("ResolvePython.exe"),
             PathBuf::from(
                 r"C:\Program Files\Blackmagic Design\DaVinci Resolve\ResolvePython\ResolvePython.exe",
             ),
-        ];
-        for candidate in &win_candidates {
-            if candidate.exists() {
-                return candidate.display().to_string();
-            }
-        }
-        "python".to_string()
+        ]
+        .into_iter()
+        .find(|p| p.exists())
+        .map_or_else(|| "python".to_string(), |p| p.display().to_string())
     }
     #[cfg(unix)]
     {
-        for candidate in DEFAULT_RESOLVE_PYTHONS {
-            if Path::new(candidate).exists() {
-                return (*candidate).to_string();
-            }
-        }
-        "python3".to_string()
+        DEFAULT_RESOLVE_PYTHONS
+            .iter()
+            .copied()
+            .find(|p| Path::new(p).exists())
+            .unwrap_or("python3")
+            .to_string()
     }
 }
 

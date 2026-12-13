@@ -2,6 +2,7 @@ use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use crate::config::win_resolve_dir;
 use crate::daemon::rpc;
 use crate::doctor::check_resolve_process;
 use crate::error::CliError;
@@ -14,14 +15,7 @@ fn start_resolve() -> Result<(), String> {
         c.args(["-a", "DaVinci Resolve"]);
         c
     } else if cfg!(target_os = "windows") {
-        let prog_files =
-            std::env::var("PROGRAMFILES").unwrap_or_else(|_| r"C:\Program Files".into());
-        Command::new(
-            std::path::Path::new(&prog_files)
-                .join("Blackmagic Design")
-                .join("DaVinci Resolve")
-                .join("Resolve.exe"),
-        )
+        Command::new(win_resolve_dir().join("Resolve.exe"))
     } else {
         Command::new("/opt/resolve/bin/resolve")
     };

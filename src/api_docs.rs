@@ -1,19 +1,15 @@
 use std::cmp::Ordering;
 use std::fs;
-use std::path::PathBuf;
 
-use crate::api_search::developer_dirs;
-use crate::config::env_nonempty;
+use crate::api_search::find_developer_file;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy)]
 pub enum Doc {
     Readme,
     Dctl,
     FusionRef,
-    Changelog,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Format {
     Markdown,
     Underlined,
@@ -36,7 +32,6 @@ impl Doc {
             Doc::Readme => ("Scripting", "README.md"),
             Doc::Dctl => ("DaVinciCTL", "README.txt"),
             Doc::FusionRef => ("Fusion", "FusionToolReference.md"),
-            Doc::Changelog => ("Scripting", "CHANGELOG.md"),
         }
     }
 
@@ -46,31 +41,21 @@ impl Doc {
             _ => Format::Markdown,
         }
     }
-
-    fn read(self) -> Result<String, String> {
-        let (subdir, file) = self.rel_path();
-        let candidates: Vec<PathBuf> = match env_nonempty("SERVAL_API_DIR") {
-            Some(dir) => vec![PathBuf::from(dir).join(file)],
-            None => developer_dirs()
-                .into_iter()
-                .map(|d| d.join(subdir).join(file))
-                .collect(),
-        };
-        let path = candidates
-            .iter()
-            .find(|p| p.exists())
-            .ok_or_else(|| format!("Developer doc not found: {subdir}/{file}"))?;
-        fs::read_to_string(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))
-    }
 }
 
-struct Heading {
+fn read_dev_file(subdir: &str, file: &str) -> Result<String, String> {
+    let path = find_developer_file(subdir, file)
+        .ok_or_else(|| format!("Developer doc not found: {subdir}/{file}"))?;
+    fs::read_to_string(&path).map_err(|e| format!("Cannot read {}: {e}", path.display()))
+}
+
+struct Heading<'a> {
     level: usize,
-    title: String,
+    title: &'a str,
     line: usize,
 }
 
-fn headings(lines: &[&str], format: Format) -> Vec<Heading> {
+fn headings<'a>(lines: &[&'a str], format: Format) -> Vec<Heading<'a>> {
     match format {
         Format::Markdown => {
             let mut in_fence = false;
@@ -87,9 +72,9 @@ fn headings(lines: &[&str], format: Format) -> Vec<Heading> {
                     }
                     let level = line.chars().take_while(|&c| c == '#').count();
                     let title = line[level..].strip_prefix(' ')?.trim();
-                    (level > 0 && !title.is_empty()).then(|| Heading {
+                    (level > 0 && !title.is_empty()).then_some(Heading {
                         level,
-                        title: title.to_string(),
+                        title,
                         line: i,
                     })
                 })
@@ -105,9 +90,9 @@ fn headings(lines: &[&str], format: Format) -> Vec<Heading> {
                     && under.chars().all(|c| c == '-' || c == '=')
                     && !title.is_empty()
                     && !title.chars().all(|c| c == '-' || c == '='))
-                .then(|| Heading {
+                .then_some(Heading {
                     level: 1,
-                    title: title.to_string(),
+                    title,
                     line: i,
                 })
             })
@@ -115,15 +100,17 @@ fn headings(lines: &[&str], format: Format) -> Vec<Heading> {
     }
 }
 
-fn section_end(hs: &[Heading], idx: usize, total_lines: usize) -> usize {
-    hs[idx + 1..]
+fn section_body(lines: &[&str], hs: &[Heading<'_>], idx: usize) -> String {
+    let end = hs[idx + 1..]
         .iter()
         .find(|h| h.level <= hs[idx].level)
-        .map_or(total_lines, |h| h.line)
+        .map_or(lines.len(), |h| h.line);
+    lines[hs[idx].line..end].join("\n").trim_end().to_string()
 }
 
 pub fn read_doc(doc: Doc, section: Option<&str>) -> Result<String, String> {
-    render_doc(&doc.read()?, doc.format(), section)
+    let (subdir, file) = doc.rel_path();
+    render_doc(&read_dev_file(subdir, file)?, doc.format(), section)
 }
 
 fn render_doc(text: &str, format: Format, section: Option<&str>) -> Result<String, String> {
@@ -148,7 +135,7 @@ fn render_doc(text: &str, format: Format, section: Option<&str>) -> Result<Strin
                 [] => return Err(format!("Section not found: {want}")),
                 [i] => *i,
                 many => {
-                    let names: Vec<&str> = many.iter().map(|&i| hs[i].title.as_str()).collect();
+                    let names: Vec<&str> = many.iter().map(|&i| hs[i].title).collect();
                     return Err(format!(
                         "Section \"{want}\" matches {} headings: {}",
                         names.len(),
@@ -158,8 +145,7 @@ fn render_doc(text: &str, format: Format, section: Option<&str>) -> Result<Strin
             }
         }
     };
-    let end = section_end(&hs, idx, lines.len());
-    Ok(lines[hs[idx].line..end].join("\n").trim_end().to_string())
+    Ok(section_body(&lines, &hs, idx))
 }
 
 fn parse_version(s: &str) -> Option<Vec<u32>> {
@@ -175,7 +161,7 @@ fn cmp_version(a: &[u32], b: &[u32]) -> Ordering {
 }
 
 pub fn read_changelog(since: Option<&str>) -> Result<String, String> {
-    render_changelog(&Doc::Changelog.read()?, since)
+    render_changelog(&read_dev_file("Scripting", "CHANGELOG.md")?, since)
 }
 
 fn render_changelog(text: &str, since: Option<&str>) -> Result<String, String> {
@@ -187,14 +173,12 @@ fn render_changelog(text: &str, since: Option<&str>) -> Result<String, String> {
     let mut sections: Vec<(Vec<u32>, String)> = (0..hs.len())
         .filter(|&i| hs[i].level == 2)
         .filter_map(|i| {
-            let version = parse_version(&hs[i].title)?;
-            let end = section_end(&hs, i, lines.len());
-            Some((
-                version,
-                lines[hs[i].line..end].join("\n").trim_end().to_string(),
-            ))
+            let version = parse_version(hs[i].title)?;
+            floor
+                .as_ref()
+                .map_or(true, |f| cmp_version(&version, f).is_ge())
+                .then(|| (version, section_body(&lines, &hs, i)))
         })
-        .filter(|(v, _)| floor.as_ref().map_or(true, |f| cmp_version(v, f).is_ge()))
         .collect();
     if sections.is_empty() {
         return Err(match since {

@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use crate::api_search;
 use crate::audit::audit_log_path;
-use crate::config::env_nonempty;
+use crate::config::{env_nonempty, win_resolve_dir};
 use crate::daemon::{find_daemon_script, find_python, rpc, socket_path};
 use crate::ipc::connect_endpoint;
 use crate::json::{self, Obj};
@@ -76,6 +76,7 @@ fn auto_actions_label(raw: &str) -> String {
     }
 }
 
+#[derive(Default)]
 struct ScriptingPrefs {
     mode: Option<String>,
     auto_actions: Option<String>,
@@ -105,34 +106,32 @@ impl ScriptingPrefs {
 }
 
 fn read_scripting_prefs() -> ScriptingPrefs {
-    let empty = ScriptingPrefs {
-        mode: None,
-        auto_actions: None,
-    };
     let pref_dir = if cfg!(target_os = "windows") {
-        let Ok(appdata) = env::var("APPDATA") else {
-            return empty;
-        };
-        PathBuf::from(appdata)
-            .join("Blackmagic Design")
-            .join("DaVinci Resolve")
-            .join("Preferences")
+        env::var("APPDATA").ok().map(|appdata| {
+            PathBuf::from(appdata)
+                .join("Blackmagic Design")
+                .join("DaVinci Resolve")
+                .join("Preferences")
+        })
     } else {
-        let Ok(home) = env::var("HOME") else {
-            return empty;
-        };
-        if cfg!(target_os = "macos") {
-            PathBuf::from(&home).join("Library/Preferences/Blackmagic Design/DaVinci Resolve")
+        let rel = if cfg!(target_os = "macos") {
+            "Library/Preferences/Blackmagic Design/DaVinci Resolve"
         } else {
-            PathBuf::from(&home).join(".local/share/DaVinciResolve/configs")
-        }
+            ".local/share/DaVinciResolve/configs"
+        };
+        env::var("HOME")
+            .ok()
+            .map(|home| PathBuf::from(home).join(rel))
+    };
+    let Some(pref_dir) = pref_dir else {
+        return ScriptingPrefs::default();
     };
     ["config.dat", ".config.data"]
         .iter()
         .filter_map(|f| fs::read(pref_dir.join(f)).ok())
         .map(|bytes| ScriptingPrefs::parse(&String::from_utf8_lossy(&bytes)))
         .find(|p| p.mode.is_some())
-        .unwrap_or(empty)
+        .unwrap_or_default()
 }
 
 fn is_executable_file(p: &Path) -> bool {
@@ -200,14 +199,7 @@ pub fn run_doctor(no_probe: bool) -> Output {
         PathBuf::from("/opt/resolve/libs/Fusion/fusionscript.so"),
     ];
     if cfg!(target_os = "windows") {
-        let prog_files = env::var("PROGRAMFILES").unwrap_or_else(|_| r"C:\Program Files".into());
-        lib_candidates.insert(
-            0,
-            PathBuf::from(prog_files)
-                .join("Blackmagic Design")
-                .join("DaVinci Resolve")
-                .join("fusionscript.dll"),
-        );
+        lib_candidates.insert(0, win_resolve_dir().join("fusionscript.dll"));
     }
     let fusionscript_lib = env_nonempty("RESOLVE_SCRIPT_LIB")
         .map(PathBuf::from)

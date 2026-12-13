@@ -45,7 +45,7 @@ impl Stub {
     }
 }
 
-pub fn developer_dirs() -> Vec<PathBuf> {
+fn developer_dirs() -> Vec<PathBuf> {
     let mut dirs = vec![
         PathBuf::from("/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer"),
         PathBuf::from("/opt/resolve/Developer"),
@@ -64,6 +64,23 @@ pub fn developer_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+fn developer_files_in(custom_dir: Option<&Path>, subdir: &str, file: &str) -> Vec<PathBuf> {
+    match custom_dir {
+        Some(dir) => vec![dir.join(file)],
+        None => developer_dirs()
+            .into_iter()
+            .map(|d| d.join(subdir).join(file))
+            .collect(),
+    }
+}
+
+pub fn find_developer_file(subdir: &str, file: &str) -> Option<PathBuf> {
+    let custom = env_nonempty("SERVAL_API_DIR").map(PathBuf::from);
+    developer_files_in(custom.as_deref(), subdir, file)
+        .into_iter()
+        .find(|p| p.exists())
+}
+
 pub fn stub_sources(filter: Option<Stub>) -> Vec<(Stub, PathBuf)> {
     sources_in(
         env_nonempty("SERVAL_API_DIR").map(PathBuf::from).as_deref(),
@@ -72,23 +89,15 @@ pub fn stub_sources(filter: Option<Stub>) -> Vec<(Stub, PathBuf)> {
 }
 
 fn sources_in(custom_dir: Option<&Path>, filter: Option<Stub>) -> Vec<(Stub, PathBuf)> {
-    let candidates: Vec<(Stub, PathBuf)> = match custom_dir {
-        Some(dir) => STUBS
-            .iter()
-            .map(|&s| (s, dir.join(s.file_name())))
-            .collect(),
-        None => STUBS
-            .iter()
-            .flat_map(|&s| {
-                developer_dirs()
-                    .into_iter()
-                    .map(move |d| (s, d.join(s.developer_subdir()).join(s.file_name())))
-            })
-            .collect(),
-    };
-    candidates
+    STUBS
         .into_iter()
-        .filter(|(s, p)| filter.map_or(true, |f| f == *s) && p.exists())
+        .filter(|s| filter.map_or(true, |f| f == *s))
+        .flat_map(|s| {
+            developer_files_in(custom_dir, s.developer_subdir(), s.file_name())
+                .into_iter()
+                .filter(|p| p.exists())
+                .map(move |p| (s, p))
+        })
         .collect()
 }
 
@@ -116,23 +125,30 @@ fn search(
     }
 
     let tokens: Vec<String> = query.split_whitespace().map(|t| t.to_lowercase()).collect();
-    let class_lower = class_filter.map(|c| c.to_lowercase());
 
     if !tokens.is_empty() {
+        let class_lower = class_filter.map(str::to_lowercase);
         return search_lines(query, &tokens, class_lower.as_deref(), limit, sources);
     }
-    if let Some(want_class) = &class_lower {
+    if let Some(raw_class) = class_filter {
+        let want_class = raw_class.to_lowercase();
         for text in texts(sources, Stub::Resolve) {
-            if let Some(block) = extract_class_outline(&text?, want_class, limit) {
+            if let Some(block) = extract_class_outline(&text?, &want_class, limit) {
                 return Ok(format!("[resolve] class outline:\n{block}"));
             }
         }
-        return Err(format!("Class not found: {}", class_filter.unwrap_or("")));
+        return Err(format!("Class not found: {raw_class}"));
     }
     if filter == Some(Stub::Fusion) {
         let mut sections = Vec::new();
         for text in texts(sources, Stub::Fusion) {
-            sections.extend(text?.lines().filter_map(heading).filter(|h| !h.is_empty()));
+            sections.extend(
+                text?
+                    .lines()
+                    .filter_map(heading)
+                    .filter(|h| !h.is_empty())
+                    .map(str::to_string),
+            );
         }
         return Ok(summarize("Sections", "sections", sections, limit));
     }
@@ -141,8 +157,8 @@ fn search(
         classes.extend(
             text?
                 .lines()
-                .filter_map(parse_toplevel_type_name)
-                .map(|ty| ty.name.to_string()),
+                .filter_map(parse_toplevel_type)
+                .map(|(name, _)| name.to_string()),
         );
     }
     Ok(summarize("Classes", "classes", classes, limit))
@@ -158,9 +174,12 @@ fn texts(
         .map(|(_, path)| fs::read_to_string(path).map_err(|e| e.to_string()))
 }
 
-fn heading(line: &str) -> Option<String> {
-    let rest = line.strip_prefix('#')?;
-    Some(rest.trim_start_matches(['#', ' ']).trim().to_string())
+fn heading(line: &str) -> Option<&str> {
+    Some(
+        line.strip_prefix('#')?
+            .trim_start_matches(['#', ' '])
+            .trim(),
+    )
 }
 
 fn summarize(label: &str, noun: &str, mut items: Vec<String>, limit: Option<usize>) -> String {
@@ -192,30 +211,32 @@ fn search_lines(
         let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
         let lines: Vec<&str> = text.lines().collect();
         let label = stub.label();
-        let mut current_class = String::new();
+        let mut current_class = "";
+        let mut current_class_lc = String::new();
 
-        for (i, line) in lines.iter().enumerate() {
+        for (i, &line) in lines.iter().enumerate() {
+            let mut is_type_decl = false;
             match stub {
                 Stub::Resolve => {
-                    if let Some(ty) = parse_toplevel_type_name(line) {
-                        current_class = ty.name.to_string();
-                    } else if !line.is_empty()
-                        && !line.starts_with([' ', '\t'])
-                        && !line.starts_with('#')
-                        && !line.starts_with('@')
-                    {
-                        current_class.clear();
+                    if let Some((name, _)) = parse_toplevel_type(line) {
+                        current_class = name;
+                        current_class_lc = name.to_lowercase();
+                        is_type_decl = true;
+                    } else if !line.is_empty() && !line.starts_with([' ', '\t', '#', '@']) {
+                        current_class = "";
+                        current_class_lc.clear();
                     }
                 }
                 Stub::Fusion => {
                     if let Some(h) = heading(line) {
                         current_class = h;
+                        current_class_lc = h.to_lowercase();
                     }
                 }
             }
 
             if let Some(want_class) = class_lower {
-                if !current_class.to_lowercase().contains(want_class) {
+                if !current_class_lc.contains(want_class) {
                     continue;
                 }
             }
@@ -225,12 +246,10 @@ fn search_lines(
                 continue;
             }
             let lower = trimmed.to_lowercase();
-            let is_def = trimmed.starts_with("def ")
-                || (*stub == Stub::Resolve && parse_toplevel_type_name(line).is_some());
-            let class_lc = current_class.to_lowercase();
+            let is_def = is_type_decl || trimmed.starts_with("def ");
 
             let matched = if is_def && tokens.len() > 1 {
-                def_line_matches(tokens, &lower, &class_lc)
+                def_line_matches(tokens, &lower, &current_class_lc)
             } else {
                 tokens.iter().all(|tok| lower.contains(tok))
             };
@@ -238,20 +257,19 @@ fn search_lines(
                 continue;
             }
 
+            let mut hit = format!("[{label}:{current_class}:{}] {trimmed}", i + 1);
             if is_def {
-                let doc = lines
+                if let Some(doc) = lines
                     .get(i + 1)
                     .map(|l| l.trim())
                     .filter(|l| l.starts_with("\"\"\"") || l.starts_with("'''"))
-                    .unwrap_or("");
-                let snippet = if doc.is_empty() {
-                    format!("[{label}:{current_class}:{}] {trimmed}", i + 1)
-                } else {
-                    format!("[{label}:{current_class}:{}] {trimmed}\n  {doc}", i + 1)
-                };
-                def_hits.push(snippet);
+                {
+                    hit.push_str("\n  ");
+                    hit.push_str(doc);
+                }
+                def_hits.push(hit);
             } else {
-                other_hits.push(format!("[{label}:{current_class}:{}] {trimmed}", i + 1));
+                other_hits.push(hit);
             }
         }
     }
@@ -288,42 +306,17 @@ fn def_line_matches(tokens: &[String], def_line_lower: &str, class_lower: &str) 
             .any(|tok| def_line_lower.contains(tok.as_str()))
 }
 
-#[derive(Clone, Copy)]
-enum TypeDeclKind {
-    Class,
-    FunctionalTypedDict,
-}
-
-struct TopLevelType<'a> {
-    name: &'a str,
-    kind: TypeDeclKind,
-}
-
-fn parse_toplevel_type_name(line: &str) -> Option<TopLevelType<'_>> {
+fn parse_toplevel_type(line: &str) -> Option<(&str, bool)> {
     if line.is_empty() || line.starts_with([' ', '\t']) {
         return None;
     }
     if let Some(rest) = line.strip_prefix("class ") {
         let name = rest.split(['(', ':']).next().unwrap_or(rest).trim();
-        if is_ident(name) {
-            return Some(TopLevelType {
-                name,
-                kind: TypeDeclKind::Class,
-            });
-        }
-        return None;
+        return is_ident(name).then_some((name, false));
     }
-    if let Some((lhs, rhs)) = line.split_once('=') {
-        let name = lhs.trim();
-        let rhs = rhs.trim_start();
-        if is_ident(name) && rhs.starts_with("TypedDict(") {
-            return Some(TopLevelType {
-                name,
-                kind: TypeDeclKind::FunctionalTypedDict,
-            });
-        }
-    }
-    None
+    let (lhs, rhs) = line.split_once('=')?;
+    let name = lhs.trim();
+    (is_ident(name) && rhs.trim_start().starts_with("TypedDict(")).then_some((name, true))
 }
 
 fn is_ident(s: &str) -> bool {
@@ -342,13 +335,9 @@ fn extract_class_outline(
 ) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
     let (start, is_functional_td) = lines.iter().enumerate().find_map(|(idx, line)| {
-        parse_toplevel_type_name(line).and_then(|ty| {
-            if ty.name.to_lowercase() == want_class_lower {
-                Some((idx, matches!(ty.kind, TypeDeclKind::FunctionalTypedDict)))
-            } else {
-                None
-            }
-        })
+        parse_toplevel_type(line)
+            .filter(|(name, _)| name.to_lowercase() == want_class_lower)
+            .map(|(_, is_td)| (idx, is_td))
     })?;
 
     let mut members = Vec::new();
@@ -381,22 +370,19 @@ fn extract_class_outline(
             continue;
         }
 
-        if is_functional_td {
-            if (t.starts_with('\'') || t.starts_with('"')) && t.contains(':') {
-                members.push(format!("  {t}"));
-            }
-        } else if t.starts_with("def ")
-            || (!t.starts_with('"') && !t.starts_with('\'') && t.contains(':'))
-        {
+        let is_quoted = t.starts_with(['\'', '"']);
+        let is_member = if is_functional_td {
+            is_quoted && t.contains(':')
+        } else {
+            t.starts_with("def ") || (!is_quoted && t.contains(':'))
+        };
+        if is_member {
             members.push(format!("  {t}"));
         }
     }
 
     let total = members.len();
-    let shown = match limit {
-        Some(n) => total.min(n),
-        None => total,
-    };
+    let shown = limit.map_or(total, |n| total.min(n));
 
     let mut out = Vec::with_capacity(shown + 2);
     out.push(lines[start].to_string());
