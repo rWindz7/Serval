@@ -3,6 +3,8 @@ from __future__ import annotations
 import collections
 import contextlib
 import json
+import math
+import os
 import sys
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
@@ -72,12 +74,24 @@ def require(
             )
         return val
     if expected_type is not None:
-        if expected_type is int or (isinstance(expected_type, tuple) and int in expected_type and bool not in expected_type):
-            if isinstance(val, bool):
-                raise ServalError(f"Parameter {key!r} must be numeric, not bool", code="INVALID_PARAMS", fix=fix)
+        types = expected_type if isinstance(expected_type, tuple) else (expected_type,)
+        is_numeric = (int in types or float in types) and bool not in types
+        if is_numeric and isinstance(val, bool):
+            raise ServalError(f"Parameter {key!r} must be numeric, not bool", code="INVALID_PARAMS", fix=fix)
         if not isinstance(val, expected_type):
             raise ServalError(f"Parameter {key!r} has invalid type {type(val).__name__}", code="INVALID_PARAMS", fix=fix)
+        if is_numeric and isinstance(val, (int, float)):
+            try:
+                finite = math.isfinite(val)
+            except OverflowError:
+                finite = False
+            if not finite:
+                raise ServalError(f"Parameter {key!r} must be a finite number, got {val!r}", code="INVALID_PARAMS", fix=fix)
     return val
+
+
+def abs_path(raw: Any) -> str:
+    return os.path.abspath(os.path.expanduser(str(raw)))
 
 
 def require_list(spec: Dict[str, Any], key: str, op: str) -> List[Any]:
@@ -157,18 +171,22 @@ def obj_key(obj: Any) -> Any:
     return id(obj)
 
 
-def get_project(resolve: Any) -> Any:
+def get_project_manager(resolve: Any) -> Any:
     pm = resolve.GetProjectManager()
     if pm is None:
         raise StaleHandleError("ProjectManager unavailable (Resolve handle may be stale or disconnected)")
-    proj = pm.GetCurrentProject()
+    return pm
+
+
+def get_project(resolve: Any) -> Any:
+    proj = get_project_manager(resolve).GetCurrentProject()
     if proj is None:
         raise ServalError("No current project open in DaVinci Resolve", code="NO_PROJECT")
     return proj
 
 
-def get_timeline(resolve: Any, name: Optional[str] = None) -> Any:
-    proj = get_project(resolve)
+def get_timeline(resolve: Any, name: Optional[str] = None, *, proj: Any = None) -> Any:
+    proj = get_project(resolve) if proj is None else proj
     if name:
         count = int(proj.GetTimelineCount() or 0)
         for i in range(1, count + 1):
@@ -264,6 +282,11 @@ def track_label(track_type: str, track_index: int) -> str:
     return f"{track_type[0].upper()}{track_index}"
 
 
+def item_track_label(item: Any) -> Optional[str]:
+    kind = iter_values(safe(item.GetTrackTypeAndIndex))
+    return track_label(str(kind[0]), int(kind[1])) if len(kind) == 2 else None
+
+
 def track_count(tl: Any, track_type: str) -> int:
     return int(live(lambda: tl.GetTrackCount(track_type), "Timeline.GetTrackCount") or 0)
 
@@ -280,6 +303,10 @@ def iter_tracks(tl: Any, track_types: Sequence[str] = ALL_TRACK_TYPES) -> Iterat
 
 def timeline_items(tl: Any, track_types: Sequence[str] = ALL_TRACK_TYPES) -> List[Any]:
     return [it for _, _, items in iter_tracks(tl, track_types) for it in items]
+
+
+def items_by_id(tl: Any, track_types: Sequence[str] = ALL_TRACK_TYPES) -> Dict[str, Any]:
+    return {str(uid): it for it in timeline_items(tl, track_types) for uid in (safe(it.GetUniqueId),) if uid}
 
 
 # Resolve's AppendToTimeline always writes to the CURRENT timeline.

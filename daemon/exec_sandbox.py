@@ -9,7 +9,7 @@ import time
 import traceback
 from typing import Any, Dict, Optional, Tuple
 
-from resolve_core import ServalError, StaleHandleError, expose_ordered_dict_to_bridge, safe
+from resolve_core import ServalError, expose_ordered_dict_to_bridge, get_project_manager, safe
 from audit_log import append_audit_log
 from timed_call import call_with_timeout
 
@@ -74,9 +74,7 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     timeout = min(max(float(args.get("timeout", 30.0)), 0.5), 300.0)
 
     expose_ordered_dict_to_bridge()
-    pm = resolve.GetProjectManager()
-    if pm is None:
-        raise StaleHandleError("Resolve handle returned None for GetProjectManager() (stale or disconnected)")
+    pm = get_project_manager(resolve)
     proj = safe(pm.GetCurrentProject)
     tl = safe(proj.GetCurrentTimeline) if proj else None
     mp = safe(proj.GetMediaPool) if proj else None

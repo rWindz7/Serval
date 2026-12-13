@@ -21,18 +21,19 @@ def _next_snapshot_name(base_name: Optional[str]) -> str:
     return f"{safe_base}_serval_snap_{time.strftime('%Y%m%d_%H%M%S')}_{seq}"
 
 
-def _collect_snapshot_timelines(resolve: Any, ops_list: List[Any]) -> List[Any]:
+def _collect_snapshot_timelines(resolve: Any, ops_list: List[Any], proj: Any) -> List[Any]:
     explicit_names: List[str] = []
     switch_names = set()
     uses_current = False
     for spec in ops_list:
         if not isinstance(spec, dict):
             continue
-        tl_name = spec.get("name") if spec.get("op") == "set_timeline" else spec.get("timeline")
+        is_switch = spec.get("op") == "set_timeline"
+        tl_name = spec.get("name") if is_switch else spec.get("timeline")
         if isinstance(tl_name, str) and tl_name.strip():
             if tl_name not in explicit_names:
                 explicit_names.append(tl_name)
-            if spec.get("op") == "set_timeline":
+            if is_switch:
                 switch_names.add(tl_name)
         else:
             uses_current = True
@@ -40,13 +41,13 @@ def _collect_snapshot_timelines(resolve: Any, ops_list: List[Any]) -> List[Any]:
     targets: List[Any] = []
     seen_keys = set()
     if uses_current or not explicit_names:
-        cur = get_timeline(resolve)
+        cur = get_timeline(resolve, proj=proj)
         k = obj_key(cur)
         seen_keys.add(k)
         targets.append(cur)
     for name in explicit_names:
         try:
-            tl = get_timeline(resolve, name)
+            tl = get_timeline(resolve, name, proj=proj)
         except ServalError as exc:
             if exc.code == "TIMELINE_NOT_FOUND" and name in switch_names:
                 continue
@@ -61,7 +62,7 @@ def _collect_snapshot_timelines(resolve: Any, ops_list: List[Any]) -> List[Any]:
 def _create_snapshots(resolve: Any, ops: List[Any], dry_run: bool, names: List[str]) -> None:
     proj = get_project(resolve)
     orig_cur = safe(proj.GetCurrentTimeline)
-    for tl in _collect_snapshot_timelines(resolve, ops):
+    for tl in _collect_snapshot_timelines(resolve, ops, proj):
         snap_name = _next_snapshot_name(safe(tl.GetName))
         if not dry_run and tl.DuplicateTimeline(snap_name) is None:
             raise ServalError(f"Failed to create pre-batch snapshot {snap_name!r}", code="SNAPSHOT_FAILED")

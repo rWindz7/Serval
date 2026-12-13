@@ -4,7 +4,7 @@ import os
 import sys
 from typing import Any, Dict, List, Tuple
 
-from resolve_core import ServalError, get_project, safe
+from resolve_core import ServalError, abs_path, get_project, safe
 
 LUT_EXTS = (".cube", ".3dl", ".lut", ".dat", ".olut", ".ilut", ".mga", ".vlt")
 DCTL_EXTS = (".dctl", ".dctle")
@@ -16,7 +16,7 @@ _KINDS = {"lut": LUT_EXTS, "dctl": DCTL_EXTS, "all": LUT_EXTS + DCTL_EXTS}
 def lut_root() -> str:
     override = os.environ.get("SERVAL_LUT_DIR")
     if override:
-        return os.path.abspath(os.path.expanduser(override))
+        return abs_path(override)
     if sys.platform == "win32":
         base = os.environ.get("PROGRAMDATA", r"C:\ProgramData")
         return os.path.join(base, "Blackmagic Design", "DaVinci Resolve", "Support", "LUT")

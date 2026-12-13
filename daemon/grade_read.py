@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
 
-from resolve_core import ServalError, get_project, get_timeline, resolve_target_items, safe, track_label
+from resolve_core import ServalError, get_project, get_timeline, item_track_label, resolve_target_items, safe
 
 _IDENTITY_CDL = {"Slope": (1.0, 1.0, 1.0), "Offset": (0.0, 0.0, 0.0), "Power": (1.0, 1.0, 1.0), "Saturation": (1.0,)}
 
@@ -80,7 +80,8 @@ def cmd_grade(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         raise ServalError(f"Unknown grade source {source!r}", code="INVALID_PARAMS", fix="Use item or timeline.")
     if source == "timeline" and args.get("target") is not None:
         raise ServalError("--target cannot be used with --source timeline", code="INVALID_PARAMS")
-    tl = get_timeline(resolve, args.get("timeline"))
+    proj = get_project(resolve)
+    tl = get_timeline(resolve, args.get("timeline"), proj=proj)
     out: Dict[str, Any] = {"timeline": safe(tl.GetName)}
     if source == "timeline":
         out["source"] = source
@@ -89,10 +90,10 @@ def cmd_grade(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         item = resolve_target_items(tl, args.get("target"))[0]
         out["id"] = safe(item.GetUniqueId)
         out["name"] = safe(item.GetName)
-        track = safe(item.GetTrackTypeAndIndex)
-        if isinstance(track, (list, tuple)) and len(track) == 2:
-            out["track"] = track_label(str(track[0]), int(track[1]))
+        track = item_track_label(item)
+        if track is not None:
+            out["track"] = track
         out["nodes"] = _nodes(resolve, safe(item.GetNodeGraph), item)
-    settings = safe(get_project(resolve).GetSettings)
+    settings = safe(proj.GetSettings)
     out["colorManagement"] = color_management(settings) if isinstance(settings, dict) else {}
     return out

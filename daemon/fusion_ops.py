@@ -7,14 +7,15 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from resolve_core import (
     ServalError,
+    abs_path,
     expose_ordered_dict_to_bridge,
     get_timeline,
+    item_track_label,
     iter_values,
     resolve_method,
     resolve_target_items,
     safe,
     timeline_items,
-    track_label,
 )
 
 _AUTO_POS = -32768
@@ -152,11 +153,10 @@ def cmd_fusion(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
             for comp in [safe(lambda i=i: item.GetFusionCompByIndex(i))]
             if comp is not None
         ]
-        kind = iter_values(safe(item.GetTrackTypeAndIndex))
         rows.append({
             "id": safe(item.GetUniqueId),
             "name": safe(item.GetName),
-            "track": track_label(str(kind[0]), int(kind[1])) if len(kind) == 2 else None,
+            "track": item_track_label(item),
             "start": safe(item.GetStart),
             "end": safe(item.GetEnd),
             "comps": comps,
@@ -242,18 +242,14 @@ def op_add_fusion_comp(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     return _per_item(resolve, spec, add)
 
 
-def fusion_file(spec: Dict[str, Any]) -> str:
-    return os.path.abspath(os.path.expanduser(str(spec["path"])))
-
-
 def check_import_file(op: str, spec: Dict[str, Any]) -> None:
-    path = fusion_file(spec)
+    path = abs_path(spec["path"])
     if not os.path.isfile(path):
         raise ServalError(f"{op}: file not found: {path}", code="FILE_NOT_FOUND")
 
 
 def op_import_fusion_comp(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-    path = fusion_file(spec)
+    path = abs_path(spec["path"])
 
     def imp(item: Any) -> Dict[str, Any]:
         before = _comp_names(item)
@@ -278,7 +274,7 @@ def require_single_target(resolve: Any, spec: Dict[str, Any]) -> List[Any]:
 
 def op_export_fusion_comp(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     items = require_single_target(resolve, spec)
-    path = fusion_file(spec)
+    path = abs_path(spec["path"])
 
     def export(item: Any) -> Dict[str, Any]:
         idx, name, _comp = _comp_ref(item, spec.get("comp"))

@@ -4,7 +4,7 @@ import os
 import re
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from resolve_core import ServalError, iter_values, live, safe, subfolders, tc_to_frames_or_none
+from resolve_core import ServalError, abs_path, iter_values, live, safe, subfolders, tc_to_frames_or_none
 
 
 _STILL_TYPES = {
@@ -83,12 +83,13 @@ def image_sequence_exists(file_path: str) -> bool:
     return False
 
 
-def is_still_clip(clip_type: Any, file_path: str = "", frames: Any = None) -> bool:
-    t = str(clip_type or "").strip().lower()
-    if t in _STILL_TYPES:
+def is_still_clip(props: Dict[str, Any]) -> bool:
+    if str(props.get("Type") or "").strip().lower() in _STILL_TYPES:
         return True
-    if file_path and not is_image_sequence_path(file_path):
-        ext = os.path.splitext(file_path)[1].lower()
+    fpath = props.get("File Path")
+    frames = props.get("Frames")
+    if isinstance(fpath, str) and fpath and not is_image_sequence_path(fpath):
+        ext = os.path.splitext(fpath)[1].lower()
         if ext in _STILL_EXTS and (frames is None or str(frames).strip() in ("", "1")):
             return True
     return False
@@ -167,7 +168,7 @@ class MediaPoolIndex:
                     raise ServalError(f"Ambiguous mediaId prefix {media_id!r} ({len(pref)} matches)", code="AMBIGUOUS_TARGET")
             raise ServalError(f"MediaPoolItem not found by id={media_id!r}", code="TARGET_NOT_FOUND")
         if media_path:
-            abs_p = os.path.abspath(os.path.expanduser(media_path))
+            abs_p = abs_path(media_path)
             real_p = os.path.realpath(abs_p)
             for key in (media_path, abs_p, real_p):
                 if key in self.by_path:
@@ -185,7 +186,9 @@ class MediaPoolIndex:
             raise ServalError(f"MediaPoolItem not found by name={media_name!r}", code="TARGET_NOT_FOUND")
         raise ServalError("Specify mediaId, mediaPath, or mediaName", code="INVALID_PARAMS")
 
-    def find_entry(self, entry: Dict[str, Any]) -> Any:
+    def find_entry(self, entry: Any) -> Any:
+        if isinstance(entry, str):
+            return self.find(media_name=entry)
         return self.find(
             media_id=entry.get("mediaId") or entry.get("id"),
             media_name=entry.get("mediaName") or entry.get("name"),
@@ -193,12 +196,14 @@ class MediaPoolIndex:
         )
 
 
-def mpi_frames(mpi: Any) -> Optional[int]:
-    raw = str(clip_prop(mpi, "Frames")).strip()
-    return int(raw) if raw.isdigit() else None
-
-
-def mpi_duration_frames(mpi: Any, fps: float) -> Optional[int]:
-    raw = clip_prop(mpi, "Duration")
-    frames = tc_to_frames_or_none(str(raw), fps) if raw else None
+def clip_frame_count(props: Dict[str, Any], fps: Optional[float]) -> Optional[int]:
+    raw_frames = str(props.get("Frames", "")).strip()
+    if raw_frames.isdigit():
+        count = int(raw_frames)
+        if count > 0:
+            return count
+    if fps is None or fps <= 0:
+        return None
+    raw_dur = props.get("Duration")
+    frames = tc_to_frames_or_none(str(raw_dur), fps) if raw_dur else None
     return frames if frames and frames > 0 else None

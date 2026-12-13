@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import difflib
-import os
 from typing import Any, Dict, List
 
 from item_ops import apply_to_items
 from media_pool import MediaPoolIndex
 from resolve_core import (
     ServalError,
+    abs_path,
     get_project,
     get_timeline,
     iter_values,
@@ -54,16 +54,18 @@ def cmd_jobs(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def op_detect_scene_cuts(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = get_timeline(resolve, spec.get("timeline"))
+    proj = get_project(resolve)
+    tl = get_timeline(resolve, spec.get("timeline"), proj=proj)
     started = bool(tl.DetectSceneCuts())
-    return {"started": started, "status": job_status(get_project(resolve), "sceneCuts")}
+    return {"started": started, "status": job_status(proj, "sceneCuts")}
 
 
 def op_create_subtitles(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = get_timeline(resolve, spec.get("timeline"))
+    proj = get_project(resolve)
+    tl = get_timeline(resolve, spec.get("timeline"), proj=proj)
     opts = spec.get("options")
     started = bool(tl.CreateSubtitlesFromAudio(opts) if opts else tl.CreateSubtitlesFromAudio())
-    return {"started": started, "status": job_status(get_project(resolve), "subtitles")}
+    return {"started": started, "status": job_status(proj, "subtitles")}
 
 
 def check_media_target(op: str, spec: Dict[str, Any]) -> None:
@@ -82,8 +84,7 @@ def check_media_target(op: str, spec: Dict[str, Any]) -> None:
 def media_items(resolve: Any, spec: Dict[str, Any]) -> List[Any]:
     if spec.get("media") is not None:
         index = MediaPoolIndex(get_project(resolve).GetMediaPool())
-        refs = [{"name": m} if isinstance(m, str) else m for m in spec["media"]]
-        return list({obj_key(mpi): mpi for mpi in (index.find_entry(ref) for ref in refs)}.values())
+        return list({obj_key(mpi): mpi for mpi in (index.find_entry(ref) for ref in spec["media"])}.values())
     items = resolve_target_items(get_timeline(resolve, spec.get("timeline")), spec.get("target"))
     mpis = {obj_key(mpi): mpi for mpi in (safe(it.GetMediaPoolItem) for it in items) if mpi is not None}
     if not mpis:
@@ -116,11 +117,11 @@ def _quick_export_request(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
         )
     settings: Dict[str, Any] = {}
     if spec.get("targetDir"):
-        settings["TargetDir"] = os.path.abspath(os.path.expanduser(str(spec["targetDir"])))
+        settings["TargetDir"] = abs_path(spec["targetDir"])
     for key, api_key, kind in (("customName", "CustomName", str), ("videoQuality", "VideoQuality", int), ("enableUpload", "EnableUpload", bool)):
         if spec.get(key) is not None:
             settings[api_key] = kind(spec[key])
-    return {"project": proj, "preset": preset, "settings": settings, "timeline": safe(get_timeline(resolve).GetName)}
+    return {"project": proj, "preset": preset, "settings": settings, "timeline": safe(get_timeline(resolve, proj=proj).GetName)}
 
 
 def preview_quick_export(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:

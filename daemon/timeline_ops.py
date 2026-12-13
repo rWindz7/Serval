@@ -1,15 +1,15 @@
 from __future__ import annotations
 
-import os
 from typing import Any, Callable, Dict, List
 
 from media_pool import MediaPoolIndex, append_info
 from resolve_core import (
     ServalError,
-    StaleHandleError,
+    abs_path,
     as_current_timeline,
     find_folder_by_path,
     get_project,
+    get_project_manager,
     get_timeline,
     iter_values,
     resolve_method,
@@ -26,16 +26,11 @@ def proj_ok(fn: Callable[[Any, Dict[str, Any]], Any]) -> Callable[[Any, Dict[str
 
 
 def op_save_project(resolve: Any, spec: Dict[str, Any]) -> Any:
-    pm = resolve.GetProjectManager()
-    if pm is None:
-        raise StaleHandleError("ProjectManager unavailable")
-    return {"saved": bool(pm.SaveProject())}
+    return {"saved": bool(get_project_manager(resolve).SaveProject())}
 
 
 def op_load_project(resolve: Any, spec: Dict[str, Any]) -> Any:
-    pm = resolve.GetProjectManager()
-    if pm is None:
-        raise StaleHandleError("ProjectManager unavailable")
+    pm = get_project_manager(resolve)
     name = spec["name"]
     p = pm.LoadProject(name)
     if p is None:
@@ -45,7 +40,7 @@ def op_load_project(resolve: Any, spec: Dict[str, Any]) -> Any:
 
 def op_set_timeline(resolve: Any, spec: Dict[str, Any]) -> Any:
     proj = get_project(resolve)
-    tl = get_timeline(resolve, spec["name"])
+    tl = get_timeline(resolve, spec["name"], proj=proj)
     return {"ok": bool(proj.SetCurrentTimeline(tl)), "timeline": safe(tl.GetName)}
 
 
@@ -72,7 +67,7 @@ def op_duplicate_timeline(resolve: Any, spec: Dict[str, Any]) -> Any:
 def op_import_timeline(resolve: Any, spec: Dict[str, Any]) -> Any:
     proj = get_project(resolve)
     mp = proj.GetMediaPool()
-    file_path = os.path.abspath(os.path.expanduser(spec["path"]))
+    file_path = abs_path(spec["path"])
     opts = dict(spec.get("options") or {})
     for k in ("timelineName", "importSourceClips", "sourceClipsPath", "interlaceProcessing", "setProjectSettings"):
         if spec.get(k) is not None:
@@ -98,12 +93,12 @@ def op_import_media(resolve: Any, spec: Dict[str, Any]) -> Any:
     # dict entries like {"FilePath": p} without StartIndex/EndIndex sequence keys).
     if all(isinstance(p, dict) for p in paths):
         payload: List[Any] = [
-            {**p, "FilePath": os.path.abspath(os.path.expanduser(str(p["FilePath"])))}
+            {**p, "FilePath": abs_path(p["FilePath"])}
             if "FilePath" in p else dict(p)
             for p in paths
         ]
     else:
-        payload = [os.path.abspath(os.path.expanduser(str(p))) for p in paths]
+        payload = [abs_path(p) for p in paths]
     items = iter_values(mp.ImportMedia(payload))
     return {"imported": len(items), "names": [safe(x.GetName) for x in items]}
 
@@ -133,7 +128,7 @@ def op_append_clips(resolve: Any, spec: Dict[str, Any]) -> Any:
 
     target_tl_name = spec.get("timeline")
     if target_tl_name:
-        target_tl = get_timeline(resolve, str(target_tl_name))
+        target_tl = get_timeline(resolve, str(target_tl_name), proj=proj)
         with as_current_timeline(proj, target_tl):
             added = iter_values(mp.AppendToTimeline(clip_infos))
     else:

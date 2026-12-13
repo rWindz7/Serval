@@ -5,6 +5,7 @@ from typing import Any, Dict, List
 from resolve_core import ServalError, iter_values, safe
 
 _IN_PROGRESS = ("downloading", "installing")
+_SKIP_STATUSES = ("installed", *_IN_PROGRESS)
 _FIELDS = ("name", "status", "description", "downloadSize", "installedSize")
 
 
@@ -52,7 +53,7 @@ def preview_install_extras(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]
         "name": pkg["name"],
         "status": pkg.get("status"),
         "downloadSize": pkg.get("downloadSize"),
-        "wouldInstall": pkg.get("status") not in ("installed",) + _IN_PROGRESS,
+        "wouldInstall": pkg.get("status") not in _SKIP_STATUSES,
     }
 
 
@@ -65,7 +66,7 @@ def op_install_extras(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
         )
     pkg = _find(resolve, spec["name"])
     status = pkg.get("status")
-    if status == "installed" or status in _IN_PROGRESS:
+    if status in _SKIP_STATUSES:
         return {"ok": True, "name": pkg["name"], "skipped": True, "status": status}
     queued = bool(resolve.InstallExtrasPackage(pkg["name"]))
     return {"ok": queued, "name": pkg["name"], "queued": queued, "downloadSize": pkg.get("downloadSize")}

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import itertools
 import os
@@ -14,7 +15,9 @@ from resolve_core import (
     ALL_TRACK_TYPES,
     ServalError,
     StaleHandleError,
+    abs_path,
     get_project,
+    get_project_manager,
     get_timeline,
     iter_values,
     live,
@@ -145,16 +148,14 @@ def _current_library(pm: Any) -> Any:
 
 
 def _live_handles(resolve: Any) -> Tuple[Any, str]:
-    pm = resolve.GetProjectManager()
-    if pm is None:
-        raise StaleHandleError("Resolve handle returned None for GetProjectManager() (stale or disconnected)")
+    pm = get_project_manager(resolve)
     version = resolve.GetVersionString()
     if version is None:
         raise StaleHandleError("Resolve handle returned None for GetVersionString() (stale or disconnected)")
     return pm, version
 
 
-def cmd_status(resolve: Any) -> Dict[str, Any]:
+def cmd_status(resolve: Any, args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     pm, version = _live_handles(resolve)
     proj = safe(pm.GetCurrentProject)
     tl = safe(proj.GetCurrentTimeline) if proj else None
@@ -325,7 +326,7 @@ def cmd_inspect(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         "rendering": bool(safe(proj.IsRenderingInProgress, False)),
     }
 
-    tl = get_timeline(resolve, str(timeline_name)) if timeline_name else live(proj.GetCurrentTimeline, "Project.GetCurrentTimeline")
+    tl = get_timeline(resolve, str(timeline_name), proj=proj) if timeline_name else live(proj.GetCurrentTimeline, "Project.GetCurrentTimeline")
     if tl is not None:
         out["timeline"] = _inspect_timeline(
             tl,
@@ -351,7 +352,7 @@ def cmd_inspect(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _prepare_out_path(raw: Any) -> str:
-    out_path = os.path.abspath(os.path.expanduser(str(raw)))
+    out_path = abs_path(raw)
     parent = os.path.dirname(out_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -465,7 +466,7 @@ def _frame_source(resolve: Any, args: Dict[str, Any]) -> Tuple[Callable[[Dict[st
         info = {"source": source, "frameOffset": offset, "id": safe(clip.GetUniqueId), "name": safe(clip.GetName)}
         return lambda opts: clip.ExportFrame(offset, opts), info
 
-    tl = get_timeline(resolve, args.get("timeline"))
+    tl = get_timeline(resolve, args.get("timeline"), proj=proj)
     if source == "item":
         item = resolve_target_items(tl, target)[0]
         offset = _item_offset(item, tl, proj, args)
@@ -486,10 +487,8 @@ def cmd_frame(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     opts = _export_opts(out_path, args)
     roi = args.get("roi")
     if isinstance(roi, (list, tuple)) and len(roi) == 4:
-        opts["roiX"] = float(roi[0])
-        opts["roiY"] = float(roi[1])
-        opts["roiWidth"] = float(roi[2])
-        opts["roiHeight"] = float(roi[3])
+        for key, val in zip(("roiX", "roiY", "roiWidth", "roiHeight"), roi):
+            opts[key] = float(val)
 
     res = _require_export(export(opts), "ExportFrame")
     return {
@@ -575,10 +574,10 @@ def cmd_diff(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
 
     proj = get_project(resolve)
     orig_tl = safe(proj.GetCurrentTimeline)
-    tl_a = get_timeline(resolve, name_a.strip())
+    tl_a = get_timeline(resolve, name_a.strip(), proj=proj)
     name_b = args.get("b")
     if isinstance(name_b, str) and name_b.strip():
-        tl_b = get_timeline(resolve, name_b.strip())
+        tl_b = get_timeline(resolve, name_b.strip(), proj=proj)
     else:
         if orig_tl is None:
             raise ServalError("No current timeline open for '--b' default", code="NO_TIMELINE")
@@ -609,15 +608,14 @@ def cmd_diff(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
             paths[fr] = fp
         return paths
 
-    tmp_ctx = None
     if keep_dir:
-        work_dir = os.path.abspath(os.path.expanduser(str(keep_dir)))
-        os.makedirs(work_dir, exist_ok=True)
+        keep_path = abs_path(keep_dir)
+        os.makedirs(keep_path, exist_ok=True)
+        work_ctx: Any = contextlib.nullcontext(keep_path)
     else:
-        tmp_ctx = tempfile.TemporaryDirectory(prefix="serval-diff-")
-        work_dir = tmp_ctx.name
+        work_ctx = tempfile.TemporaryDirectory(prefix="serval-diff-")
 
-    try:
+    with work_ctx as work_dir:
         try:
             paths_a = _export_set(tl_a, "a", work_dir)
             paths_b = _export_set(tl_b, "b", work_dir)
@@ -636,9 +634,6 @@ def cmd_diff(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
             if isinstance(cmp_res.get("psnrAvg"), (int, float)):
                 numeric_psnrs.append(float(cmp_res["psnrAvg"]))
             frame_results.append(entry)
-    finally:
-        if tmp_ctx is not None:
-            tmp_ctx.cleanup()
 
     all_identical = all(bool(r.get("identical")) for r in frame_results)
     all_bit_exact = all(bool(r.get("bitExact")) for r in frame_results)

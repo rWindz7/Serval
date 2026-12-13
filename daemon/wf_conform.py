@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import functools
 import os
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
 from media_pool import (
     MediaPoolIndex,
@@ -10,13 +10,13 @@ from media_pool import (
     clip_props,
     image_sequence_exists,
     is_compound_clip,
-    is_image_sequence_path,
     is_still_clip,
     is_virtual_clip,
 )
 from resolve_core import (
     get_project,
     get_timeline,
+    items_by_id,
     iter_tracks,
     iter_values,
     parse_fps,
@@ -47,31 +47,37 @@ def _count_transitions(tl: Any) -> Dict[str, int]:
     return counts
 
 
-def _offline_path(prop: Callable[[str], Any], clip_type: Any, fpath: Any) -> Any:
+def _offline_path(props: Dict[str, Any], clip_type: Any, fpath: Any) -> Any:
     if is_virtual_clip(clip_type):
         return None
-    status = str(prop("Online Status") or "").strip().lower()
+    status = str(props.get("Online Status") or "").strip().lower()
     if status in ("offline", "离线", "オフライン"):
         return fpath
     if status in ("online", "在线", "オンライン"):
         return None
     if not fpath:
         return ""
-    if isinstance(fpath, str):
-        exists = image_sequence_exists(fpath) if is_image_sequence_path(fpath) else os.path.exists(fpath)
-        if not exists:
-            return fpath
+    if isinstance(fpath, str) and not image_sequence_exists(fpath):
+        return fpath
     return None
 
 
-def _clip_props(mpi: Any, cache: Dict[Any, Dict[str, Any]]) -> Callable[[str], Any]:
+def _clip_props(mpi: Any, cache: Dict[Any, Dict[str, Any]]) -> Dict[str, Any]:
     uid = safe(mpi.GetUniqueId)
     props = cache.get(uid) if uid is not None else None
     if props is None:
         props = clip_props(mpi)
         if uid is not None:
             cache[uid] = props
-    return props.get
+    return props
+
+
+def _retime_pct(it: Any, is_still: bool) -> Any:
+    if is_still:
+        return None
+    spd = safe(it.GetSpeed)
+    pct = spd.get("Percentage") if isinstance(spd, dict) else None
+    return pct if pct is not None and abs(float(pct) - 100.0) > 1e-3 else None
 
 
 def _audit_entry(it: Any, track: str, index: int) -> Dict[str, Any]:
@@ -87,7 +93,7 @@ def _audit_entry(it: Any, track: str, index: int) -> Dict[str, Any]:
 
 def op_conform_audit(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
     proj = get_project(resolve)
-    tl = get_timeline(resolve, spec.get("timeline"))
+    tl = get_timeline(resolve, spec.get("timeline"), proj=proj)
     tl_fps = timeline_fps(tl, proj)
     settings = safe(tl.GetSettings) or safe(proj.GetSettings) or {}
     tl_w = str(settings.get("timelineResolutionWidth", ""))
@@ -115,22 +121,19 @@ def op_conform_audit(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Di
             total_media_clips += 1
             entry = functools.lru_cache(maxsize=None)(functools.partial(_audit_entry, it, track_label(tt, ti), idx))
 
-            prop = _clip_props(mpi, props_cache)
-            clip_type = prop("Type")
+            props = _clip_props(mpi, props_cache)
+            clip_type = props.get("Type")
             if is_compound_clip(clip_type):
                 compounds.append(entry())
 
-            fpath = prop("File Path") or ""
-            missing_path = _offline_path(prop, clip_type, fpath)
+            fpath = props.get("File Path") or ""
+            missing_path = _offline_path(props, clip_type, fpath)
             if missing_path is not None:
                 offline.append({**entry(), "filePath": missing_path})
 
             if tt == "video":
-                clip_frames = prop("Frames")
-                is_still_item = is_still_clip(clip_type, fpath if isinstance(fpath, str) else "", clip_frames)
-                spd = safe(it.GetSpeed)
-                pct = spd.get("Percentage") if isinstance(spd, dict) else None
-                if not is_still_item and pct is not None and abs(float(pct) - 100.0) > 1e-3:
+                pct = _retime_pct(it, is_still_clip(props))
+                if pct is not None:
                     retimed.append({**entry(), "percentage": pct})
 
                 src_s = safe(it.GetSourceStartFrame)
@@ -138,11 +141,11 @@ def op_conform_audit(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Di
                 if src_s is not None and src_e is not None and src_s > src_e:
                     reversed_clips.append({**entry(), "sourceStart": src_s, "sourceEnd": src_e})
 
-                c_res = prop("Resolution")
+                c_res = props.get("Resolution")
                 if tl_res and c_res and str(c_res) != tl_res:
                     res_mismatch.append({**entry(), "clipRes": c_res, "timelineRes": tl_res})
 
-                c_fps = prop("FPS")
+                c_fps = props.get("FPS")
                 if c_fps is not None:
                     cf = parse_fps(c_fps, tl_fps)
                     if abs(cf - tl_fps) > 0.05:
@@ -191,15 +194,14 @@ class _TakeSource(NamedTuple):
 
 
 def _take_source(mpi: Any, tl_fps: float) -> _TakeSource:
-    path = clip_prop(mpi, "File Path") or ""
-    clip_type = clip_prop(mpi, "Type") or ""
+    props = clip_props(mpi)
     return _TakeSource(
         mpi=mpi,
         uid=safe(mpi.GetUniqueId),
-        path=path,
-        fps=parse_fps(clip_prop(mpi, "FPS"), tl_fps),
-        start_tc=clip_prop(mpi, "Start TC"),
-        is_still=is_still_clip(clip_type, path, clip_prop(mpi, "Frames")),
+        path=props.get("File Path") or "",
+        fps=parse_fps(props.get("FPS"), tl_fps),
+        start_tc=props.get("Start TC"),
+        is_still=is_still_clip(props),
     )
 
 
@@ -247,9 +249,9 @@ def _take_range(
         return sf, ef, None
     if sf is not None or ef is not None:
         return sf, ef, None
-    cur_start_tc = clip_prop(cur_mpi, "Start TC")
-    cur_fps = parse_fps(clip_prop(cur_mpi, "FPS"), tl_fps)
-    cur_tc_frames = tc_to_frames_or_none(cur_start_tc, cur_fps)
+    cur_props = clip_props(cur_mpi)
+    cur_fps = parse_fps(cur_props.get("FPS"), tl_fps)
+    cur_tc_frames = tc_to_frames_or_none(cur_props.get("Start TC"), cur_fps)
     new_tc_frames = tc_to_frames_or_none(src.start_tc, src.fps)
     if cur_tc_frames is not None and new_tc_frames is not None and abs(cur_fps - src.fps) < 0.05:
         sf = int(round(cur_tc_frames + float(left_offset) * (cur_fps / tl_fps) - new_tc_frames))
@@ -311,13 +313,6 @@ def _restore_still_range(it: Any, start_before: Any, end_before: Any, start_afte
 
 class _TakePlan(NamedTuple):
     row: Dict[str, Any]
-    item_id: Any
-    name: Any
-    start: Any
-    end: Any
-    start_frame: Any
-    end_frame: Any
-    warnings: Tuple[str, ...]
     link_objs: List[Any]
     linked_ids: List[str]
     negative_offset: Optional[int]
@@ -343,10 +338,9 @@ def _plan_take(
 
     # AddTake returns False when RetimeProcess != 0 or speed != 100%.
     # Resolve reports Percentage == 0.0 for stills.
-    spd = safe(it.GetSpeed)
-    pct = spd.get("Percentage") if isinstance(spd, dict) else None
+    pct = _retime_pct(it, src.is_still)
     warnings: List[str] = []
-    if not src.is_still and pct is not None and abs(float(pct) - 100.0) > 1e-3:
+    if pct is not None:
         warnings.append(f"retimed_clip(percentage={pct}); AddTake may return False")
 
     sf, ef, negative_offset = _take_range(entry, cur_mpi, src, tl_fps, dur_before, left_offset)
@@ -354,11 +348,9 @@ def _plan_take(
         warnings.append(f"negative_start_tc_offset(calc_left={negative_offset}); new media starts after proxy in-point")
 
     link_objs, linked_ids = _link_group(it)
-    item_id = safe(it.GetUniqueId)
-    name = safe(it.GetName)
     row = {
-        "id": item_id,
-        "name": name,
+        "id": safe(it.GetUniqueId),
+        "name": safe(it.GetName),
         "start": start_before,
         "end": end_before,
         "leftOffset": left_offset,
@@ -368,9 +360,9 @@ def _plan_take(
         "endFrame": ef,
         "isStill": src.is_still,
         "linkedGroupSize": len(linked_ids),
-        "warnings": list(warnings),
+        "warnings": warnings,
     }
-    return _TakePlan(row, item_id, name, start_before, end_before, sf, ef, tuple(warnings), link_objs, linked_ids, negative_offset)
+    return _TakePlan(row, link_objs, linked_ids, negative_offset)
 
 
 def _apply_take(tl: Any, it: Any, src: _TakeSource, plan: _TakePlan, options: _TakeOptions) -> _TakeOutcome:
@@ -380,17 +372,17 @@ def _apply_take(tl: Any, it: Any, src: _TakeSource, plan: _TakePlan, options: _T
     if options.unlink_audio and len(link_objs) > 1:
         unlinked = bool(safe(lambda: tl.SetClipsLinked(link_objs, False), False))
 
-    if not _add_take(it, src.mpi, plan.start_frame, plan.end_frame, options.allow_tail_fallback):
+    if not _add_take(it, src.mpi, plan.row["startFrame"], plan.row["endFrame"], options.allow_tail_fallback):
         if unlinked:
             safe(lambda: tl.SetClipsLinked(link_objs, True))
         return _TakeOutcome(False, {**plan.row, "error": "AddTake returned False"}, None)
 
-    warnings = list(plan.warnings)
+    warnings = list(plan.row["warnings"])
     selected_idx = _select_last_take(it, warnings) if options.select_new else None
     if options.color_after:
         safe(lambda: it.SetClipColor(str(options.color_after)))
 
-    start_before, end_before = plan.start, plan.end
+    start_before, end_before = plan.row["start"], plan.row["end"]
     start_after = safe(it.GetStart)
     end_after = safe(it.GetEnd)
 
@@ -420,8 +412,8 @@ def _apply_take(tl: Any, it: Any, src: _TakeSource, plan: _TakePlan, options: _T
         drift.append(f"end:{end_before}->{end_after}")
 
     row: Dict[str, Any] = {
-        "id": plan.item_id,
-        "nameBefore": plan.name,
+        "id": plan.row["id"],
+        "nameBefore": plan.row["name"],
         "nameAfter": safe(it.GetName),
         "selectedTake": selected_idx,
         "unlinkedAudio": unlinked,
@@ -447,7 +439,7 @@ def _transitions_delta(before: Dict[str, int], after: Dict[str, int]) -> Dict[st
 def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
     proj = get_project(resolve)
     mp = proj.GetMediaPool()
-    tl = get_timeline(resolve, spec.get("timeline"))
+    tl = get_timeline(resolve, spec.get("timeline"), proj=proj)
     tl_fps = timeline_fps(tl, proj)
     mappings = require_list(spec, "mappings", "add_take_conform")
     skip_if_matched = bool(spec.get("skipIfMatched", True))
@@ -538,27 +530,20 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
                 saved_link_groups.append(outcome.saved_link_ids)
             succeeded.append(outcome.row)
 
-    if dry_run:
-        return {
-            "dryRun": True,
-            "timeline": safe(tl.GetName),
-            "wouldConform": len(planned),
-            "skippedCount": len(skipped),
-            "failedCount": len(failed),
-            "transitionsBefore": transitions_before,
-            "plan": planned,
-            "skipped": skipped,
-            "failed": failed,
-        }
-
-    transitions_after = _count_transitions(tl)
-    return {
-        "dryRun": False,
+    base: Dict[str, Any] = {
+        "dryRun": dry_run,
         "timeline": safe(tl.GetName),
-        "succeededCount": len(succeeded),
+        ("wouldConform" if dry_run else "succeededCount"): len(planned if dry_run else succeeded),
         "skippedCount": len(skipped),
         "failedCount": len(failed),
         "transitionsBefore": transitions_before,
+    }
+    if dry_run:
+        return {**base, "plan": planned, "skipped": skipped, "failed": failed}
+
+    transitions_after = _count_transitions(tl)
+    return {
+        **base,
         "transitionsAfter": transitions_after,
         "transitionsDelta": _transitions_delta(transitions_before, transitions_after),
         "savedLinkGroups": saved_link_groups,
@@ -609,11 +594,7 @@ def op_finalize_takes(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> D
 
     restored_groups = 0
     if restore_groups:
-        id_map: Dict[str, Any] = {}
-        for it in timeline_items(tl, ("video", "audio")):
-            u = safe(it.GetUniqueId)
-            if u:
-                id_map[str(u)] = it
+        id_map = items_by_id(tl, ("video", "audio"))
         for grp in restore_groups:
             objs = [id_map[str(i)] for i in grp if str(i) in id_map]
             if len(objs) >= 2 and bool(safe(lambda g=objs: tl.SetClipsLinked(g, True), False)):

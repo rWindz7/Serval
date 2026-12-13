@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import difflib
 import math
-import os
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 import extras
@@ -17,7 +16,7 @@ import wf_render
 import wf_replace
 from exec_sandbox import cmd_exec
 from read_cmds import cmd_frame, cmd_thumbs
-from resolve_core import ServalError, get_project, get_timeline, page_guard, require, require_list, resolve_target_items, safe
+from resolve_core import ServalError, abs_path, get_project, get_timeline, page_guard, require, require_list, resolve_target_items, safe
 
 
 _TEXT = "non-empty string"
@@ -292,7 +291,6 @@ OPS: Dict[str, Op] = {
     "delete_track": _standard(
         timeline_ops.tl_ok(lambda tl, s: tl.DeleteTrack(s["trackType"], s["trackIndex"])),
         required=_TRACK_ID,
-        numeric={"trackIndex": int},
     ),
     "set_track_name": _standard(
         timeline_ops.track_op(lambda tl, tt, ti, e: tl.SetTrackName(tt, ti, str(e["name"]))),
@@ -316,7 +314,7 @@ OPS: Dict[str, Op] = {
     ),
     "move": _standard(item_ops.op_move, check=_check_move, numeric=_MOVE_NUMERIC),
     "move_items": _standard(item_ops.op_move_items, check=_check_move, numeric=_MOVE_NUMERIC),
-    "set_speed": _standard(item_ops.items_op("SetSpeed", item_ops.speed_args), required=(("percentage", (int, float)),), numeric={"percentage": float}),
+    "set_speed": _standard(item_ops.items_op("SetSpeed", item_ops.speed_args), required=(("percentage", (int, float)),)),
     "set_fades": _standard(
         item_ops.items_op("SetFades", item_ops.fades_args),
         aliases=(("fade_in", "fadeIn"), ("fade_out", "fadeOut")),
@@ -329,8 +327,8 @@ OPS: Dict[str, Op] = {
     "set_enabled": _standard(item_ops.items_op("SetClipEnabled", lambda spec: (spec["enabled"],)), required=(("enabled", bool),)),
     "set_clip_color": _standard(item_ops.op_set_clip_color, check=_check_clip_color),
     "rename": _standard(item_ops.items_op("SetName", lambda spec: (spec["name"],)), required=_NAME),
-    "add_marker": _standard(item_ops.op_add_marker, aliases=_FRAME_ALIASES, required=(("frame", int),), numeric={"frame": int, "duration": int}),
-    "delete_marker": _standard(item_ops.op_delete_marker, aliases=_FRAME_ALIASES, required=(("frame", int),), numeric={"frame": int}),
+    "add_marker": _standard(item_ops.op_add_marker, aliases=_FRAME_ALIASES, required=(("frame", int),), numeric={"duration": int}),
+    "delete_marker": _standard(item_ops.op_delete_marker, aliases=_FRAME_ALIASES, required=(("frame", int),)),
     "ripple_silence": _standard(item_ops.items_op("RippleDeleteSilence", lambda spec: (spec["options"],) if spec.get("options") else ())),
     "normalize_audio": _standard(item_ops.op_normalize_audio),
     "insert_title": _standard(timeline_ops.insert_op("InsertTitleIntoTimeline"), required=_NAME),
@@ -381,7 +379,7 @@ OPS: Dict[str, Op] = {
     "apply_drx": _standard(
         item_ops.items_op(
             "ApplyGradeFromDRX",
-            lambda spec: (os.path.abspath(os.path.expanduser(spec["path"])), int(spec.get("gradeMode", 0))),
+            lambda spec: (abs_path(spec["path"]), int(spec.get("gradeMode", 0))),
             node_graph=True,
         ),
         aliases=(("drxPath", "path"),),
@@ -393,13 +391,11 @@ OPS: Dict[str, Op] = {
         item_ops.items_op("SetNodeEnabled", lambda spec: (spec["node"], spec["enabled"]), node_graph=True),
         aliases=_NODE_ALIASES,
         required=(("node", int), ("enabled", bool)),
-        numeric={"node": int},
     ),
     "set_node_label": _standard(
         item_ops.items_op("SetNodeLabel", lambda spec: (spec["node"], spec["label"]), node_graph=True),
         aliases=_NODE_ALIASES,
         required=(("node", int), ("label", str)),
-        numeric={"node": int},
     ),
     "reset_grades": _standard(item_ops.items_op("ResetAllGrades", node_graph=True)),
     "write_lut_file": _standard(
