@@ -83,6 +83,21 @@ class Serval:
     def path(self, name):
         return os.path.join(self.tmp, name)
 
+    def write(self, name, content):
+        path = self.path(name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if isinstance(content, bytes):
+            with open(path, "wb") as fh:
+                fh.write(content)
+        else:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(content)
+        return path
+
+    def read(self, path):
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+
     def timed(self, *args, stdin=None):
         p, ms = run_cli(list(args), self.env, stdin)
         res = json.loads(p.stdout)
@@ -91,6 +106,16 @@ class Serval:
 
     def call(self, *args, stdin=None):
         return self.timed(*args, stdin=stdin)[0]
+
+    def data(self, *args, stdin=None):
+        res = self.call(*args, stdin=stdin)
+        assert res["ok"], res
+        return res["data"]
+
+    def err(self, code, *args, stdin=None):
+        res = self.call(*args, stdin=stdin)
+        assert res["ok"] is False and res["errorDetail"]["code"] == code, (code, res)
+        return res
 
     def do(self, ops, *flags):
         return self.call("do", *flags, "--stdin", stdin=json.dumps(ops))
@@ -108,13 +133,11 @@ class Serval:
         return r0
 
     def exec(self, code):
-        res = self.call("exec", "--code", code)
-        assert res["ok"], res
-        return res["data"].get("result")
+        return self.data("exec", "--code", code).get("result")
 
     @property
     def pid(self):
-        return self.call("daemon", "status")["data"]["pid"]
+        return self.data("daemon", "status")["pid"]
 
     def audited_batches(self):
         with open(self.env["SERVAL_AUDIT_LOG"], encoding="utf-8") as fh:

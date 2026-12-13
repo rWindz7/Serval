@@ -41,9 +41,7 @@ def test_fusion_normalizes_lua_tables():
 
 def test_fusion_read_command():
     with Serval() as s:
-        res = s.call("fusion")
-        assert res["ok"], res
-        data = res["data"]
+        data = s.data("fusion")
         assert data["timeline"] == "Main Cut" and data["count"] == 1, data
         item = data["items"][0]
         assert {k: item[k] for k in ("id", "track", "start", "end")} == {"id": "v3-50p", "track": "V3", "start": 86400, "end": 86460}
@@ -62,19 +60,17 @@ def test_fusion_read_command():
         assert "pos" not in tools["TemplateSize"]
         assert tools["MediaOut1"]["links"] == {"Input": "Template.Output"} and tools["MediaOut1"]["inputs"] == {"Index": "0"}
 
-        assert s.call("fusion", "--comp", "Composition 1")["data"]["items"][0]["comps"][0]["name"] == "Composition 1"
-        assert s.call("fusion", "--comp", "2")["data"]["items"][0]["comps"] == []
-        plain_item = s.call("fusion", "--target", "V1:0")["data"]
+        assert s.data("fusion", "--comp", "Composition 1")["items"][0]["comps"][0]["name"] == "Composition 1"
+        assert s.data("fusion", "--comp", "2")["items"][0]["comps"] == []
+        plain_item = s.data("fusion", "--target", "V1:0")
         assert plain_item["count"] == 1 and plain_item["items"][0]["comps"] == [] and plain_item["items"][0]["track"] == "V1"
-        assert s.call("fusion", "--timeline", "Secondary Cut")["data"] == {"timeline": "Secondary Cut", "count": 0, "items": []}
-        by_json = s.call("fusion", "--target", '{"ids": ["v1-0"]}')["data"]
+        assert s.data("fusion", "--timeline", "Secondary Cut") == {"timeline": "Secondary Cut", "count": 0, "items": []}
+        by_json = s.data("fusion", "--target", '{"ids": ["v1-0"]}')
         assert by_json["count"] == 1 and by_json["items"][0]["id"] == "v1-0", by_json
-        bad_json = s.call("fusion", "--target", '{"ids": [')
-        assert bad_json["errorDetail"]["code"] == "INVALID_PARAMS", bad_json
-        missing = s.call("fusion", "--target", "V9:0")
-        assert not missing["ok"] and missing["errorDetail"]["code"] == "TARGET_NOT_FOUND", missing
-        bad = s.call("fusion", "--bogus")
-        assert not bad["ok"] and "Unknown fusion flag" in bad["error"], bad
+        s.err("INVALID_PARAMS", "fusion", "--target", '{"ids": [')
+        s.err("TARGET_NOT_FOUND", "fusion", "--target", "V9:0")
+        bad = s.err("CLI_ERROR", "fusion", "--bogus")
+        assert "Unknown fusion flag" in bad["error"], bad
 
 
 def test_fusion_comp_ops():
@@ -84,21 +80,18 @@ def test_fusion_comp_ops():
         assert {r["id"]: r["comp"] for r in add["results"]} == {"v3-50p": "Composition 2", "v1-0": "Composition 1"}
 
         s.fails({"op": "import_fusion_comp", "target": "V3:0", "path": s.path("missing.comp")}, "FILE_NOT_FOUND", "--dry-run")
-        comp_file = s.path("in.comp")
-        with open(comp_file, "w") as fh:
-            fh.write("{}")
+        comp_file = s.write("in.comp", "{}")
         s.op({"op": "load_fusion_comp", "target": "V3:0", "comp": "Composition 2"})
         imp = s.op({"op": "import_fusion_comp", "target": "V3:0", "path": comp_file})
         assert imp["results"][0]["comps"] == ["Composition 1", "Composition 2"] and imp["results"][0]["added"] is False, imp
-        replaced = s.call("fusion", "--target", "V3:0", "--comp", "Composition 2")["data"]["items"][0]["comps"][0]
+        replaced = s.data("fusion", "--target", "V3:0", "--comp", "Composition 2")["items"][0]["comps"][0]
         assert [t["name"] for t in replaced["tools"]] == ["Template", "TemplateSize", "MediaOut1"], replaced
 
         s.fails({"op": "export_fusion_comp", "target": {"track": "V1"}, "path": s.path("x.comp")}, "INVALID_PARAMS", "--dry-run")
         out = s.path("out.comp")
         exp = s.op({"op": "export_fusion_comp", "target": "V3:0", "path": out, "comp": "Composition 2"})
         assert exp["ok"] and exp["results"][0]["comp"] == "Composition 2", exp
-        with open(out) as fh:
-            assert fh.read() == "COMP:Composition 2"
+        assert s.read(out) == "COMP:Composition 2"
         none = s.op({"op": "export_fusion_comp", "target": "V1:1", "path": s.path("none.comp")})
         assert none["failedCount"] == 1 and none["failed"][0]["reason"] == "no_fusion_comp" and not os.path.exists(s.path("none.comp")), none
 
@@ -130,7 +123,7 @@ def test_fusion_timeline_inserts():
         rows = [r["result"] for r in res["data"]["results"]]
         assert rows[0] == {"ok": True, "id": "fu-5"} and rows[1]["ok"] is True and rows[2] == {"ok": False, "id": None}, rows
         assert rows[3] == {"ok": True, "count": 2, "id": "fu-7"}, rows
-        assert s.call("fusion")["data"]["count"] == 4
+        assert s.data("fusion")["count"] == 4
         s.exec("timeline.fusion_clip_overrun = 368553598\nresult = True")
         blown = s.op({"op": "create_fusion_clip", "target": "V1:2"})
         assert blown["ok"] is False and blown["durationMismatch"] == {"expected": 120, "got": 368553718}, blown
@@ -173,7 +166,7 @@ def test_fusion_graph_edits():
         assert bad_in["failed"][0]["reason"] == "connect_failed", bad_in
         s.fails({"op": "fusion_connect", "target": "V3:0", "from": "Soften", "to": "MediaOut1"}, "INVALID_PARAMS", "--dry-run")
 
-        links = {t["name"]: t["links"] for t in s.call("fusion")["data"]["items"][0]["comps"][0]["tools"]}
+        links = {t["name"]: t["links"] for t in s.data("fusion")["items"][0]["comps"][0]["tools"]}
         assert links["Soften"] == {"Input": "Template.Output"} and links["MediaOut1"] == {"Input": "Soften.Output"}, links
 
         gone = s.op({"op": "fusion_delete_tool", "target": "V3:0", "tool": "Blur2"})

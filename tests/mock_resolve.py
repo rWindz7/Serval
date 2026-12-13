@@ -290,7 +290,6 @@ class MockItem(MockFusionHost):
     def GetMediaPoolItem(self):
         self._check_valid()
         return self._mpi
-    def GetTrackTypeAndIndex(self): return ["video" if self._tt == "generator" else self._tt, self._ti]
     def GetStart(self): return self._start
     def GetEnd(self): return self._end
     def GetDuration(self): return self._end - self._start
@@ -505,28 +504,21 @@ class MockTimeline:
     def GetCurrentTimecode(self): return self._tc
     def SetCurrentTimecode(self, tc): self._tc = tc; return True
     def GetSetting(self, k):
-        return {"timelineFrameRate": "24", "timelineResolutionWidth": "1920", "timelineResolutionHeight": "1080"}.get(k)
+        return self.GetSettings().get(k)
     def GetSettings(self):
         return {"timelineFrameRate": "24", "timelineResolutionWidth": "1920", "timelineResolutionHeight": "1080"}
     def GetTrackCount(self, tt): return len(self._tracks.get(tt, {}))
     def GetTrackName(self, tt, idx): return self._track_names.get(tt, {}).get(idx, f"{tt.title()} {idx}")
-    def SetTrackName(self, tt, idx, name):
+    def _set_track_attr(self, table, tt, idx, val):
         if idx not in self._tracks.get(tt, {}):
             return False
-        self._track_names.setdefault(tt, {})[idx] = name
+        table.setdefault(tt, {})[idx] = val
         return True
+    def SetTrackName(self, tt, idx, name): return self._set_track_attr(self._track_names, tt, idx, name)
     def GetIsTrackEnabled(self, tt, idx): return self._track_enabled.get(tt, {}).get(idx, True)
-    def SetTrackEnable(self, tt, idx, en):
-        if idx not in self._tracks.get(tt, {}):
-            return False
-        self._track_enabled.setdefault(tt, {})[idx] = bool(en)
-        return True
+    def SetTrackEnable(self, tt, idx, en): return self._set_track_attr(self._track_enabled, tt, idx, bool(en))
     def GetIsTrackLocked(self, tt, idx): return self._track_locked.get(tt, {}).get(idx, False)
-    def SetTrackLock(self, tt, idx, lk):
-        if idx not in self._tracks.get(tt, {}):
-            return False
-        self._track_locked.setdefault(tt, {})[idx] = bool(lk)
-        return True
+    def SetTrackLock(self, tt, idx, lk): return self._set_track_attr(self._track_locked, tt, idx, bool(lk))
     def GetTrackSubType(self, tt, idx): return self._track_subtypes.get(idx, "stereo") if tt == "audio" else ""
     def GetItemListInTrack(self, tt, idx): return list(self._tracks.get(tt, {}).get(idx, []))
     def GetCurrentVideoItem(self): return self._tracks["video"][1][0] if self._tracks["video"].get(1) else None
@@ -681,22 +673,20 @@ class MockMediaPool:
             ti = int(info.get("trackIndex", 1))
             rec = int(info.get("recordFrame", tl.GetEndFrame()))
             dur = int(info.get("endFrame", 48) - info.get("startFrame", 0))
+            def _append(tt, prefix):
+                track = tl._tracks[tt].setdefault(ti, [])
+                it = MockItem(f"app-{prefix}-{len(track)}-{idx}", mpi.GetName(), rec, rec + dur, tt, ti, mpi=mpi)
+                track.append(it)
+                return it
             mtype = info.get("mediaType")
             if mtype == 2:
-                it = MockItem(f"app-a-{len(tl._tracks['audio'].get(ti, []))}-{idx}", mpi.GetName(), rec, rec + dur, "audio", ti, mpi=mpi)
-                tl._tracks["audio"].setdefault(ti, []).append(it)
-                out.append(it)
+                out.append(_append("audio", "a"))
             elif mtype == 1:
-                it = MockItem(f"app-v-{len(tl._tracks['video'].get(ti, []))}-{idx}", mpi.GetName(), rec, rec + dur, "video", ti, mpi=mpi)
-                tl._tracks["video"].setdefault(ti, []).append(it)
-                out.append(it)
+                out.append(_append("video", "v"))
             else:
                 # Unset mediaType appends BOTH video and audio!
-                itv = MockItem(f"app-v-{len(tl._tracks['video'].get(ti, []))}-{idx}", mpi.GetName(), rec, rec + dur, "video", ti, mpi=mpi)
-                tl._tracks["video"].setdefault(ti, []).append(itv)
-                ita = MockItem(f"app-a-{len(tl._tracks['audio'].get(ti, []))}-{idx}", mpi.GetName(), rec, rec + dur, "audio", ti, mpi=mpi)
-                tl._tracks["audio"].setdefault(ti, []).append(ita)
-                out.append(itv)
+                out.append(_append("video", "v"))
+                _append("audio", "a")
         return out
     def CreateEmptyTimeline(self, name, tc=None):
         tl = MockTimeline(name, proj=self._proj, empty=True)

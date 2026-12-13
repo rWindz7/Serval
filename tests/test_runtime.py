@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import tempfile
+from unittest.mock import patch
 
 from serval_harness import ROOT, Serval
 
@@ -57,14 +58,13 @@ def test_daemon_stdlib_only():
 
 def test_wedged_and_stale_handles():
     with Serval("mock_wedged.py", SERVAL_AUDIT_LOG="off") as s:
-        res = s.call("status")
-        assert res["ok"] is False and res["errorDetail"]["code"] == "INSTANCE_STUCK", res
+        s.err("INSTANCE_STUCK", "status")
 
     with Serval("mock_stale.py", SERVAL_AUDIT_LOG="off") as s:
-        assert s.call("status")["ok"] is True
+        s.data("status")
         s.exec("resolve.stale = True; result = True")
-        st = s.call("status")
-        assert st["ok"] is True and st["data"]["library"]["ProjectLibraryName"] == "FreshLib", st
+        st = s.data("status")
+        assert st["library"]["ProjectLibraryName"] == "FreshLib", st
         s.exec("resolve.stale = True; result = True")
         res = s.do([{"op": "save_project"}])
         assert res["ok"] is False and res["errorDetail"]["code"] == "CONNECTION_LOST", res
@@ -118,8 +118,7 @@ def test_track_enumeration_errors_surface_as_connection_lost():
         assert res["ok"] is False and res["errorDetail"]["code"] == "CONNECTION_LOST", res
 
         before = s.exec("result = type(project.GetCurrentTimeline()).enum_calls")
-        res = s.call("inspect")
-        assert res["ok"] is False and res["errorDetail"]["code"] == "CONNECTION_LOST", res
+        s.err("CONNECTION_LOST", "inspect")
         assert s.exec("result = type(project.GetCurrentTimeline()).enum_calls") == before + 2
 
         s.exec("def gone(self, *a):\n    raise RuntimeError('remote handle gone')\ntype(resolve).OpenPage = gone\nresult = True")
@@ -162,8 +161,8 @@ def test_exec_base_exceptions_and_streams():
         assert s.exec("result = timeline.GetItemListInTrack('video', 1)[0].GetClipColor()") == "Orange"
 
         assert s.exec("import sys\nresult = [sys.stdout.tell(), sys.stdout.readable()]") == [0, True]
-        res = s.call("exec", "--code", "import sys\nprint('before')\nsys.stdout.close()\nprint('after')\nresult = 1")
-        assert res["ok"] and res["data"]["output"] == "before\nafter\n", res
+        out = s.data("exec", "--code", "import sys\nprint('before')\nsys.stdout.close()\nprint('after')\nresult = 1")
+        assert out["output"] == "before\nafter\n", out
         assert s.exec("import sys\nresult = sys.stdout.closed") is False
 
     with Serval("mock_baseexc.py", SERVAL_HANDSHAKE_TIMEOUT="2") as s:
@@ -207,18 +206,16 @@ def test_snapshot_and_audit_integrity():
         last = s.audited_batches()[-1]
         assert last["aborted"] == "TIMEOUT" and last["executed"] == 1, last
 
-        res = s.call("exec", "--timeout", "1", "--code", "import time; time.sleep(3)")
-        assert res["ok"] is False and res["errorDetail"]["code"] == "TIMEOUT" and res["errorDetail"]["retryable"] is False, res
+        res = s.err("TIMEOUT", "exec", "--timeout", "1", "--code", "import time; time.sleep(3)")
+        assert res["errorDetail"]["retryable"] is False, res
 
     with Serval() as s:
-        blocker = s.path("not_a_dir")
-        with open(blocker, "w") as fh:
-            fh.write("x")
+        blocker = s.write("not_a_dir", "x")
         s.env["SERVAL_AUDIT_LOG"] = os.path.join(blocker, "audit.jsonl")
         res = s.do([{"op": "set_clip_color", "target": "V1:0", "color": "Blue"}])
         assert res["ok"] and res["data"].get("auditError"), res
-        res = s.call("exec", "--code", "result = 1")
-        assert res["ok"] and res["data"].get("auditError"), res
+        ex = s.data("exec", "--code", "result = 1")
+        assert ex.get("auditError"), ex
 
     with Serval() as s:
         res = s.do([
@@ -251,8 +248,7 @@ def test_audit_rotation():
     with Serval() as s:
         audit_path = s.env["SERVAL_AUDIT_LOG"]
         for tag in ("FIRST", "SECOND"):
-            with open(audit_path, "w") as fh:
-                fh.write(tag + "\n" + "x" * audit_log.AUDIT_ROTATE_BYTES + "\n")
+            s.write(audit_path, tag + "\n" + "x" * audit_log.AUDIT_ROTATE_BYTES + "\n")
             s.op({"op": "set_clip_color", "target": "V1:0", "color": "Blue"})
         with open(audit_path + ".1") as fh:
             assert fh.read(6) == "SECOND"
@@ -282,10 +278,7 @@ def test_audit_rotation():
                     out[n] = fh.readline().strip()
             return out
 
-        old_env = os.environ.get("SERVAL_AUDIT_LOG")
-        os.environ["SERVAL_AUDIT_LOG"] = rot_path
-        os.replace = flaky_replace
-        try:
+        with patch.dict(os.environ, {"SERVAL_AUDIT_LOG": rot_path}), patch("os.replace", side_effect=flaky_replace):
             for i in range(3):
                 err = audit_log.append_audit_log({"cmd": "do", "i": i})
                 assert err and "in use" in err, err
@@ -299,12 +292,6 @@ def test_audit_rotation():
             assert audit_log.append_audit_log({"cmd": "do", "i": 4}) is None
             st = archive_state()
             assert st[1].startswith("LIVE") and [st[n] for n in range(2, 6)] == ["ARCHIVE1", "ARCHIVE2", "ARCHIVE3", "ARCHIVE4"], st
-        finally:
-            os.replace = real_replace
-            if old_env is None:
-                os.environ.pop("SERVAL_AUDIT_LOG", None)
-            else:
-                os.environ["SERVAL_AUDIT_LOG"] = old_env
 
 
 def test_inspect_edit_tracks_and_range():
@@ -314,7 +301,7 @@ def test_inspect_edit_tracks_and_range():
             {"op": "set_fades", "target": "V1:0", "fadeIn": 6},
         ])
         s.exec("timeline.GetItemListInTrack('video', 1)[0]._flags = ['Blue']")
-        tl = s.call("inspect", "--edit", "--tracks", "v1,A1", "--range", "86500..01:00:05:00")["data"]["timeline"]
+        tl = s.data("inspect", "--edit", "--tracks", "v1,A1", "--range", "86500..01:00:05:00")["timeline"]
         assert [d["track"] for d in tl["trackDetails"]["video"]] == ["V1"] and tl["trackDetails"]["audio"][0]["track"] == "A1"
         assert tl["tracks"] == {"video": 3, "audio": 1, "subtitle": 0} and tl["totalClips"] == 7
         assert [c["id"] for c in tl["clips"]] == ["v1-0", "tr-0", "v1-1", "a1-0"], [c["id"] for c in tl["clips"]]
@@ -325,7 +312,7 @@ def test_inspect_edit_tracks_and_range():
         assert "src" not in tr and v11["speed"] == 150.0 and "markers" not in v11 and "flags" not in v11, (tr, v11)
         assert set(a10) - set(v10) == set() and "speed" not in a10
 
-        plain = s.call("inspect", "--range", "..86519")["data"]["timeline"]["clips"]
+        plain = s.data("inspect", "--range", "..86519")["timeline"]["clips"]
         assert {c["id"] for c in plain} == {"v1-0", "tr-0", "v2-0", "v3-50p", "a1-0"} and "src" not in plain[0], plain
 
         for args, code in (
@@ -334,5 +321,4 @@ def test_inspect_edit_tracks_and_range():
             (("--range", "86520"), "INVALID_PARAMS"),
             (("--range", "86600..86500"), "INVALID_PARAMS"),
         ):
-            bad = s.call("inspect", *args)
-            assert bad["errorDetail"]["code"] == code, (args, bad)
+            s.err(code, "inspect", *args)

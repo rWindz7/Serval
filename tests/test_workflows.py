@@ -9,18 +9,17 @@ from serval_harness import Serval
 
 def test_status_and_conform_audit():
     with Serval() as s:
-        st = s.call("status")
-        assert st["ok"] and st["data"]["version"] == "21.2.1.0001"
-        assert st["data"]["library"]["ProjectLibraryName"] == "Studio_Shared_Lib"
+        st = s.data("status")
+        assert st["version"] == "21.2.1.0001"
+        assert st["library"]["ProjectLibraryName"] == "Studio_Shared_Lib"
 
-        au = s.call("audit")
-        assert au["ok"]
-        summary = au["data"]["summary"]
-        assert summary["offline"] == 2, f"Expected 2 offline, got {au['data']['offline']}"
-        assert summary["retimed"] == 3, f"Expected 3 retimed (150%, 0%, -50%), got {au['data']['retimed']}"
+        au = s.data("audit")
+        summary = au["summary"]
+        assert summary["offline"] == 2, f"Expected 2 offline, got {au['offline']}"
+        assert summary["retimed"] == 3, f"Expected 3 retimed (150%, 0%, -50%), got {au['retimed']}"
         assert summary["reversed"] == 1
         assert summary["compounds"] == 2
-        assert au["data"]["transitions"] == 1, f"Generator must not be counted as transition: {au['data']['transitions']}"
+        assert au["transitions"] == 1, f"Generator must not be counted as transition: {au['transitions']}"
 
 
 def test_dry_run_guardrails():
@@ -105,9 +104,7 @@ result = {'linked': [x.GetUniqueId() for x in v10.GetLinkedItems()], 'color': v1
 
 def test_replace_clip_safe():
     with Serval() as s:
-        new_rev = s.path("A002_REV_UPSCALED.mov")
-        with open(new_rev, "wb") as fh:
-            fh.write(b"upscaled")
+        new_rev = s.write("A002_REV_UPSCALED.mov", b"upscaled")
         s.fails({
             "op": "replace_clip_safe",
             "checkFfprobe": False,
@@ -230,9 +227,7 @@ def test_bins_render_and_timeline_roundtrip():
         assert rj["MarkIn"] == 0 and rj["MarkOut"] == 119 and rj["FormatWidth"] == 3840
         assert rj["RenderAtSourceResolution"] is True and rj["DisableSizingAndBlankingOutput"] is True and rj["FlatPass"] == 1
 
-        imp_file = s.path("extra_clip.mov")
-        with open(imp_file, "wb") as fh:
-            fh.write(b"clip")
+        imp_file = s.write("extra_clip.mov", b"clip")
         r21 = s.do([
             {"op": "trim", "target": "V2:0", "start": 86850, "end": 86950},
             {"op": "rename_bin", "folderPath": "Master/RAW/Day1", "name": "Day1_Renamed"},
@@ -305,9 +300,7 @@ def test_workflow_failed_skipped_types():
         _assert_report_types(s.op(append, "--dry-run"), failed=None, skipped=1)
         _assert_report_types(s.op(append), failed=None, skipped=1)
 
-        new_rev = s.path("A002_REV_NEW.mov")
-        with open(new_rev, "wb") as fh:
-            fh.write(b"new")
+        new_rev = s.write("A002_REV_NEW.mov", b"new")
         s.exec("mpi = [c for c in mp.GetRootFolder().GetClipList() if c.GetName() == 'A002_REV.mov'][0]\nmpi.ReplaceClipPreserveSubClip = lambda p: False")
         rep = s.op({"op": "replace_clip_safe", "checkFfprobe": False, "replacements": [{"mediaName": "A002_REV.mov", "newPath": new_rev}]})
         _assert_report_types(rep, failed=1, skipped=None)
@@ -367,19 +360,19 @@ def test_color_space_doctor_page_guard_and_audit_log():
         })
         assert cs["updated"] == 1 and cs["mismatches"] == 1
 
-        doc = s.call("doctor")
-        assert doc["ok"] and doc["data"]["liveProbe"]["ok"] is True
-        assert doc["data"]["socket"]["mode"] == ("tcp-token" if sys.platform == "win32" else "0600")
+        doc = s.data("doctor")
+        assert doc["liveProbe"]["ok"] is True
+        assert doc["socket"]["mode"] == ("tcp-token" if sys.platform == "win32" else "0600")
 
-        pg = s.call("do", "--stdin", stdin=json.dumps([
+        pg = s.data("do", "--stdin", stdin=json.dumps([
             {"op": "open_page", "page": "edit"},
             {"op": "apply_auto_color", "target": "V1:0"},
             {"op": "set_cdl", "target": "V1:0", "NodeIndex": 2, "cdl": {"slope": "1.02 1.0 1.0", "saturation": "1.05"}},
             {"op": "set_fades", "target": "V1:0", "fade_in": 6, "fade_out": 8},
         ], indent=2))
-        assert pg["ok"] and pg["data"]["failed"] == 0, pg
-        assert pg["data"]["results"][1]["result"]["pageGuarded"] == "color"
-        repaired = pg["data"]["results"][2]["result"]["repairedParams"]
+        assert pg["failed"] == 0, pg
+        assert pg["results"][1]["result"]["pageGuarded"] == "color"
+        repaired = pg["results"][2]["result"]["repairedParams"]
         assert "NodeIndex->node" in repaired and "cdl.slope->cdl.Slope" in repaired and "cdl.Saturation->float" in repaired
         vc = s.exec("""
 v10 = timeline.GetItemListInTrack('video', 1)[0]
@@ -394,8 +387,8 @@ result = {'cdl': v10._cdl, 'fades': v10.GetFades(), 'page': resolve.GetCurrentPa
         assert os.path.isfile(s.env["SERVAL_AUDIT_LOG"])
         if sys.platform != "win32":
             assert (os.stat(s.env["SERVAL_AUDIT_LOG"]).st_mode & 0o777) == 0o600
-        hist = s.call("audit", "--history", "5")
-        assert hist["ok"] and 1 <= hist["data"]["count"] <= 5
+        hist = s.data("audit", "--history", "5")
+        assert 1 <= hist["count"] <= 5
 
 
 def test_missing_resolve_method_reports_unsupported_api():
@@ -408,9 +401,9 @@ def test_missing_resolve_method_reports_unsupported_api():
         spd = s.fails({"op": "set_speed", "target": "V1:0", "percentage": 50}, "UNSUPPORTED_API")
         assert "MockItem.SetSpeed" in spd["error"], spd
 
-        ex = s.call("exec", "--code", "getattr(timeline, 'GetTrackCont', None)('video')")
-        assert ex["errorDetail"]["code"] == "EXEC_ERROR" and "serval api" in ex["errorDetail"]["fix"], ex
-        plain = s.call("exec", "--code", "raise ValueError('x')")
+        ex = s.err("EXEC_ERROR", "exec", "--code", "getattr(timeline, 'GetTrackCont', None)('video')")
+        assert "serval api" in ex["errorDetail"]["fix"], ex
+        plain = s.err("EXEC_ERROR", "exec", "--code", "raise ValueError('x')")
         assert "fix" not in plain["errorDetail"], plain
 
 
@@ -424,18 +417,18 @@ def whole_only(self, k=None):
     return dict(self._props)
 type(mp.GetRootFolder().GetClipList()[0]).GetClipProperty = whole_only
 """)
-        data = s.call("inspect", "--rich", "--media", "--all-clips")["data"]
+        data = s.data("inspect", "--rich", "--media", "--all-clips")
         assert data["timeline"]["fps"] == 24.0, data["timeline"]["fps"]
         v10 = data["timeline"]["clips"][0]
         assert v10["mpiType"] == "Video" and v10["opacity"] == 100.0, v10
         raw = next(c for c in data["mediaPool"][0]["clips"] if c["name"] == "A001_RAW.MOV")
         assert raw == {"name": "A001_RAW.MOV", "id": "mpi-raw-0002", "type": "Video", "duration": "00:00:10:00", "fps": "24"}, raw
-        assert s.call("audit")["data"]["summary"]["offline"] == 2
+        assert s.data("audit")["summary"]["offline"] == 2
 
 
 def test_async_jobs_report_status():
     with Serval() as s:
-        idle = s.call("jobs")["data"]
+        idle = s.data("jobs")
         assert set(idle) == {"sceneCuts", "subtitles", "transcription", "quickExport", "smartReframe", "slateAnalysis", "clone", "render"}, idle
         assert idle["sceneCuts"] == {"JobStatus": "Inactive"} and idle["clone"]["JobStatus"] == "Complete" and idle["render"] == {}
 
@@ -463,9 +456,9 @@ def test_async_jobs_report_status():
         assert qe == {"ok": True, "preset": "H.264", "timeline": "Main Cut", "status": {"JobStatus": "Rendering", "CompletionPercentage": 0}}, qe
 
         s.op({"op": "add_render_job"})
-        busy = s.call("jobs")["data"]
+        busy = s.data("jobs")
         assert busy["quickExport"]["JobStatus"] == "Rendering" and busy["transcription"]["JobStatus"] == "Analyzing", busy
         assert busy["render"] == {"job-001": {"JobStatus": "Ready", "CompletionPercentage": 0}}, busy
 
         s.exec("type(project).GetSmartReframeStatus = None")
-        assert s.call("jobs")["data"]["smartReframe"]["error"]["code"] == "UNSUPPORTED_API"
+        assert s.data("jobs")["smartReframe"]["error"]["code"] == "UNSUPPORTED_API"
