@@ -14,7 +14,7 @@ use crate::ipc::connect_endpoint;
 use crate::json::{self, Obj};
 use crate::output::{Output, Reply};
 
-fn check_resolve_process() -> bool {
+pub fn check_resolve_process() -> bool {
     #[cfg(windows)]
     {
         Command::new("tasklist")
@@ -49,50 +49,90 @@ fn check_resolve_process() -> bool {
     }
 }
 
-fn parse_scripting_mode_text(text: &str) -> Option<String> {
-    for line in text.lines() {
-        let Some(val) = line
-            .trim()
-            .strip_prefix("System.Scripting.Mode")
+fn pref_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix(key)
             .and_then(|rest| rest.trim_start().strip_prefix('='))
-        else {
-            continue;
-        };
-        return Some(match val.trim() {
-            "1" => "Local (1)".into(),
-            "2" => "Network (2)".into(),
-            "0" => "None (0)".into(),
-            other => other.to_string(),
-        });
-    }
-    None
+            .map(str::trim)
+    })
 }
 
-fn read_scripting_mode() -> Option<String> {
+fn scripting_mode_label(raw: &str) -> String {
+    match raw {
+        "0" => "None (0)".into(),
+        "1" => "Local (1)".into(),
+        "2" => "Network (2)".into(),
+        other => other.to_string(),
+    }
+}
+
+fn auto_actions_label(raw: &str) -> String {
+    match raw {
+        "0" => "Allow safe (0)".into(),
+        "1" => "Ask first (1)".into(),
+        "2" => "Allow all (2)".into(),
+        other => other.to_string(),
+    }
+}
+
+struct ScriptingPrefs {
+    mode: Option<String>,
+    auto_actions: Option<String>,
+}
+
+impl ScriptingPrefs {
+    fn parse(text: &str) -> Self {
+        Self {
+            mode: pref_value(text, "System.Scripting.Mode").map(scripting_mode_label),
+            auto_actions: pref_value(text, "System.Scripting.AutoActions").map(auto_actions_label),
+        }
+    }
+
+    fn issues_and_warnings(&self) -> (Vec<String>, Vec<String>) {
+        let mut issues = Vec::new();
+        let mut warnings = Vec::new();
+        match self.mode.as_deref() {
+            Some("None (0)") => issues.push("External scripting is disabled in Resolve preferences (set Preferences > System > General > External scripting using = Local).".into()),
+            Some("Network (2)") => warnings.push("External scripting is set to Network: any host that can reach Resolve's scripting port can drive Resolve. Use Local unless remote control is needed.".into()),
+            _ => {}
+        }
+        if self.auto_actions.as_deref() == Some("Allow all (2)") {
+            warnings.push("Automatic scripted actions is set to Allow all; Resolve recommends Allow safe (Preferences > System > General).".into());
+        }
+        (issues, warnings)
+    }
+}
+
+fn read_scripting_prefs() -> ScriptingPrefs {
+    let empty = ScriptingPrefs {
+        mode: None,
+        auto_actions: None,
+    };
     let pref_dir = if cfg!(target_os = "windows") {
-        let appdata = env::var("APPDATA").ok()?;
+        let Ok(appdata) = env::var("APPDATA") else {
+            return empty;
+        };
         PathBuf::from(appdata)
             .join("Blackmagic Design")
             .join("DaVinci Resolve")
             .join("Preferences")
-    } else if cfg!(target_os = "macos") {
-        let home = env::var("HOME").ok()?;
-        PathBuf::from(&home).join("Library/Preferences/Blackmagic Design/DaVinci Resolve")
     } else {
-        let home = env::var("HOME").ok()?;
-        PathBuf::from(&home).join(".local/share/DaVinciResolve/configs")
-    };
-    for fname in ["config.dat", ".config.data"] {
-        let cfg = pref_dir.join(fname);
-        let Ok(bytes) = fs::read(&cfg) else {
-            continue;
+        let Ok(home) = env::var("HOME") else {
+            return empty;
         };
-        let text = String::from_utf8_lossy(&bytes);
-        if let Some(mode) = parse_scripting_mode_text(&text) {
-            return Some(mode);
+        if cfg!(target_os = "macos") {
+            PathBuf::from(&home).join("Library/Preferences/Blackmagic Design/DaVinci Resolve")
+        } else {
+            PathBuf::from(&home).join(".local/share/DaVinciResolve/configs")
         }
-    }
-    None
+    };
+    ["config.dat", ".config.data"]
+        .iter()
+        .filter_map(|f| fs::read(pref_dir.join(f)).ok())
+        .map(|bytes| ScriptingPrefs::parse(&String::from_utf8_lossy(&bytes)))
+        .find(|p| p.mode.is_some())
+        .unwrap_or(empty)
 }
 
 fn is_executable_file(p: &Path) -> bool {
@@ -130,6 +170,17 @@ fn command_exists(cmd: &str) -> bool {
     false
 }
 
+fn json_strings(items: &[String]) -> String {
+    format!(
+        "[{}]",
+        items
+            .iter()
+            .map(|s| json::escape(s))
+            .collect::<Vec<_>>()
+            .join(",")
+    )
+}
+
 pub fn run_doctor(no_probe: bool) -> Output {
     let t0 = Instant::now();
     let python = find_python();
@@ -164,7 +215,8 @@ pub fn run_doctor(no_probe: bool) -> Output {
         .or_else(|| lib_candidates.into_iter().find(|p| p.exists()));
 
     let resolve_running = check_resolve_process();
-    let scripting_mode = read_scripting_mode();
+    let prefs = read_scripting_prefs();
+    let (pref_issues, warnings) = prefs.issues_and_warnings();
     let audit_path = audit_log_path();
     let mock_dvr_active = env_nonempty("SERVAL_MOCK_DVR").is_some();
 
@@ -183,9 +235,7 @@ pub fn run_doctor(no_probe: bool) -> Output {
     if !resolve_running && !mock_dvr_active {
         issues.push("DaVinci Resolve process does not appear to be running.".into());
     }
-    if matches!(scripting_mode.as_deref(), Some("None (0)")) {
-        issues.push("External scripting is disabled in Resolve preferences (set Preferences > System > General > External scripting using = Local).".into());
-    }
+    issues.extend(pref_issues);
 
     let probe_json = if no_probe {
         Obj::default().raw("skipped", true).build()
@@ -256,19 +306,11 @@ pub fn run_doctor(no_probe: bool) -> Output {
         .opt_str("fusionscriptLib", fusionscript_lib.map(display))
         .opt_str("auditLog", audit_path.map(display))
         .raw("resolveProcessRunning", resolve_running)
-        .opt_str("scriptingMode", scripting_mode)
+        .opt_str("scriptingMode", prefs.mode)
+        .opt_str("scriptingAutoActions", prefs.auto_actions)
         .raw("liveProbe", probe_json)
-        .raw(
-            "issues",
-            format!(
-                "[{}]",
-                issues
-                    .iter()
-                    .map(|s| json::escape(s))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-        )
+        .raw("issues", json_strings(&issues))
+        .raw("warnings", json_strings(&warnings))
         .build();
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
     Output::json(
@@ -285,16 +327,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scripting_mode_parser_enforces_delimiter() {
+    fn pref_parser_enforces_delimiter() {
         let cfg = "System.Scripting.ModeExtra = 0\nSystem.Scripting.Mode = 1\n";
-        assert_eq!(parse_scripting_mode_text(cfg), Some("Local (1)".into()));
+        assert_eq!(pref_value(cfg, "System.Scripting.Mode"), Some("1"));
         assert_eq!(
-            parse_scripting_mode_text("System.Scripting.Mode=0\n"),
-            Some("None (0)".into())
+            pref_value("System.Scripting.Mode=0\n", "System.Scripting.Mode"),
+            Some("0")
         );
         assert_eq!(
-            parse_scripting_mode_text("System.Scripting.ModeFoo = 1"),
+            pref_value("System.Scripting.ModeFoo = 1", "System.Scripting.Mode"),
             None
         );
+        assert_eq!(
+            pref_value(
+                "System.Scripting.AutoActions = 2\n",
+                "System.Scripting.AutoActions"
+            ),
+            Some("2")
+        );
+    }
+
+    #[test]
+    fn scripting_prefs_map_values_and_split_issues_from_warnings() {
+        let p =
+            ScriptingPrefs::parse("System.Scripting.Mode = 1\nSystem.Scripting.AutoActions = 2\n");
+        assert_eq!(p.mode.as_deref(), Some("Local (1)"));
+        assert_eq!(p.auto_actions.as_deref(), Some("Allow all (2)"));
+        let (issues, warnings) = p.issues_and_warnings();
+        assert!(issues.is_empty());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("Allow safe"));
+
+        for (raw, label) in [("0", "Allow safe (0)"), ("1", "Ask first (1)"), ("7", "7")] {
+            assert_eq!(auto_actions_label(raw), label);
+        }
+
+        let old = ScriptingPrefs::parse("System.Scripting.Mode = 2\n");
+        assert_eq!(old.auto_actions, None);
+        let (issues, warnings) = old.issues_and_warnings();
+        assert!(issues.is_empty());
+        assert!(warnings[0].contains("Network"), "{warnings:?}");
+
+        let off =
+            ScriptingPrefs::parse("System.Scripting.Mode = 0\nSystem.Scripting.AutoActions = 0\n");
+        let (issues, warnings) = off.issues_and_warnings();
+        assert_eq!(issues.len(), 1);
+        assert!(warnings.is_empty());
     }
 }
