@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import collections
 import contextlib
+import sys
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 ALL_TRACK_TYPES = ("video", "audio", "subtitle")
@@ -88,6 +90,10 @@ def require_object(val: Any, label: str) -> Dict[str, Any]:
     if not isinstance(val, dict):
         raise ServalError(f"{label} must be a JSON object", code="INVALID_PARAMS")
     return val
+
+
+def expose_ordered_dict_to_bridge() -> None:
+    vars(sys.modules["__main__"]).setdefault("OrderedDict", collections.OrderedDict)
 
 
 def safe(fn: Callable[[], Any], default: Any = None) -> Any:

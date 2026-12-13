@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import collections
 import hashlib
 import io
 import json
@@ -10,7 +9,7 @@ import time
 import traceback
 from typing import Any, Dict, Optional, Tuple
 
-from resolve_core import ServalError, StaleHandleError, safe
+from resolve_core import ServalError, StaleHandleError, expose_ordered_dict_to_bridge, safe
 from audit_log import append_audit_log
 from timed_call import call_with_timeout
 
@@ -68,7 +67,7 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         raise ServalError("Missing required 'code' string", code="INVALID_PARAMS")
     timeout = min(max(float(args.get("timeout", 30.0)), 0.5), 300.0)
 
-    vars(sys.modules["__main__"]).setdefault("OrderedDict", collections.OrderedDict)
+    expose_ordered_dict_to_bridge()
     pm = resolve.GetProjectManager()
     if pm is None:
         raise StaleHandleError("Resolve handle returned None for GetProjectManager() (stale or disconnected)")
