@@ -561,20 +561,52 @@ def cmd_diff(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+MAX_THUMB_COUNT = 48
+
+
+def _int_arg(args: Dict[str, Any], key: str, default: int) -> int:
+    val = args.get(key, default)
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ServalError(f"Parameter {key!r} must be an integer, got {val!r}", code="INVALID_PARAMS")
+    return val
+
+
+def sample_frames(tl: Any, args: Dict[str, Any]) -> List[int]:
+    count = _int_arg(args, "count", 12)
+    if not 1 <= count <= MAX_THUMB_COUNT:
+        raise ServalError(f"'count' must be 1..{MAX_THUMB_COUNT}, got {count}", code="INVALID_PARAMS")
+    length = int(safe(tl.GetEndFrame, 0) or 0) - int(safe(tl.GetStartFrame, 0) or 0)
+    first = _int_arg(args, "start", 0)
+    last = _int_arg(args, "end", length - 1)
+    if not 0 <= first <= last < max(length, 1):
+        raise ServalError(
+            f"Sampling range {first}..{last} must lie within timeline offsets 0..{length - 1}",
+            code="INVALID_PARAMS",
+        )
+    if count == 1:
+        return [first]
+    span = last - first
+    return sorted({first + round(i * span / (count - 1)) for i in range(count)})
+
+
 def cmd_thumbs(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     out_path = args.get("out")
     frames = args.get("frames")
     if not out_path:
         raise ServalError("Missing required 'out' file path")
-    if not isinstance(frames, list) or not frames:
-        raise ServalError("Missing required non-empty 'frames' list")
-    out_path = _prepare_out_path(out_path)
+    if frames is not None and any(args.get(k) is not None for k in ("count", "start", "end")):
+        raise ServalError("Pass either 'frames' or 'count' with optional 'start'/'end', not both", code="INVALID_PARAMS")
+    if frames is not None and (not isinstance(frames, list) or not frames):
+        raise ServalError("'frames' must be a non-empty list", code="INVALID_PARAMS")
 
     tl = get_timeline(resolve, args.get("timeline"))
+    frames = frames if frames is not None else sample_frames(tl, args)
+    out_path = _prepare_out_path(out_path)
     res = _require_export(tl.ExportThumbnails(frames, _export_opts(out_path, args)), "ExportThumbnails")
 
     return {
         "path": out_path,
+        "frames": frames,
         "width": res.get("width"),
         "height": res.get("height"),
         "columns": res.get("columns"),

@@ -54,6 +54,8 @@ const TIMELINE: Flag = Flag(&["--timeline"], Field::Str("timeline"));
 const MAX_DIM: Flag = Flag(&["--max-dim"], Field::U32("max_dim"));
 const QUALITY: Flag = Flag(&["--quality"], Field::U32("quality"));
 const FRAMES: Flag = Flag(&["--frames"], Field::Frames);
+const TARGET: Flag = Flag(&["--target"], Field::Str("target"));
+const SOURCE: Flag = Flag(&["--source"], Field::Str("source"));
 
 const INSPECT: &[Flag] = &[
     Flag(&["--window"], Field::Num("window")),
@@ -76,10 +78,23 @@ const FRAME: &[Flag] = &[
     MAX_DIM,
     QUALITY,
     Flag(&["--roi"], Field::Roi),
-    Flag(&["--target"], Field::Str("target")),
+    TARGET,
+    SOURCE,
+    Flag(&["--clip"], Field::Str("clip")),
     TIMELINE,
 ];
-const THUMBS: &[Flag] = &[OUT, FRAMES, MAX_DIM, QUALITY, TIMELINE];
+const THUMBS: &[Flag] = &[
+    OUT,
+    FRAMES,
+    Flag(&["--count"], Field::U32("count")),
+    Flag(&["--start"], Field::I64("start")),
+    Flag(&["--end"], Field::I64("end")),
+    MAX_DIM,
+    QUALITY,
+    TIMELINE,
+];
+const GRADE: &[Flag] = &[TARGET, TIMELINE, SOURCE];
+const LUTS: &[Flag] = &[Flag(&["--kind"], Field::Str("kind"))];
 const DIFF: &[Flag] = &[
     Flag(&["--a"], Field::Str("a")),
     Flag(&["--b"], Field::Str("b")),
@@ -331,6 +346,9 @@ pub fn run(sub: &str, args: &[String]) -> Result<Output, CliError> {
         "frame" => (parse_flags("frame", args, FRAME)?.build(), 120),
         "thumbs" => (parse_flags("thumbs", args, THUMBS)?.build(), 120),
         "diff" => (diff_payload(args)?, 180),
+        "grade" => (parse_flags("grade", args, GRADE)?.build(), 60),
+        "luts" => (parse_flags("luts", args, LUTS)?.build(), 30),
+        "extras" => (parse_flags("extras", args, &[])?.build(), 30),
         "exec" => exec_payload(args)?,
         "api" => return cmd_api(args),
         "daemon" => return cmd_daemon(args),
@@ -378,6 +396,22 @@ mod tests {
         assert_eq!(
             build("thumbs", &["--max-dim", "-1"], THUMBS).unwrap_err(),
             "Invalid --max-dim"
+        );
+        assert_eq!(
+            build("thumbs", &["--count", "8", "--start", "10", "--end", "90"], THUMBS).unwrap(),
+            r#"{"count":8,"start":10,"end":90}"#
+        );
+        assert_eq!(
+            build("frame", &["--source", "clip", "--clip", "A 1"], FRAME).unwrap(),
+            r#"{"source":"clip","clip":"A 1"}"#
+        );
+        assert_eq!(
+            build("grade", &["--target", "V1:0", "--source", "item"], GRADE).unwrap(),
+            r#"{"target":"V1:0","source":"item"}"#
+        );
+        assert_eq!(
+            build("luts", &["--kind"], LUTS).unwrap_err(),
+            "Missing value for --kind"
         );
         assert_eq!(
             build("diff", &["--frames", ""], DIFF).unwrap_err(),
