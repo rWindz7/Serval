@@ -97,6 +97,9 @@ def _next_preview_timeline(current: Any, spec: Dict[str, Any]) -> Any:
         if name is None and isinstance(opts, dict):
             name = opts.get("timelineName")
         return name if isinstance(name, str) and name.strip() else UNKNOWN_TIMELINE
+    if op in ("detect_scene_cuts", "create_subtitles"):
+        name = spec.get("timeline")
+        return name if isinstance(name, str) and name.strip() else current
     if op in ("exec", "load_project"):
         return UNKNOWN_TIMELINE
     return current
