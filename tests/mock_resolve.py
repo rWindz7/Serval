@@ -616,9 +616,11 @@ class MockTimeline:
         return {"success": True, "width": opts.get("maxDimension") or 1920, "height": 720}
     def DetectSceneCuts(self):
         self._proj._jobs["sceneCuts"] = {"JobStatus": "Analyzing", "CompletionPercentage": 5}
+        self._proj._current = self
         return True
     def CreateSubtitlesFromAudio(self, opts=None):
         self._proj._jobs["subtitles"] = {"JobStatus": "Initializing"}
+        self._proj._current = self
         return True
     def ExportThumbnails(self, frames, opts=None):
         fp = opts["filePath"]

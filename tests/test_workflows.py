@@ -517,6 +517,17 @@ def test_quick_export_preview_tracks_batch_timeline_switches():
             r1 = s.do([uncertain_op, {"op": "quick_export", "preset": "H.264"}], "--dry-run")["data"]["results"][1]["result"]
             assert r1["timeline"] is None and r1["timelineDependsOnEarlierOp"] is True, (uncertain_op, r1)
 
+        for ai_op in ("detect_scene_cuts", "create_subtitles"):
+            s.op({"op": "set_timeline", "name": "Main Cut"})
+            batch = [{"op": ai_op, "timeline": "Secondary Cut"}, {"op": "quick_export", "preset": "H.264"}]
+            dry = s.do(batch, "--dry-run")["data"]["results"][1]["result"]
+            assert dry["timeline"] == "Secondary Cut" and "timelineDependsOnEarlierOp" not in dry, (ai_op, dry)
+            live = s.do(batch)["data"]["results"][1]["result"]
+            assert live["timeline"] == "Secondary Cut", (ai_op, live)
+            s.op({"op": "set_timeline", "name": "Main Cut"})
+            on_current = s.do([{"op": ai_op}, {"op": "quick_export", "preset": "H.264"}], "--dry-run")["data"]["results"][1]["result"]
+            assert on_current["timeline"] == "Main Cut", (ai_op, on_current)
+
         recovered = s.do([
             {"op": "exec", "code": "result = 1"},
             {"op": "set_timeline", "name": "Main Cut"},
