@@ -1,5 +1,6 @@
 use crate::json;
 
+#[derive(Debug, PartialEq, Eq)]
 pub struct CliError {
     pub code: &'static str,
     pub message: String,

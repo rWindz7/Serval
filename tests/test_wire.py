@@ -11,10 +11,9 @@ from serval_harness import BIN, run_cli, open_raw_conn, raw_socket_send, Serval
 
 
 def expect_error(s, args, code, retryable, fix_has="", stdin=None):
-    res = s.call(*args, stdin=stdin)
+    res = s.err(code, *args, stdin=stdin)
     ed = res["errorDetail"]
-    assert res["ok"] is False and ed["code"] == code and ed["retryable"] is retryable, (args[:2], res)
-    assert ed["message"] == res["error"] and fix_has in ed.get("fix", ""), (args[:2], res)
+    assert ed["retryable"] is retryable and ed["message"] == res["error"] and fix_has in ed.get("fix", ""), (args[:2], res)
 
 
 def raw_request(s, req):
@@ -26,7 +25,7 @@ def raw_request(s, req):
 
 def test_unknown_command_rejected_without_resolve():
     with Serval("mock_baseexc.py", SERVAL_HANDSHAKE_TIMEOUT="2") as s:
-        assert s.call("status")["errorDetail"]["code"] == "RESOLVE_NOT_RUNNING"
+        s.err("RESOLVE_NOT_RUNNING", "status")
         resp = raw_request(s, {"id": 1, "cmd": "nope"})
         assert resp["id"] == 1 and resp["ok"] is False and resp["errorDetail"]["code"] == "UNKNOWN_COMMAND", resp
 
@@ -91,7 +90,7 @@ def test_param_and_wire_validation():
             '[{"op":"add_marker","frame":1e999}]',
         ):
             for extra in (["--dry-run"], []):
-                r0 = s.call("do", *extra, "--ops", ops_text)["data"]["results"][0]
+                r0 = s.data("do", *extra, "--ops", ops_text)["results"][0]
                 assert r0["ok"] is False and r0["errorDetail"]["code"] == "INVALID_PARAMS", (ops_text, extra, r0)
 
         for raw in (b'{"id":1,"cmd":"ping","args":{"x":NaN}}\n', b'{"id":2,"cmd":"ping","args":{"x":Infinity}}\n'):
@@ -125,12 +124,10 @@ def test_cli_ipc_error_detail():
         expect_error(s, ["daemon", "status"], "DAEMON_NOT_RUNNING", True)
         expect_error(s, ["bogus"], "CLI_ERROR", False)
         s.call("status")
-        big = s.path("big.json")
-        with open(big, "w") as fh:
-            json.dump([{"op": "add_marker", "frame": 10, "note": "x" * (9 * 1024 * 1024)}], fh)
+        big = s.write("big.json", json.dumps([{"op": "add_marker", "frame": 10, "note": "x" * (9 * 1024 * 1024)}]))
         expect_error(s, ["do", "--dry-run", "--file", big], "PAYLOAD_TOO_LARGE", False)
         expect_error(s, ["exec", "--stdin"], "PAYLOAD_TOO_LARGE", False, stdin="result = 1\n#" + "x" * (9 * 1024 * 1024))
-        assert s.call("daemon", "status")["ok"]
+        s.data("daemon", "status")
 
         started = s.path("busy.started")
         busy = subprocess.Popen(
@@ -153,18 +150,36 @@ def test_cli_ipc_error_detail():
 def test_api_and_client_side_rejection():
     with Serval() as s:
         s.env["SERVAL_API_DIR"] = s.tmp
-        with open(s.path("DaVinciResolveScript.pyi"), "w", encoding="utf-8") as f:
-            f.write(
-                "class TimelineItem:\n"
-                "    def SetStart(self, frame: int) -> bool:\n        ...\n"
-                "    def ExportFrame(self, offset: int) -> dict:\n        ...\n"
-            )
+        s.write(
+            "DaVinciResolveScript.pyi",
+            "class TimelineItem:\n"
+            "    def SetStart(self, frame: int) -> bool:\n        ...\n"
+            "    def ExportFrame(self, offset: int) -> dict:\n        ...\n",
+        )
         p, _ = run_cli(["api", "ExportFrame"], s.env)
         assert p.returncode == 0 and "def ExportFrame" in p.stdout, p.stdout
         p, _ = run_cli(["api", "SetStart"], s.env)
         assert p.returncode == 0 and "def SetStart" in p.stdout, p.stdout
         assert not os.path.exists(s.env["SERVAL_SOCKET"]), "api must not spawn the daemon"
 
-        res = s.call("do", "--dry-run", "--stdin", stdin='[]},"cmd":"exec","args":{"code":"result=999"},"_":{"a":0')
-        assert res["ok"] is False, f"Frame injection must be rejected: {res}"
+        s.err("CLI_ERROR", "do", "--dry-run", "--stdin", stdin='[]},"cmd":"exec","args":{"code":"result=999"},"_":{"a":0')
         assert not os.path.exists(s.env["SERVAL_SOCKET"]), "Invalid JSON must be rejected before spawning the daemon"
+
+        s.err("INVALID_PARAMS", "fusion", "--target", '{"ids": [')
+        assert not os.path.exists(s.env["SERVAL_SOCKET"]), "Invalid --target JSON must be rejected before spawning the daemon"
+
+
+def test_do_string_target_matches_brace_clip_names_literally():
+    with Serval() as s:
+        brace_name = '{"track":"V1"}'
+        s.op({"op": "rename", "target": "V3:0", "name": brace_name})
+        preview = s.op({"op": "rename", "target": brace_name, "name": "updated"}, "--dry-run")
+        assert [t["id"] for t in preview["targets"]] == ["v3-50p"], preview
+
+        bad_json_name = "{unclosed"
+        s.op({"op": "rename", "target": "V3:0", "name": bad_json_name})
+        preview2 = s.op({"op": "rename", "target": bad_json_name, "name": "updated2"}, "--dry-run")
+        assert [t["id"] for t in preview2["targets"]] == ["v3-50p"], preview2
+
+        by_cli = s.data("grade", "--target", '{"ids": ["v1-0"]}')
+        assert by_cli["id"] == "v1-0", by_cli

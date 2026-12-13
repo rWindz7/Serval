@@ -8,16 +8,15 @@ import sys
 import tempfile
 import textwrap
 
-from serval_harness import run_cli, raw_socket_send, Serval
+from serval_harness import ROOT, run_cli, raw_socket_send, Serval
 
 
 def test_exec_stderr_and_sys_exit_isolation():
     with Serval() as s:
-        ex = s.call("exec", "--code", "import sys; print('out_ok'); print('err_ok', file=sys.stderr); result = 42")
-        assert ex["ok"] and ex["data"]["output"].strip() == "out_ok" and ex["data"]["stderr"].strip() == "err_ok" and ex["data"]["result"] == 42
+        ex = s.data("exec", "--code", "import sys; print('out_ok'); print('err_ok', file=sys.stderr); result = 42")
+        assert ex["output"].strip() == "out_ok" and ex["stderr"].strip() == "err_ok" and ex["result"] == 42
         pid = s.pid
-        res = s.call("exec", "--code", "import sys; sys.exit(1)")
-        assert res["ok"] is False and res["errorDetail"]["code"] == "EXEC_ERROR", res
+        s.err("EXEC_ERROR", "exec", "--code", "import sys; sys.exit(1)")
         assert s.pid == pid, "sys.exit() inside exec must not kill the daemon"
 
 
@@ -32,17 +31,14 @@ def test_socket_hardening():
         big_payload = b'{"id":1,"cmd":"ping","args":{"pad":"' + (b"x" * (8 * 1024 * 1024 + 128)) + b'"}}\n'
         big = json.loads(raw_socket_send(s.env["SERVAL_SOCKET"], big_payload).decode("utf-8"))
         assert big["ok"] is False and big["errorDetail"]["code"] == "PAYLOAD_TOO_LARGE", big
-        res = s.call("exec", "--code", r"result = '\ud800'")
-        assert res["ok"] is False and res["errorDetail"]["code"] == "SERIALIZATION_ERROR", res
+        res = s.err("SERIALIZATION_ERROR", "exec", "--code", r"result = '\ud800'")
         assert res["errorDetail"]["retryable"] is False and "surrogates not allowed" in res["error"], res
         assert s.pid == pid, "EOF, oversize and unserializable replies must not crash the daemon"
 
 
 def test_inspect_track_ops_and_diff():
     with Serval() as s:
-        ir = s.call("inspect", "--all-clips", "--rich")
-        assert ir["ok"], ir
-        tl_ir = ir["data"]["timeline"]
+        tl_ir = s.data("inspect", "--all-clips", "--rich")["timeline"]
         assert tl_ir["clipsTruncated"] is False and len(tl_ir["clips"]) == tl_ir["totalClips"]
         assert "trackDetails" in tl_ir and tl_ir["trackDetails"]["audio"][0]["subType"] == "mono"
         first_non_tr = next(c for c in tl_ir["clips"] if c["type"] != "transition")
@@ -64,27 +60,26 @@ def test_inspect_track_ops_and_diff():
         assert results[3]["moveLinkedItems"] is False
         assert results[4]["updated"] == 1 and results[4]["skippedGenerators"] == 1
 
-        td = s.call("inspect")["data"]["timeline"]["trackDetails"]
+        td = s.data("inspect")["timeline"]["trackDetails"]
         assert td["video"][0]["name"] == "V01_Main"
         assert td["video"][2]["enabled"] is False
         assert td["video"][1]["locked"] is True
         assert td["audio"][0]["name"] == "A01_DX"
 
         s.do([{"op": "duplicate_timeline", "name": "Diff_Target_v2"}, {"op": "set_timeline", "name": "Main Cut"}])
-        diff = s.call("diff", "--a", "Main Cut", "--b", "Diff_Target_v2", "--frames", "0,24", "--max-dim", "640")
-        assert diff["ok"], diff
-        assert diff["data"]["allBitExact"] is True and diff["data"]["allIdentical"] is True
-        assert diff["data"]["restoredTimeline"] == "Main Cut"
-        assert len(diff["data"]["frames"]) == 2
+        diff = s.data("diff", "--a", "Main Cut", "--b", "Diff_Target_v2", "--frames", "0,24", "--max-dim", "640")
+        assert diff["allBitExact"] is True and diff["allIdentical"] is True
+        assert diff["restoredTimeline"] == "Main Cut"
+        assert len(diff["frames"]) == 2
 
 
 def test_frame_thumbs_and_exec_timeout_recycle():
     with Serval() as s:
         frame_out = s.path("preview.jpg")
-        assert s.call("frame", "--out", frame_out, "--offset", "24", "--max-dim", "1280", "--roi", "0.1,0.2,0.5,0.5")["ok"]
+        s.data("frame", "--out", frame_out, "--offset", "24", "--max-dim", "1280", "--roi", "0.1,0.2,0.5,0.5")
         assert os.path.isfile(frame_out)
         thumbs_out = s.path("sheet.jpg")
-        assert s.call("thumbs", "--out", thumbs_out, "--frames", "0,24,48,72")["ok"]
+        s.data("thumbs", "--out", thumbs_out, "--frames", "0,24,48,72")
         assert os.path.isfile(thumbs_out)
 
         latencies = []
@@ -95,12 +90,11 @@ def test_frame_thumbs_and_exec_timeout_recycle():
         print(f"[BENCH] 20x warm `serval status`: median={statistics.median(latencies):.2f} ms (min={min(latencies):.2f})")
 
         pid1 = s.pid
-        res = s.do([
+        s.do_err("TIMEOUT", [
             {"op": "exec", "timeout": 0.5, "code": "import time; time.sleep(4)"},
             {"op": "save_project"},
         ])
-        assert res["ok"] is False and res["errorDetail"]["code"] == "TIMEOUT", res
-        assert s.call("status")["ok"]
+        s.data("status")
         pid2 = s.pid
         assert pid2 != pid1, f"Daemon must recycle after exec timeout inside do ({pid1} == {pid2})"
         assert s.exec("result = pm.save_calls") == 0, "save_project ran after the timed-out exec"
@@ -202,11 +196,34 @@ def test_pretty_output():
 
 
 def test_version_matches_manifests():
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    with open(os.path.join(root, "Cargo.toml"), encoding="utf-8") as f:
+    with open(os.path.join(ROOT, "Cargo.toml"), encoding="utf-8") as f:
         cargo_version = re.search(r'^version = "([^"]+)"', f.read(), re.M).group(1)
-    with open(os.path.join(root, ".claude-plugin", "plugin.json"), encoding="utf-8") as f:
+    with open(os.path.join(ROOT, ".claude-plugin", "plugin.json"), encoding="utf-8") as f:
         assert json.load(f)["version"] == cargo_version
     for flag in ("--version", "-V"):
         p, _ = run_cli([flag], dict(os.environ))
         assert p.returncode == 0 and p.stdout == f"serval {cargo_version}\n", (p.returncode, p.stdout)
+
+
+def test_doctor_auto_actions_without_mode_and_launch_timeout():
+    if sys.platform != "win32":
+        with Serval() as s:
+            rel = (
+                "Library/Preferences/Blackmagic Design/DaVinci Resolve/"
+                if sys.platform == "darwin"
+                else ".local/share/DaVinciResolve/configs/"
+            )
+            s.env["HOME"] = s.tmp
+            s.write(rel + "config.dat", "System.Scripting.AutoActions = 2\n")
+            doc = s.data("doctor", "--no-probe")
+            assert doc["scriptingMode"] is None and doc["scriptingAutoActions"] == "Allow all (2)", doc
+            assert any("Allow safe" in w for w in doc["warnings"]), doc
+
+        with Serval() as s:
+            for name, outcome in (("pgrep", 0), ("open", 1)):
+                os.chmod(s.write(name, f"#!/bin/sh\nexit {outcome}\n"), 0o700)
+            s.env["PATH"] = s.tmp + os.pathsep + os.environ["PATH"]
+            with open(s.env["SERVAL_MOCK_DVR"], "a", encoding="utf-8") as fh:
+                fh.write("\nimport time\ndef scriptapp(name):\n    time.sleep(2)\n    return _INSTANCE\n")
+            late = s.call("launch", "--timeout", "1")
+            assert late["ok"] is False and late["alreadyRunning"] is True and late["launched"] is False and late["connected"] is False, late

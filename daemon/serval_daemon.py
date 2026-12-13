@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
 
 _DAEMON_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DAEMON_DIR not in sys.path:
@@ -22,6 +22,11 @@ if _DAEMON_DIR not in sys.path:
 
 import do_cmd  # noqa: E402
 import exec_sandbox  # noqa: E402
+import extras  # noqa: E402
+import grade_read  # noqa: E402
+import lut_files  # noqa: E402
+import fusion_ops  # noqa: E402
+import jobs  # noqa: E402
 import read_cmds  # noqa: E402
 import wf_conform  # noqa: E402
 from file_lock import acquire_lock, release_lock  # noqa: E402
@@ -92,6 +97,30 @@ def _local_host_identities() -> Tuple[Set[str], Set[str]]:
         except OSError:
             pass
     return local_ips, names
+
+
+def _pinghost_local_ips(hosts: Any) -> List[str]:
+    if not isinstance(hosts, dict):
+        return []
+    local_ips, local_names = _local_host_identities()
+    out: List[str] = []
+    for key, info in hosts.items():
+        if not isinstance(info, dict) or "Resolve" not in str(info.get("Hosts", "")):
+            continue
+        ip = str(info.get("IP", "") or "").strip()
+        if not ip or (ip not in local_ips and not ip.startswith("127.")):
+            continue
+        host_label = str(info.get("HostName") or info.get("Name") or key or "").strip().lower()
+        if (
+            host_label
+            and not ip.startswith("127.")
+            and host_label != ip
+            and host_label not in local_names
+            and host_label.split(".")[0] not in local_names
+        ):
+            continue
+        out.append(ip)
+    return out
 
 
 class ResolveSession:
@@ -213,31 +242,17 @@ class ResolveSession:
         # Resolve on macOS occasionally binds scripting IPC to the LAN IP.
         if not self._mock_module and sys.platform == "darwin":
             lan_timeout = min(2.0, handshake_timeout)
-            for ip in _parse_local_ipv4s(primary_only=True):
+
+            def _lan_addrs() -> Iterator[str]:
+                yield from _parse_local_ipv4s(primary_only=True)
+                pinghosts = getattr(dvr, "pinghosts", None)
+                if callable(pinghosts):
+                    yield from _pinghost_local_ips(_settled_value(call_with_timeout(lambda: pinghosts(""), timeout=lan_timeout)))
+
+            for ip in _lan_addrs():
                 h = _settled_value(call_with_timeout(lambda addr=ip: dvr.scriptapp("Resolve", addr), timeout=lan_timeout))
                 if h is not None:
                     return h
-            pinghosts = getattr(dvr, "pinghosts", None)
-            if callable(pinghosts):
-                hosts = _settled_value(call_with_timeout(lambda: pinghosts(""), timeout=lan_timeout))
-                if isinstance(hosts, dict):
-                    local_ips, local_names = _local_host_identities()
-                    for key, info in hosts.items():
-                        if not isinstance(info, dict) or "Resolve" not in str(info.get("Hosts", "")):
-                            continue
-                        ip = str(info.get("IP", "") or "").strip()
-                        if not ip:
-                            continue
-                        host_label = str(info.get("HostName") or info.get("Name") or key or "").strip().lower()
-                        is_local_ip = ip in local_ips or ip.startswith("127.")
-                        if not is_local_ip:
-                            continue
-                        if host_label and host_label not in local_names and host_label != ip and not ip.startswith("127."):
-                            if host_label.split(".")[0] not in local_names:
-                                continue
-                        h = _settled_value(call_with_timeout(lambda addr=ip: dvr.scriptapp("Resolve", addr), timeout=lan_timeout))
-                        if h is not None:
-                            return h
 
         msg = "DaVinci Resolve is not running or external scripting is disabled."
         details: Optional[Dict[str, Any]] = None
@@ -268,11 +283,6 @@ class ResolveSession:
         return self._resolve
 
 
-class Command(NamedTuple):
-    run: Callable[[Any, Dict[str, Any]], Any]
-    read_only: Callable[[Dict[str, Any]], bool]
-
-
 def _always(args: Dict[str, Any]) -> bool:
     return True
 
@@ -281,13 +291,23 @@ def _never(args: Dict[str, Any]) -> bool:
     return False
 
 
+class Command(NamedTuple):
+    run: Callable[[Any, Dict[str, Any]], Any]
+    read_only: Callable[[Dict[str, Any]], bool] = _always
+
+
 _COMMANDS: Dict[str, Command] = {
-    "status": Command(lambda resolve, args: read_cmds.cmd_status(resolve), _always),
-    "inspect": Command(read_cmds.cmd_inspect, _always),
-    "audit": Command(lambda resolve, args: wf_conform.op_conform_audit(resolve, args, dry_run=False), _always),
-    "frame": Command(read_cmds.cmd_frame, _always),
-    "thumbs": Command(read_cmds.cmd_thumbs, _always),
-    "diff": Command(read_cmds.cmd_diff, _always),
+    "status": Command(read_cmds.cmd_status),
+    "inspect": Command(read_cmds.cmd_inspect),
+    "audit": Command(lambda resolve, args: wf_conform.op_conform_audit(resolve, args, dry_run=False)),
+    "frame": Command(read_cmds.cmd_frame),
+    "thumbs": Command(read_cmds.cmd_thumbs),
+    "diff": Command(read_cmds.cmd_diff),
+    "grade": Command(grade_read.cmd_grade),
+    "luts": Command(lut_files.cmd_luts),
+    "extras": Command(extras.cmd_extras),
+    "fusion": Command(fusion_ops.cmd_fusion),
+    "jobs": Command(jobs.cmd_jobs),
     "do": Command(do_cmd.cmd_do, do_cmd.is_dry_run),
     "exec": Command(exec_sandbox.cmd_exec, _never),
 }
@@ -426,34 +446,23 @@ class ServalDaemon:
     def _is_socket_live(self) -> bool:
         if not os.path.exists(self.socket_path):
             return False
-        if sys.platform == "win32":
-            try:
-                with open(self.socket_path, "r", encoding="utf-8") as fh:
-                    info = json.load(fh)
-                port = int(info.get("port", 0))
-                if port <= 0 or port > 65535:
-                    return False
-                probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                try:
-                    probe.settimeout(0.5)
-                    probe.connect(("127.0.0.1", port))
-                    return True
-                finally:
-                    probe.close()
-            except (OSError, ValueError, TypeError, json.JSONDecodeError):
-                return False
-        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            probe.settimeout(0.5)
-            probe.connect(self.socket_path)
-            return True
-        except OSError:
+            if sys.platform == "win32":
+                with open(self.socket_path, "r", encoding="utf-8") as fh:
+                    port = int(json.load(fh).get("port", 0))
+                if not 0 < port <= 65535:
+                    return False
+                family = socket.AF_INET
+                addr: Any = ("127.0.0.1", port)
+            else:
+                family = socket.AF_UNIX
+                addr = self.socket_path
+            with socket.socket(family, socket.SOCK_STREAM) as probe:
+                probe.settimeout(0.5)
+                probe.connect(addr)
+                return True
+        except (OSError, ValueError, TypeError, AttributeError):
             return False
-        finally:
-            try:
-                probe.close()
-            except OSError:
-                pass
 
     def _write_file_atomic(self, target_path: str, content: bytes) -> None:
         parent = os.path.dirname(target_path)

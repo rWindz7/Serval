@@ -113,9 +113,7 @@ fn state_path(var: &str, ext: &str) -> PathBuf {
     }
     #[cfg(windows)]
     {
-        env::var("LOCALAPPDATA")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+        env_nonempty("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(env::temp_dir)
             .join("serval")
@@ -127,7 +125,7 @@ pub fn socket_path() -> PathBuf {
     state_path("SERVAL_SOCKET", SOCKET_EXT)
 }
 
-pub fn pid_path() -> PathBuf {
+fn pid_path() -> PathBuf {
     state_path("SERVAL_PID", "pid")
 }
 
@@ -176,32 +174,26 @@ pub fn find_python() -> String {
     }
     #[cfg(windows)]
     {
-        let prog_files = env::var("PROGRAMFILES").unwrap_or_else(|_| r"C:\Program Files".into());
-        let win_candidates = [
-            PathBuf::from(&prog_files)
-                .join("Blackmagic Design")
-                .join("DaVinci Resolve")
+        [
+            crate::config::win_resolve_dir()
                 .join("ResolvePython")
                 .join("ResolvePython.exe"),
             PathBuf::from(
                 r"C:\Program Files\Blackmagic Design\DaVinci Resolve\ResolvePython\ResolvePython.exe",
             ),
-        ];
-        for candidate in &win_candidates {
-            if candidate.exists() {
-                return candidate.display().to_string();
-            }
-        }
-        "python".to_string()
+        ]
+        .into_iter()
+        .find(|p| p.exists())
+        .map_or_else(|| "python".to_string(), |p| p.display().to_string())
     }
     #[cfg(unix)]
     {
-        for candidate in DEFAULT_RESOLVE_PYTHONS {
-            if Path::new(candidate).exists() {
-                return (*candidate).to_string();
-            }
-        }
-        "python3".to_string()
+        DEFAULT_RESOLVE_PYTHONS
+            .iter()
+            .copied()
+            .find(|p| Path::new(p).exists())
+            .unwrap_or("python3")
+            .to_string()
     }
 }
 
@@ -359,17 +351,6 @@ fn terminate_process(pid: i32) {
     }
 }
 
-fn wait_for_exit(pid: i32, max_wait: Duration) -> bool {
-    let deadline = Instant::now() + max_wait;
-    while Instant::now() < deadline {
-        if !process_alive(pid) {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(15));
-    }
-    !process_alive(pid)
-}
-
 fn spawn_failed(message: String) -> CliError {
     CliError::new("DAEMON_SPAWN_FAILED", message, false, None)
 }
@@ -476,11 +457,8 @@ fn connect_or_spawn() -> Result<ClientConn, CliError> {
     if let Ok(conn) = connect_endpoint(&sock) {
         return Ok(conn);
     }
-
-    let pid = pid_path();
-    let log = log_path();
     let _ = fs::remove_file(&sock);
-    spawn_daemon(&sock, &pid, &log)
+    spawn_daemon(&sock, &pid_path(), &log_path())
 }
 
 fn is_serval_daemon_cmdline(cmdline: &str, custom_script_name: &str) -> bool {
@@ -538,7 +516,14 @@ fn cleanup_stopped_daemon_files(sock: &Path, pid_file: &Path, expected_pid: i32)
 }
 
 fn exited(pid: i32, grace: Duration) -> bool {
-    wait_for_exit(pid, grace) || !is_serval_daemon_process(pid)
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        if !process_alive(pid) {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    !process_alive(pid) || !is_serval_daemon_process(pid)
 }
 
 fn daemon_running(sock: &Path, pid_file: &Path) -> bool {

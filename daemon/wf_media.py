@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
-from media_pool import MediaPoolIndex, append_info, clip_prop, is_compound_clip, is_still_clip, mpi_duration_frames, mpi_frames
+from media_pool import MediaPoolIndex, append_info, clip_frame_count, clip_prop, clip_props, is_compound_clip, is_still_clip
 from resolve_core import (
     ServalError,
     as_current_timeline,
@@ -22,13 +22,13 @@ from resolve_core import (
 )
 
 
-def _estimate_append_duration_tl(entry: Dict[str, Any], mpi: Any, tl_fps: float) -> float:
-    clip_fps = parse_fps(clip_prop(mpi, "FPS"), tl_fps)
+def _estimate_append_duration_tl(entry: Dict[str, Any], props: Dict[str, Any], tl_fps: float) -> float:
+    clip_fps = parse_fps(props.get("FPS"), tl_fps)
     scale = (tl_fps / clip_fps) if clip_fps > 0 else 1.0
     if entry.get("startFrame") is not None and entry.get("endFrame") is not None:
         src_dur = max(1.0, float(entry["endFrame"]) - float(entry["startFrame"]))
         return max(1.0, src_dur * scale)
-    frames = mpi_frames(mpi) or mpi_duration_frames(mpi, clip_fps)
+    frames = clip_frame_count(props, clip_fps)
     return max(1.0, float(frames) * scale) if frames else 1.0
 
 
@@ -49,14 +49,13 @@ def _track_occupancy(tl: Any) -> Tuple[Dict[Tuple[str, int], List[Tuple[float, f
     return occupied, existing_starts
 
 
-def _append_tracks(media_type: Any, mpi: Any, ti: int) -> Tuple[str, List[Tuple[str, int]]]:
+def _append_tracks(media_type: Any, props: Dict[str, Any], ti: int) -> Tuple[str, List[Tuple[str, int]]]:
     if media_type is not None:
         tt = "audio" if int(media_type) == 2 else "video"
         return tt, [(tt, ti)]
-    clip_type = str(clip_prop(mpi, "Type") or "").strip().lower()
-    if clip_type == "audio":
+    if str(props.get("Type") or "").strip().lower() == "audio":
         return "audio", [("audio", ti)]
-    if is_still_clip(clip_type, str(clip_prop(mpi, "File Path") or ""), clip_prop(mpi, "Frames")):
+    if is_still_clip(props):
         return "video", [("video", ti)]
     # Resolve appends both video and audio when mediaType is unset.
     return "video", [("video", ti), ("audio", ti)]
@@ -92,7 +91,7 @@ def _append_chained(mp: Any, resolved_infos: List[Tuple[Dict[str, Any], Tuple[st
 def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
     proj = get_project(resolve)
     mp = proj.GetMediaPool()
-    tl = get_timeline(resolve, spec.get("timeline"))
+    tl = get_timeline(resolve, spec.get("timeline"), proj=proj)
     tl_fps = timeline_fps(tl, proj)
     entries = require_list(spec, "clips", "batch_append")
 
@@ -119,8 +118,9 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
         if not isinstance(entry, dict):
             raise ServalError(f"Clip entry #{idx} must be a JSON object or string", code="INVALID_PARAMS")
         mpi = mp_index.find_entry(entry)
+        props = clip_props(mpi)
         ti = int(entry.get("trackIndex", 1))
-        tt, check_tracks = _append_tracks(entry.get("mediaType"), mpi, ti)
+        tt, check_tracks = _append_tracks(entry.get("mediaType"), props, ti)
         track_key = (tt, ti)
         rec = entry.get("recordFrame")
         if rec is None and chain_from_end:
@@ -134,7 +134,7 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
             skipped.append({"index": idx, "track": track_label(tt, ti), "recordFrame": eff_rec, "reason": "start_already_present"})
             continue
 
-        est_dur = _estimate_append_duration_tl(entry, mpi, tl_fps)
+        est_dur = _estimate_append_duration_tl(entry, props, tl_fps)
         if eff_rec is not None:
             rec_f = float(eff_rec)
             rec_end = rec_f + est_dur
@@ -250,38 +250,34 @@ def op_batch_move_clips(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
                     fix="Set createFolder=true or create the target bin first.",
                 )
 
-        wanted_ids: Set[str] = set()
-        unverifiable = 0
-        for c in clip_objs:
-            u = safe(c.GetUniqueId)
-            if u:
-                wanted_ids.add(str(u))
-            else:
-                unverifiable += 1
-        validated.append(_FolderMove(target_path, create_folder, folder_exists, clip_objs, wanted_ids, unverifiable))
+        uids = [safe(c.GetUniqueId) for c in clip_objs]
+        validated.append(
+            _FolderMove(target_path, create_folder, folder_exists, clip_objs, {str(u) for u in uids if u}, sum(1 for u in uids if not u))
+        )
+
+    if dry_run:
+        return {
+            "dryRun": True,
+            "moves": [
+                {
+                    "targetFolder": mv.target_path,
+                    "folderExists": mv.folder_exists,
+                    "wouldCreate": (not mv.folder_exists) and mv.create_folder,
+                    "clipCount": len(mv.clips),
+                    "chunks": (len(mv.clips) + chunk_size - 1) // chunk_size,
+                }
+                for mv in validated
+            ],
+        }
 
     report = []
     for mv in validated:
-        if dry_run:
-            report.append({
-                "targetFolder": mv.target_path,
-                "folderExists": mv.folder_exists,
-                "wouldCreate": (not mv.folder_exists) and mv.create_folder,
-                "clipCount": len(mv.clips),
-                "chunks": (len(mv.clips) + chunk_size - 1) // chunk_size,
-            })
-            continue
-
         target_folder = find_folder_by_path(mp, mv.target_path, create=mv.create_folder)
         for i in range(0, len(mv.clips), chunk_size):
             mp.MoveClips(mv.clips[i : i + chunk_size], target_folder)
 
         # MoveClips can silently skip items.
-        landed_ids = {
-            str(safe(c.GetUniqueId))
-            for c in iter_values(safe(target_folder.GetClipList))
-            if safe(c.GetUniqueId)
-        }
+        landed_ids = {str(u) for c in iter_values(safe(target_folder.GetClipList)) if (u := safe(c.GetUniqueId))}
         missing = sorted(mv.wanted_ids - landed_ids)
         row: Dict[str, Any] = {
             "targetFolder": mv.target_path,
@@ -294,7 +290,7 @@ def op_batch_move_clips(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
             row["unverifiableCount"] = mv.unverifiable
         report.append(row)
 
-    return {"dryRun": dry_run, "moves": report}
+    return {"dryRun": False, "moves": report}
 
 
 def op_set_color_space_batch(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
@@ -361,19 +357,12 @@ def op_rename_bin(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[
 
     folder = find_folder_by_path(mp, folder_path, create=False)
     old_name = safe(folder.GetName)
+    base: Dict[str, Any] = {"dryRun": dry_run, "path": folder_path, "oldName": old_name, "newName": new_name}
     if dry_run:
-        return {"dryRun": True, "path": folder_path, "oldName": old_name, "newName": new_name}
+        return base
     ok = bool(folder.SetName(new_name))
     after = safe(folder.GetName)
-    return {
-        "dryRun": False,
-        "path": folder_path,
-        "oldName": old_name,
-        "newName": new_name,
-        "ok": ok,
-        "after": after,
-        "verified": ok and (after == new_name),
-    }
+    return {**base, "ok": ok, "after": after, "verified": ok and (after == new_name)}
 
 
 def op_decompose_compound(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
@@ -396,12 +385,11 @@ def op_decompose_compound(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) 
                 "reason": "not_compound_clip",
             })
             continue
-        linked_uids: List[str] = []
-        if decompose_linked:
-            for lk in iter_values(safe(it.GetLinkedItems)):
-                luid = safe(lk.GetUniqueId)
-                if luid:
-                    linked_uids.append(str(luid))
+        linked_uids = (
+            [str(u) for lk in iter_values(safe(it.GetLinkedItems)) if (u := safe(lk.GetUniqueId))]
+            if decompose_linked and not dry_run
+            else []
+        )
         compounds.append((it, uid, name, linked_uids))
 
     skipped_report: Dict[str, Any] = {}

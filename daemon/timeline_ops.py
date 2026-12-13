@@ -1,36 +1,36 @@
 from __future__ import annotations
 
-import os
 from typing import Any, Callable, Dict, List
 
 from media_pool import MediaPoolIndex, append_info
 from resolve_core import (
     ServalError,
-    StaleHandleError,
+    abs_path,
     as_current_timeline,
     find_folder_by_path,
     get_project,
+    get_project_manager,
     get_timeline,
     iter_values,
+    resolve_method,
     safe,
 )
 
 
-def op_open_page(resolve: Any, spec: Dict[str, Any]) -> Any:
-    return {"changed": bool(resolve.OpenPage(str(spec["page"])))}
+def tl_ok(fn: Callable[[Any, Dict[str, Any]], Any]) -> Callable[[Any, Dict[str, Any]], Dict[str, Any]]:
+    return lambda resolve, spec: {"ok": bool(fn(get_timeline(resolve, spec.get("timeline")), spec))}
+
+
+def proj_ok(fn: Callable[[Any, Dict[str, Any]], Any]) -> Callable[[Any, Dict[str, Any]], Dict[str, Any]]:
+    return lambda resolve, spec: {"ok": bool(fn(get_project(resolve), spec))}
 
 
 def op_save_project(resolve: Any, spec: Dict[str, Any]) -> Any:
-    pm = resolve.GetProjectManager()
-    if pm is None:
-        raise StaleHandleError("ProjectManager unavailable")
-    return {"saved": bool(pm.SaveProject())}
+    return {"saved": bool(get_project_manager(resolve).SaveProject())}
 
 
 def op_load_project(resolve: Any, spec: Dict[str, Any]) -> Any:
-    pm = resolve.GetProjectManager()
-    if pm is None:
-        raise StaleHandleError("ProjectManager unavailable")
+    pm = get_project_manager(resolve)
     name = spec["name"]
     p = pm.LoadProject(name)
     if p is None:
@@ -40,7 +40,7 @@ def op_load_project(resolve: Any, spec: Dict[str, Any]) -> Any:
 
 def op_set_timeline(resolve: Any, spec: Dict[str, Any]) -> Any:
     proj = get_project(resolve)
-    tl = get_timeline(resolve, spec["name"])
+    tl = get_timeline(resolve, spec["name"], proj=proj)
     return {"ok": bool(proj.SetCurrentTimeline(tl)), "timeline": safe(tl.GetName)}
 
 
@@ -64,15 +64,10 @@ def op_duplicate_timeline(resolve: Any, spec: Dict[str, Any]) -> Any:
     return {"timeline": safe(dup.GetName)}
 
 
-def op_set_timecode(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = get_timeline(resolve, spec.get("timeline"))
-    return {"ok": bool(tl.SetCurrentTimecode(spec["tc"]))}
-
-
 def op_import_timeline(resolve: Any, spec: Dict[str, Any]) -> Any:
     proj = get_project(resolve)
     mp = proj.GetMediaPool()
-    file_path = os.path.abspath(os.path.expanduser(spec["path"]))
+    file_path = abs_path(spec["path"])
     opts = dict(spec.get("options") or {})
     for k in ("timelineName", "importSourceClips", "sourceClipsPath", "interlaceProcessing", "setProjectSettings"):
         if spec.get(k) is not None:
@@ -98,12 +93,12 @@ def op_import_media(resolve: Any, spec: Dict[str, Any]) -> Any:
     # dict entries like {"FilePath": p} without StartIndex/EndIndex sequence keys).
     if all(isinstance(p, dict) for p in paths):
         payload: List[Any] = [
-            {**p, "FilePath": os.path.abspath(os.path.expanduser(str(p["FilePath"])))}
+            {**p, "FilePath": abs_path(p["FilePath"])}
             if "FilePath" in p else dict(p)
             for p in paths
         ]
     else:
-        payload = [os.path.abspath(os.path.expanduser(str(p))) for p in paths]
+        payload = [abs_path(p) for p in paths]
     items = iter_values(mp.ImportMedia(payload))
     return {"imported": len(items), "names": [safe(x.GetName) for x in items]}
 
@@ -133,7 +128,7 @@ def op_append_clips(resolve: Any, spec: Dict[str, Any]) -> Any:
 
     target_tl_name = spec.get("timeline")
     if target_tl_name:
-        target_tl = get_timeline(resolve, str(target_tl_name))
+        target_tl = get_timeline(resolve, str(target_tl_name), proj=proj)
         with as_current_timeline(proj, target_tl):
             added = iter_values(mp.AppendToTimeline(clip_infos))
     else:
@@ -150,13 +145,7 @@ def op_add_track(resolve: Any, spec: Dict[str, Any]) -> Any:
     tl = get_timeline(resolve, spec.get("timeline"))
     tt = str(spec.get("trackType", "video"))
     sub = spec.get("subType")
-    ok = tl.AddTrack(tt, sub) if sub else tl.AddTrack(tt)
-    return {"ok": bool(ok)}
-
-
-def op_delete_track(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = get_timeline(resolve, spec.get("timeline"))
-    return {"ok": bool(tl.DeleteTrack(spec["trackType"], spec["trackIndex"]))}
+    return {"ok": bool(tl.AddTrack(tt, sub) if sub else tl.AddTrack(tt))}
 
 
 def track_op(apply: Callable[[Any, str, int, Dict[str, Any]], Any]) -> Callable[[Any, Dict[str, Any]], Any]:
@@ -183,53 +172,18 @@ def track_op(apply: Callable[[Any, str, int, Dict[str, Any]], Any]) -> Callable[
     return run
 
 
-def insert_op(method: str) -> Callable[[Any, Dict[str, Any]], Any]:
+def insert_op(method: str, takes_name: bool = True) -> Callable[[Any, Dict[str, Any]], Any]:
     def run(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-        it = getattr(get_timeline(resolve, spec.get("timeline")), method)(spec["name"])
+        fn = resolve_method(get_timeline(resolve, spec.get("timeline")), method)
+        it = fn(spec["name"]) if takes_name else fn()
         return {"ok": it is not None, "id": safe(it.GetUniqueId) if it else None}
 
     return run
 
 
-def op_delete_gaps(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = get_timeline(resolve, spec.get("timeline"))
-    return {"ok": bool(tl.DeleteGaps())}
-
-
-def op_detect_scene_cuts(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = get_timeline(resolve, spec.get("timeline"))
-    return {"started": bool(tl.DetectSceneCuts())}
-
-
-def op_create_subtitles(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = get_timeline(resolve, spec.get("timeline"))
-    opts = spec.get("options")
-    return {"started": bool(tl.CreateSubtitlesFromAudio(opts) if opts else tl.CreateSubtitlesFromAudio())}
-
-
 def op_validate_dctl(resolve: Any, spec: Dict[str, Any]) -> Any:
-    err = resolve.ValidateDCTL(spec["source"])
+    err = resolve_method(resolve, "ValidateDCTL")(spec["source"])
     return {"valid": err is None, "error": err}
-
-
-def preview_validate_dctl(resolve: Any, spec: Dict[str, Any]) -> Any:
-    return {"dryRun": True, **op_validate_dctl(resolve, spec)}
-
-
-def op_load_render_preset(resolve: Any, spec: Dict[str, Any]) -> Any:
-    proj = get_project(resolve)
-    return {"ok": bool(proj.LoadRenderPreset(spec["name"]))}
-
-
-def op_set_render_settings(resolve: Any, spec: Dict[str, Any]) -> Any:
-    proj = get_project(resolve)
-    return {"ok": bool(proj.SetRenderSettings(dict(spec["settings"])))}
-
-
-def op_add_render_job(resolve: Any, spec: Dict[str, Any]) -> Any:
-    proj = get_project(resolve)
-    jid = proj.AddRenderJob()
-    return {"jobId": jid}
 
 
 def op_start_render(resolve: Any, spec: Dict[str, Any]) -> Any:
@@ -242,6 +196,5 @@ def op_start_render(resolve: Any, spec: Dict[str, Any]) -> Any:
 
 
 def op_stop_render(resolve: Any, spec: Dict[str, Any]) -> Any:
-    proj = get_project(resolve)
-    proj.StopRendering()
+    get_project(resolve).StopRendering()
     return {"stopped": True}

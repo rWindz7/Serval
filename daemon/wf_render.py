@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from typing import Any, Dict, List, Optional
 
-from resolve_core import ServalError, as_current_timeline, get_project, get_timeline, obj_key, require, require_object, safe
+from resolve_core import ServalError, abs_path, as_current_timeline, get_project, get_timeline, obj_key, require, require_object, safe
 
 
 EXPORT_FORMAT_MAP = {
@@ -23,7 +23,7 @@ EXPORT_FORMAT_MAP = {
 
 def op_export_timeline(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
     tl = get_timeline(resolve, spec.get("timeline"))
-    out_path = os.path.abspath(os.path.expanduser(require(spec, "path", non_empty_str=True)))
+    out_path = abs_path(require(spec, "path", non_empty_str=True))
     fmt = str(spec.get("format", "otio")).lower()
     if fmt not in EXPORT_FORMAT_MAP:
         raise ServalError(
@@ -36,28 +36,16 @@ def op_export_timeline(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> 
     if export_type is None:
         raise ServalError(f"Resolve constant {type_attr} unavailable", code="UNSUPPORTED_FORMAT")
 
+    base: Dict[str, Any] = {"dryRun": dry_run, "timeline": safe(tl.GetName), "path": out_path, "format": fmt}
     if dry_run:
-        return {
-            "dryRun": True,
-            "timeline": safe(tl.GetName),
-            "path": out_path,
-            "format": fmt,
-            "constant": type_attr,
-        }
+        return {**base, "constant": type_attr}
 
     parent = os.path.dirname(out_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
     ok = bool(tl.Export(out_path, export_type, export_sub))
-    return {
-        "dryRun": False,
-        "timeline": safe(tl.GetName),
-        "path": out_path,
-        "format": fmt,
-        "ok": ok,
-        "exists": os.path.isfile(out_path),
-        "bytes": os.path.getsize(out_path) if os.path.isfile(out_path) else 0,
-    }
+    exists = os.path.isfile(out_path)
+    return {**base, "ok": ok, "exists": exists, "bytes": os.path.getsize(out_path) if exists else 0}
 
 
 def _strip_replace_in_place(settings: Dict[str, Any], warnings: List[str], where: str) -> None:
@@ -75,19 +63,21 @@ def _mark_frame(job_idx: int, key: str, value: Any) -> Optional[int]:
     return frame
 
 
+_RENDER_SETTING_FIELDS = (
+    ("formatWidth", "FormatWidth", int),
+    ("formatHeight", "FormatHeight", int),
+    ("renderAtSourceResolution", "RenderAtSourceResolution", bool),
+    ("disableSizingAndBlanking", "DisableSizingAndBlankingOutput", bool),
+    ("flatPass", "FlatPass", int),
+)
+
+
 def _base_render_settings(spec: Dict[str, Any], target_dir: str, warnings: List[str]) -> Dict[str, Any]:
     settings = dict(spec.get("settings") or {})
     _strip_replace_in_place(settings, warnings, "")
-    if spec.get("formatWidth") is not None:
-        settings["FormatWidth"] = int(spec["formatWidth"])
-    if spec.get("formatHeight") is not None:
-        settings["FormatHeight"] = int(spec["formatHeight"])
-    if spec.get("renderAtSourceResolution") is not None:
-        settings["RenderAtSourceResolution"] = bool(spec["renderAtSourceResolution"])
-    if spec.get("disableSizingAndBlanking") is not None:
-        settings["DisableSizingAndBlankingOutput"] = bool(spec["disableSizingAndBlanking"])
-    if spec.get("flatPass") is not None:
-        settings["FlatPass"] = int(spec["flatPass"])
+    for key, api_key, kind in _RENDER_SETTING_FIELDS:
+        if spec.get(key) is not None:
+            settings[api_key] = kind(spec[key])
     settings["TargetDir"] = target_dir
     return settings
 
@@ -132,22 +122,17 @@ def _render_job_settings(idx: int, job: Any, base_settings: Dict[str, Any], warn
 
 def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
     proj = get_project(resolve)
-    tl = get_timeline(resolve, spec.get("timeline"))
+    tl = get_timeline(resolve, spec.get("timeline"), proj=proj)
     preset = spec.get("preset")
     render_mode = spec.get("renderMode")  # 0=Individual clips, 1=Single clip
-    target_dir = require(spec, "targetDir", non_empty_str=True)
-    target_dir = os.path.abspath(os.path.expanduser(target_dir))
+    target_dir = abs_path(require(spec, "targetDir", non_empty_str=True))
 
     warnings: List[str] = []
     base_settings = _base_render_settings(spec, target_dir, warnings)
 
-    jobs_raw = spec.get("jobs")
-    if jobs_raw is None:
-        jobs: List[Dict[str, Any]] = [{}]
-    elif not isinstance(jobs_raw, list):
+    jobs = [{}] if spec.get("jobs") is None else spec["jobs"]
+    if not isinstance(jobs, list):
         raise ServalError("'jobs' must be a list of render job objects", code="INVALID_PARAMS")
-    else:
-        jobs = jobs_raw
 
     start_render = bool(spec.get("startRender", False))
     export_spec = spec.get("exportTimeline")

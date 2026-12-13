@@ -3,9 +3,9 @@ from __future__ import annotations
 import os
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
-from media_pool import MediaPoolIndex, clip_prop
+from media_pool import MediaPoolIndex, clip_prop, clip_props
 from media_probe import ffprobe_info, mpi_probe_info, probe_mismatches
-from resolve_core import ServalError, get_project, iter_tracks, require, require_list, require_object, safe, track_label
+from resolve_core import ServalError, abs_path, get_project, iter_tracks, require, require_list, require_object, safe, track_label
 
 
 def _video_track_snapshot(tl: Any) -> Dict[str, Dict[str, Any]]:
@@ -93,11 +93,12 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
 
     usage_by_mpi_id, reversed_by_mpi_id = _media_usage(cur_tl)
 
+    total_timelines = int(safe(proj.GetTimelineCount, 0) or 0)
     validated: List[_Replacement] = []
     for idx, r in enumerate(replacements):
         require_object(r, f"Replacement #{idx}")
         raw_new = require(r, "newPath", non_empty_str=True, fix="Provide 'newPath' pointing to an existing media file.")
-        new_path = os.path.abspath(os.path.expanduser(raw_new))
+        new_path = abs_path(raw_new)
         if not os.path.isfile(new_path):
             raise ServalError(f"Replacement file does not exist: {new_path}", code="FILE_NOT_FOUND")
 
@@ -107,22 +108,25 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
             media_path=r.get("oldPath"),
         )
         mid = str(safe(mpi.GetUniqueId) or "")
-        old_path = clip_prop(mpi, "File Path") or ""
+        props = clip_props(mpi)
+        old_path = props.get("File Path") or ""
         preserve = bool(r.get("preserveSubClip", True))
 
         warnings: List[str] = []
+        mismatches: List[str] = []
         probe_cmp = None
         if check_ffprobe:
             old_info = ffprobe_info(old_path) if old_path else None
             if old_info is None:
-                old_info = mpi_probe_info(mpi)
+                old_info = mpi_probe_info(mpi, props=props)
             new_info = ffprobe_info(new_path)
             probe_cmp = {"old": old_info, "new": new_info}
             if old_info and new_info:
-                warnings.extend(probe_mismatches(old_info, new_info))
+                mismatches = probe_mismatches(old_info, new_info)
+                warnings.extend(mismatches)
 
         cur_usage = usage_by_mpi_id.get(mid, 0)
-        raw_usage = clip_prop(mpi, "Usage")
+        raw_usage = props.get("Usage")
         global_usage: Optional[int] = None
         if raw_usage is not None and str(raw_usage).strip().isdigit():
             global_usage = int(str(raw_usage).strip())
@@ -141,21 +145,19 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
             "preserveSubClip": preserve,
             "currentTimelineUsage": cur_usage,
             "globalUsage": global_usage,
-            "totalTimelinesInProject": int(safe(proj.GetTimelineCount, 0) or 0),
+            "totalTimelinesInProject": total_timelines,
             "reversedClips": revs,
             "ffprobe": probe_cmp,
             "warnings": warnings,
         }
 
-        if not dry_run:
-            blocking = [w for w in warnings if w.startswith(("fps_mismatch", "frame_count_mismatch", "duration_mismatch"))]
-            if blocking and not allow_mismatch:
-                raise ServalError(
-                    f"Blocked replace_clip_safe on {item_report['name']!r}: {blocking} (pass allowMismatch=true to override)",
-                    code="REPLACE_MISMATCH_BLOCKED",
-                    fix="Verify replacement clip FPS/frame count/duration matches original, or pass allowMismatch=true to override.",
-                    details={"mediaId": mid, "name": item_report["name"], "mismatches": blocking},
-                )
+        if not dry_run and mismatches and not allow_mismatch:
+            raise ServalError(
+                f"Blocked replace_clip_safe on {item_report['name']!r}: {mismatches} (pass allowMismatch=true to override)",
+                code="REPLACE_MISMATCH_BLOCKED",
+                fix="Verify replacement clip FPS/frame count/duration matches original, or pass allowMismatch=true to override.",
+                details={"mediaId": mid, "name": item_report["name"], "mismatches": mismatches},
+            )
 
         validated.append(_Replacement(mpi, new_path, preserve, item_report))
 

@@ -6,7 +6,7 @@ import shutil
 import subprocess
 from typing import Any, Dict, List, Optional
 
-from media_pool import clip_prop, mpi_duration_frames, mpi_frames
+from media_pool import clip_frame_count, clip_props
 from resolve_core import parse_fps
 
 
@@ -18,10 +18,9 @@ def _parse_ratio_fps(rate_str: Any) -> Optional[float]:
         num_s, den_s = s.split("/", 1)
         try:
             num, den = float(num_s), float(den_s)
-            if den != 0 and num > 0:
-                return round(num / den, 4)
         except ValueError:
             return None
+        return round(num / den, 4) if den > 0 and num > 0 else None
     try:
         v = float(s)
         return round(v, 4) if v > 0 else None
@@ -63,15 +62,14 @@ def ffprobe_info(path: str) -> Optional[Dict[str, Any]]:
         fmt = data.get("format") or {}
         # Prefer avg_frame_rate over r_frame_rate (r_frame_rate can be 90000/1 on VFR media)
         fps = _parse_ratio_fps(st.get("avg_frame_rate")) or _parse_ratio_fps(st.get("r_frame_rate"))
-        raw_dur = st.get("duration")
-        if raw_dur in (None, "", "N/A"):
-            raw_dur = fmt.get("duration")
         duration = None
-        if raw_dur not in (None, "", "N/A"):
-            try:
-                duration = float(raw_dur)
-            except ValueError:
-                duration = None
+        for raw_dur in (st.get("duration"), fmt.get("duration")):
+            if raw_dur not in (None, "", "N/A"):
+                try:
+                    duration = float(raw_dur)
+                    break
+                except ValueError:
+                    pass
         return {
             "width": st.get("width"),
             "height": st.get("height"),
@@ -83,15 +81,12 @@ def ffprobe_info(path: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def mpi_probe_info(mpi: Any) -> Optional[Dict[str, Any]]:
-    raw_fps = clip_prop(mpi, "FPS")
-    raw_res = clip_prop(mpi, "Resolution")
-    fps = parse_fps(raw_fps, 0.0) if raw_fps not in (None, "") else None
-    if fps == 0.0:
-        fps = None
-    nb_frames = mpi_frames(mpi)
-    if nb_frames is None and fps:
-        nb_frames = mpi_duration_frames(mpi, fps)
+def mpi_probe_info(mpi: Any, props: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    props = clip_props(mpi) if props is None else props
+    raw_fps = props.get("FPS")
+    raw_res = props.get("Resolution")
+    fps = parse_fps(raw_fps, 0.0) or None
+    nb_frames = clip_frame_count(props, fps)
     width = height = None
     if isinstance(raw_res, str) and "x" in raw_res:
         parts = raw_res.lower().split("x", 1)

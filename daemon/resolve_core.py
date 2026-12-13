@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import collections
 import contextlib
+import math
+import os
+import sys
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 ALL_TRACK_TYPES = ("video", "audio", "subtitle")
@@ -69,12 +73,24 @@ def require(
             )
         return val
     if expected_type is not None:
-        if expected_type is int or (isinstance(expected_type, tuple) and int in expected_type and bool not in expected_type):
-            if isinstance(val, bool):
-                raise ServalError(f"Parameter {key!r} must be numeric, not bool", code="INVALID_PARAMS", fix=fix)
+        types = expected_type if isinstance(expected_type, tuple) else (expected_type,)
+        is_numeric = (int in types or float in types) and bool not in types
+        if is_numeric and isinstance(val, bool):
+            raise ServalError(f"Parameter {key!r} must be numeric, not bool", code="INVALID_PARAMS", fix=fix)
         if not isinstance(val, expected_type):
             raise ServalError(f"Parameter {key!r} has invalid type {type(val).__name__}", code="INVALID_PARAMS", fix=fix)
+        if is_numeric and isinstance(val, (int, float)):
+            try:
+                finite = math.isfinite(val)
+            except OverflowError:
+                finite = False
+            if not finite:
+                raise ServalError(f"Parameter {key!r} must be a finite number, got {val!r}", code="INVALID_PARAMS", fix=fix)
     return val
+
+
+def abs_path(raw: Any) -> str:
+    return os.path.abspath(os.path.expanduser(str(raw)))
 
 
 def require_list(spec: Dict[str, Any], key: str, op: str) -> List[Any]:
@@ -90,6 +106,10 @@ def require_object(val: Any, label: str) -> Dict[str, Any]:
     return val
 
 
+def expose_ordered_dict_to_bridge() -> None:
+    vars(sys.modules["__main__"]).setdefault("OrderedDict", collections.OrderedDict)
+
+
 def safe(fn: Callable[[], Any], default: Any = None) -> Any:
     try:
         return fn()
@@ -102,6 +122,24 @@ def live(fn: Callable[[], Any], what: str) -> Any:
         return fn()
     except Exception as exc:
         raise StaleHandleError(f"{what} raised {type(exc).__name__}: {exc}") from exc
+
+
+def api_class(obj: Any) -> str:
+    head = str(obj).partition(" (")[0]
+    return head if head.isidentifier() else type(obj).__name__
+
+
+def resolve_method(obj: Any, name: str) -> Callable[..., Any]:
+    fn = getattr(obj, name, None)
+    if fn is None:
+        owner = api_class(obj)
+        raise ServalError(
+            f"{owner}.{name} is not available on this Resolve object",
+            code="UNSUPPORTED_API",
+            fix=f"Resolve returns None for unknown method names; check the spelling and owner class with `serval api {name}`.",
+            details={"class": owner, "method": name},
+        )
+    return fn
 
 
 def iter_values(obj: Any) -> List[Any]:
@@ -132,18 +170,22 @@ def obj_key(obj: Any) -> Any:
     return id(obj)
 
 
-def get_project(resolve: Any) -> Any:
+def get_project_manager(resolve: Any) -> Any:
     pm = resolve.GetProjectManager()
     if pm is None:
         raise StaleHandleError("ProjectManager unavailable (Resolve handle may be stale or disconnected)")
-    proj = pm.GetCurrentProject()
+    return pm
+
+
+def get_project(resolve: Any) -> Any:
+    proj = get_project_manager(resolve).GetCurrentProject()
     if proj is None:
         raise ServalError("No current project open in DaVinci Resolve", code="NO_PROJECT")
     return proj
 
 
-def get_timeline(resolve: Any, name: Optional[str] = None) -> Any:
-    proj = get_project(resolve)
+def get_timeline(resolve: Any, name: Optional[str] = None, *, proj: Any = None) -> Any:
+    proj = get_project(resolve) if proj is None else proj
     if name:
         count = int(proj.GetTimelineCount() or 0)
         for i in range(1, count + 1):
@@ -171,27 +213,47 @@ def timeline_fps(tl: Any, proj: Any = None) -> float:
     for obj in (tl, proj):
         if obj is None:
             continue
-        raw = safe(lambda o=obj: o.GetSetting("timelineFrameRate"))
+        settings = safe(obj.GetSettings)
+        raw = settings.get("timelineFrameRate") if isinstance(settings, dict) else None
         if raw is None:
-            settings = safe(obj.GetSettings)
-            if isinstance(settings, dict):
-                raw = settings.get("timelineFrameRate")
+            raw = safe(lambda o=obj: o.GetSetting("timelineFrameRate"))
         fps = parse_fps(raw, 0.0)
         if fps > 0:
             return fps
     return 24.0
 
 
-def tc_to_frames(tc: str, fps: float) -> int:
-    is_df = ";" in tc
-    parts = tc.replace(";", ":").split(":")
-    if len(parts) != 4:
+def timeline_drop_frame(tl: Any, proj: Any = None) -> bool:
+    for obj in (tl, proj):
+        if obj is None:
+            continue
+        settings = safe(obj.GetSettings)
+        raw = settings.get("timelineDropFrameTimecode") if isinstance(settings, dict) else None
+        if raw is None:
+            raw = safe(lambda o=obj: o.GetSetting("timelineDropFrameTimecode"))
+        if raw is not None:
+            return str(raw) == "1"
+    return False
+
+
+def is_timecode_syntax(raw: str) -> bool:
+    parts = raw.strip().replace(";", ":").split(":")
+    return len(parts) == 4 and all(p.isdigit() for p in parts)
+
+
+def tc_to_frames(tc: str, fps: float, *, drop_frame: Optional[bool] = None) -> int:
+    text = tc.strip()
+    is_df = (";" in text) if drop_frame is None else bool(drop_frame or (";" in text))
+    parts = text.replace(";", ":").split(":")
+    if len(parts) != 4 or not all(p.isdigit() for p in parts):
         raise ServalError(f"Invalid timecode {tc!r}; expected HH:MM:SS:FF", code="INVALID_PARAMS")
-    try:
-        h, m, s, f = (int(p) for p in parts)
-    except ValueError as exc:
-        raise ServalError(f"Invalid timecode {tc!r}; expected numeric HH:MM:SS:FF", code="INVALID_PARAMS") from exc
+    h, m, s, f = (int(p) for p in parts)
     nominal = int(round(fps)) if fps > 0 else 24
+    if f >= nominal:
+        raise ServalError(
+            f"Timecode frame field {f} is out of range for {nominal} fps in {tc!r}",
+            code="INVALID_PARAMS",
+        )
     total_frames = ((h * 3600 + m * 60 + s) * nominal) + f
     if is_df and nominal in (30, 60):
         drop = 2 if nominal == 30 else 4
@@ -200,13 +262,30 @@ def tc_to_frames(tc: str, fps: float) -> int:
     return total_frames
 
 
-def tc_to_frames_or_none(tc: Any, fps: float) -> Optional[int]:
+def tc_to_frames_or_none(tc: Any, fps: float, *, drop_frame: Optional[bool] = None) -> Optional[int]:
     if not tc or not isinstance(tc, str):
         return None
     try:
-        return tc_to_frames(tc, fps)
+        return tc_to_frames(tc, fps, drop_frame=drop_frame)
     except ServalError:
         return None
+
+
+def timeline_tc_to_frame(tl: Any, tc: str, fps: float, proj: Any = None) -> int:
+    df = timeline_drop_frame(tl, proj) or (";" in tc)
+    target = tc_to_frames(tc, fps, drop_frame=df)
+    start_tc = safe(tl.GetStartTimecode)
+    start_f = safe(tl.GetStartFrame)
+    if isinstance(start_tc, str) and start_tc and start_f is not None:
+        start_tc_f = tc_to_frames_or_none(start_tc, fps, drop_frame=df)
+        if start_tc_f is not None:
+            return int(start_f) + target - start_tc_f
+    return target
+
+
+def timeline_tc_to_offset(tl: Any, tc: str, fps: float, proj: Any = None) -> int:
+    start_f = int(safe(tl.GetStartFrame, 0) or 0)
+    return timeline_tc_to_frame(tl, tc, fps, proj) - start_f
 
 
 def find_folder_by_path(mp: Any, folder_path: str, *, create: bool = False) -> Any:
@@ -240,6 +319,11 @@ def track_label(track_type: str, track_index: int) -> str:
     return f"{track_type[0].upper()}{track_index}"
 
 
+def item_track_label(item: Any) -> Optional[str]:
+    kind = iter_values(safe(item.GetTrackTypeAndIndex))
+    return track_label(str(kind[0]), int(kind[1])) if len(kind) == 2 else None
+
+
 def track_count(tl: Any, track_type: str) -> int:
     return int(live(lambda: tl.GetTrackCount(track_type), "Timeline.GetTrackCount") or 0)
 
@@ -256,6 +340,10 @@ def iter_tracks(tl: Any, track_types: Sequence[str] = ALL_TRACK_TYPES) -> Iterat
 
 def timeline_items(tl: Any, track_types: Sequence[str] = ALL_TRACK_TYPES) -> List[Any]:
     return [it for _, _, items in iter_tracks(tl, track_types) for it in items]
+
+
+def items_by_id(tl: Any, track_types: Sequence[str] = ALL_TRACK_TYPES) -> Dict[str, Any]:
+    return {str(uid): it for it in timeline_items(tl, track_types) if (uid := safe(it.GetUniqueId))}
 
 
 # Resolve's AppendToTimeline always writes to the CURRENT timeline.
@@ -304,16 +392,16 @@ def page_guard(resolve: Any, required_page: Optional[str]) -> Iterator[bool]:
             safe(lambda: resolve.OpenPage(prev_lc))
 
 
-def _parse_track_label(label: str) -> Optional[Tuple[str, int]]:
+def parse_track_label(label: str) -> Optional[Tuple[str, int]]:
     upper = label.upper()
     if len(upper) >= 2 and upper[0] in _TRACK_LETTERS and upper[1:].isdigit():
         return _TRACK_LETTERS[upper[0]], int(upper[1:])
     return None
 
 
-def _parse_string_selector(selector: str) -> Dict[str, Any]:
+def _parse_string_selector(selector: str) -> Any:
     track_part, sep, idx_part = selector.partition(":")
-    track = _parse_track_label(track_part) if sep else None
+    track = parse_track_label(track_part) if sep else None
     if track and idx_part and (idx_part.isdigit() or (idx_part[0] == "-" and idx_part[1:].isdigit())):
         return {"trackType": track[0], "trackIndex": track[1], "index": int(idx_part)}
     return {"name": selector}
@@ -357,7 +445,7 @@ def resolve_target_items(tl: Any, target: Any) -> List[Any]:
     track_index = target.get("trackIndex")
     track_spec = target.get("track")
     if isinstance(track_spec, str) and track_spec:
-        track_type, track_index = _parse_track_label(track_spec) or (track_spec.lower(), track_index)
+        track_type, track_index = parse_track_label(track_spec) or (track_spec.lower(), track_index)
     if track_type and track_type not in ALL_TRACK_TYPES:
         raise ServalError(
             f"Unsupported trackType {track_type!r}",

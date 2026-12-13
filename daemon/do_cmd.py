@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import itertools
 import threading
 import time
@@ -7,6 +8,8 @@ from typing import Any, Dict, List, Optional
 
 from resolve_core import ServalError, get_project, get_timeline, obj_key, require_object, safe
 from audit_log import append_audit_log
+from jobs import UNKNOWN_TIMELINE
+from lut_files import lut_dir_context
 from ops import run_op
 
 
@@ -21,18 +24,19 @@ def _next_snapshot_name(base_name: Optional[str]) -> str:
     return f"{safe_base}_serval_snap_{time.strftime('%Y%m%d_%H%M%S')}_{seq}"
 
 
-def _collect_snapshot_timelines(resolve: Any, ops_list: List[Any]) -> List[Any]:
+def _collect_snapshot_timelines(resolve: Any, ops_list: List[Any], proj: Any) -> List[Any]:
     explicit_names: List[str] = []
     switch_names = set()
     uses_current = False
     for spec in ops_list:
         if not isinstance(spec, dict):
             continue
-        tl_name = spec.get("name") if spec.get("op") == "set_timeline" else spec.get("timeline")
+        is_switch = spec.get("op") == "set_timeline"
+        tl_name = spec.get("name") if is_switch else spec.get("timeline")
         if isinstance(tl_name, str) and tl_name.strip():
             if tl_name not in explicit_names:
                 explicit_names.append(tl_name)
-            if spec.get("op") == "set_timeline":
+            if is_switch:
                 switch_names.add(tl_name)
         else:
             uses_current = True
@@ -40,13 +44,13 @@ def _collect_snapshot_timelines(resolve: Any, ops_list: List[Any]) -> List[Any]:
     targets: List[Any] = []
     seen_keys = set()
     if uses_current or not explicit_names:
-        cur = get_timeline(resolve)
+        cur = get_timeline(resolve, proj=proj)
         k = obj_key(cur)
         seen_keys.add(k)
         targets.append(cur)
     for name in explicit_names:
         try:
-            tl = get_timeline(resolve, name)
+            tl = get_timeline(resolve, name, proj=proj)
         except ServalError as exc:
             if exc.code == "TIMELINE_NOT_FOUND" and name in switch_names:
                 continue
@@ -61,7 +65,7 @@ def _collect_snapshot_timelines(resolve: Any, ops_list: List[Any]) -> List[Any]:
 def _create_snapshots(resolve: Any, ops: List[Any], dry_run: bool, names: List[str]) -> None:
     proj = get_project(resolve)
     orig_cur = safe(proj.GetCurrentTimeline)
-    for tl in _collect_snapshot_timelines(resolve, ops):
+    for tl in _collect_snapshot_timelines(resolve, ops, proj):
         snap_name = _next_snapshot_name(safe(tl.GetName))
         if not dry_run and tl.DuplicateTimeline(snap_name) is None:
             raise ServalError(f"Failed to create pre-batch snapshot {snap_name!r}", code="SNAPSHOT_FAILED")
@@ -80,7 +84,30 @@ def is_dry_run(args: Dict[str, Any]) -> bool:
     return bool(args.get("dry_run", False))
 
 
+def _next_preview_timeline(current: Any, spec: Dict[str, Any]) -> Any:
+    if spec.get("dryRun", spec.get("dry_run", False)):
+        return current
+    op = spec.get("op")
+    if op in ("set_timeline", "create_timeline", "duplicate_timeline"):
+        name = spec.get("name")
+        return name if isinstance(name, str) and name.strip() else UNKNOWN_TIMELINE
+    if op == "import_timeline":
+        opts = spec.get("options")
+        name = spec.get("timelineName")
+        if name is None and isinstance(opts, dict):
+            name = opts.get("timelineName")
+        return name if isinstance(name, str) and name.strip() else UNKNOWN_TIMELINE
+    if op in ("exec", "load_project"):
+        return UNKNOWN_TIMELINE
+    return current
+
+
 def cmd_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
+    with lut_dir_context(args["lutDir"]) if "lutDir" in args else contextlib.nullcontext():
+        return _run_do(resolve, args)
+
+
+def _run_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     ops = args.get("ops")
     if isinstance(ops, dict):
         ops = [ops]
@@ -125,17 +152,26 @@ def cmd_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
                 exc.details = {**(exc.details or {}), "auditError": audit_error}
             raise
 
+    preview_tl: Any = None
     for idx, spec in enumerate(ops):
         t0 = time.perf_counter()
         try:
-            res = run_op(resolve, require_object(spec, f"Operation #{idx}"), dry_run=dry_run)
+            obj_spec = require_object(spec, f"Operation #{idx}")
+            res = run_op(resolve, obj_spec, dry_run=dry_run, preview_timeline=preview_tl if dry_run else None)
+            step_ok = not (isinstance(res, dict) and res.get("ok") is False)
+            if not step_ok:
+                failed += 1
+            elif dry_run:
+                preview_tl = _next_preview_timeline(preview_tl, obj_spec)
             results.append({
                 "index": idx,
                 "op": spec.get("op"),
-                "ok": True,
+                "ok": step_ok,
                 "ms": round((time.perf_counter() - t0) * 1000, 2),
                 "result": res,
             })
+            if not step_ok and stop_on_error:
+                break
         except Exception as exc:
             code = exc.code if isinstance(exc, ServalError) else None
             if code in ("TIMEOUT", "CONNECTION_LOST"):

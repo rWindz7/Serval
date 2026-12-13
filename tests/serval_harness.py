@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.join(ROOT, "daemon"))
 
 def run_cli(args, env, stdin_text=None):
     t0 = time.perf_counter()
-    p = subprocess.run([BIN, *args], input=stdin_text, capture_output=True, text=True, env=env, timeout=15)
+    p = subprocess.run([BIN, *args], input=stdin_text, capture_output=True, encoding="utf-8", env=env, timeout=15)
     return p, (time.perf_counter() - t0) * 1000.0
 
 
@@ -83,6 +83,21 @@ class Serval:
     def path(self, name):
         return os.path.join(self.tmp, name)
 
+    def write(self, name, content):
+        path = self.path(name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if isinstance(content, bytes):
+            with open(path, "wb") as fh:
+                fh.write(content)
+        else:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(content)
+        return path
+
+    def read(self, path):
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+
     def timed(self, *args, stdin=None):
         p, ms = run_cli(list(args), self.env, stdin)
         res = json.loads(p.stdout)
@@ -92,13 +107,26 @@ class Serval:
     def call(self, *args, stdin=None):
         return self.timed(*args, stdin=stdin)[0]
 
+    def data(self, *args, stdin=None):
+        res = self.call(*args, stdin=stdin)
+        assert res["ok"], res
+        return res["data"]
+
+    def err(self, code, *args, stdin=None):
+        res = self.call(*args, stdin=stdin)
+        assert res["ok"] is False and res["errorDetail"]["code"] == code, (code, res)
+        return res
+
     def do(self, ops, *flags):
         return self.call("do", *flags, "--stdin", stdin=json.dumps(ops))
 
-    def op(self, spec, *flags):
+    def do_err(self, code, ops, *flags):
+        return self.err(code, "do", *flags, "--stdin", stdin=json.dumps(ops))
+
+    def op(self, spec, *flags, expect_ok=True):
         res = self.do([spec], *flags)
         r0 = res["data"]["results"][0]
-        assert res["ok"] and r0["ok"], res
+        assert res["ok"] and r0["ok"] is expect_ok and res["data"]["failed"] == (0 if expect_ok else 1), res
         return r0["result"]
 
     def fails(self, spec, code, *flags):
@@ -108,13 +136,11 @@ class Serval:
         return r0
 
     def exec(self, code):
-        res = self.call("exec", "--code", code)
-        assert res["ok"], res
-        return res["data"].get("result")
+        return self.data("exec", "--code", code).get("result")
 
     @property
     def pid(self):
-        return self.call("daemon", "status")["data"]["pid"]
+        return self.data("daemon", "status")["pid"]
 
     def audited_batches(self):
         with open(self.env["SERVAL_AUDIT_LOG"], encoding="utf-8") as fh:

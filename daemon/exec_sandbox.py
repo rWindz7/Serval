@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import collections
 import hashlib
 import io
 import json
@@ -10,7 +9,7 @@ import time
 import traceback
 from typing import Any, Dict, Optional, Tuple
 
-from resolve_core import ServalError, StaleHandleError, safe
+from resolve_core import ServalError, expose_ordered_dict_to_bridge, get_project_manager, safe
 from audit_log import append_audit_log
 from timed_call import call_with_timeout
 
@@ -45,6 +44,12 @@ class _ThreadLocalStream:
         return getattr(self._get(), name)
 
 
+_NONE_CALL = "'NoneType' object is not callable"
+_NONE_CALL_FIX = (
+    "Resolve objects return None for unknown attribute names, so the method is misspelled "
+    "or does not exist on that object. Check the name and owner class with `serval api <Name>`."
+)
+
 _STREAM_INSTALL_LOCK = threading.Lock()
 _STDOUT_PROXY: Optional[_ThreadLocalStream] = None
 _STDERR_PROXY: Optional[_ThreadLocalStream] = None
@@ -68,10 +73,8 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         raise ServalError("Missing required 'code' string", code="INVALID_PARAMS")
     timeout = min(max(float(args.get("timeout", 30.0)), 0.5), 300.0)
 
-    vars(sys.modules["__main__"]).setdefault("OrderedDict", collections.OrderedDict)
-    pm = resolve.GetProjectManager()
-    if pm is None:
-        raise StaleHandleError("Resolve handle returned None for GetProjectManager() (stale or disconnected)")
+    expose_ordered_dict_to_bridge()
+    pm = get_project_manager(resolve)
     proj = safe(pm.GetCurrentProject)
     tl = safe(proj.GetCurrentTimeline) if proj else None
     mp = safe(proj.GetMediaPool) if proj else None
@@ -138,7 +141,12 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     if error is not None:
         audit_error = audit(False, False)
         parts = [p for p in (output, err_output, error) if p]
-        raise ServalError("\n".join(parts).strip(), code="EXEC_ERROR", details={"auditError": audit_error} if audit_error else None)
+        raise ServalError(
+            "\n".join(parts).strip(),
+            code="EXEC_ERROR",
+            fix=_NONE_CALL_FIX if _NONE_CALL in error else None,
+            details={"auditError": audit_error} if audit_error else None,
+        )
 
     payload: Dict[str, Any] = {}
     if output:

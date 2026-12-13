@@ -1,15 +1,22 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::config::env_nonempty;
+use crate::config::{env_nonempty, win_resolve_dir};
+use crate::zip_read;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stub {
     Resolve,
+    FusionApi,
+    Ui,
     Fusion,
 }
 
-const STUBS: [Stub; 2] = [Stub::Resolve, Stub::Fusion];
+const STUBS: [Stub; 4] = [Stub::Resolve, Stub::FusionApi, Stub::Ui, Stub::Fusion];
+
+const NO_STUBS_ERR: &str =
+    "No DaVinci Resolve API stub files found (checked Developer stubs, SERVAL_API_DIR, and ResolveMCP).";
 
 impl Stub {
     pub fn parse_filter(s: &str) -> Result<Option<Stub>, String> {
@@ -17,15 +24,30 @@ impl Stub {
             "all" => Ok(None),
             "resolve" => Ok(Some(Stub::Resolve)),
             "fusion" => Ok(Some(Stub::Fusion)),
+            "ui" => Ok(Some(Stub::Ui)),
             _ => Err(format!(
-                "Invalid --stub value: {s} (expected resolve|fusion|all)"
+                "Invalid --stub value: {s} (expected resolve|fusion|ui|all)"
             )),
         }
+    }
+
+    fn matches(self, filter: Option<Stub>) -> bool {
+        match filter {
+            None => true,
+            Some(Stub::Fusion) => matches!(self, Stub::FusionApi | Stub::Fusion),
+            Some(other) => self == other,
+        }
+    }
+
+    fn is_python_stub(self) -> bool {
+        matches!(self, Stub::Resolve | Stub::FusionApi | Stub::Ui)
     }
 
     fn label(self) -> &'static str {
         match self {
             Stub::Resolve => "resolve",
+            Stub::FusionApi => "fusion-api",
+            Stub::Ui => "ui",
             Stub::Fusion => "fusion",
         }
     }
@@ -33,14 +55,61 @@ impl Stub {
     fn file_name(self) -> &'static str {
         match self {
             Stub::Resolve => "DaVinciResolveScript.pyi",
+            Stub::FusionApi => "fusion_api.pyi",
+            Stub::Ui => "ui_api.pyi",
             Stub::Fusion => "FusionTools.md",
         }
     }
 
-    fn developer_subdir(self) -> &'static str {
+    fn developer_subdirs(self) -> &'static [&'static str] {
         match self {
-            Stub::Resolve => "Scripting",
-            Stub::Fusion => "Fusion",
+            Stub::Resolve => &["Scripting"],
+            Stub::FusionApi => &["Fusion", "Scripting"],
+            Stub::Ui => &["Scripting", "Fusion"],
+            Stub::Fusion => &["Fusion"],
+        }
+    }
+
+    fn mcp_entry(self) -> Option<&'static str> {
+        match self {
+            Stub::FusionApi => Some("resources/api/fusion_api.pyi"),
+            Stub::Ui => Some("resources/api/ui_api.pyi"),
+            Stub::Resolve | Stub::Fusion => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StubSource {
+    File(PathBuf),
+    ZipEntry {
+        zip_path: PathBuf,
+        entry_name: &'static str,
+    },
+}
+
+impl StubSource {
+    fn path(&self) -> &Path {
+        match self {
+            StubSource::File(p) => p,
+            StubSource::ZipEntry { zip_path, .. } => zip_path,
+        }
+    }
+
+    fn read_text(&self) -> Result<Option<String>, String> {
+        match self {
+            StubSource::File(path) => fs::read_to_string(path)
+                .map(Some)
+                .map_err(|e| e.to_string()),
+            StubSource::ZipEntry {
+                zip_path,
+                entry_name,
+            } => match zip_read::read_entry(zip_path, entry_name)? {
+                Some(bytes) => String::from_utf8(bytes).map(Some).map_err(|e| {
+                    format!("Invalid UTF-8 in {}:{entry_name}: {e}", zip_path.display())
+                }),
+                None => Ok(None),
+            },
         }
     }
 }
@@ -51,7 +120,7 @@ fn developer_dirs() -> Vec<PathBuf> {
         PathBuf::from("/opt/resolve/Developer"),
     ];
     if cfg!(target_os = "windows") {
-        let prog_data = std::env::var("PROGRAMDATA").unwrap_or_else(|_| r"C:\ProgramData".into());
+        let prog_data = env_nonempty("PROGRAMDATA").unwrap_or_else(|| r"C:\ProgramData".into());
         dirs.insert(
             0,
             PathBuf::from(prog_data)
@@ -64,31 +133,94 @@ fn developer_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-pub fn stub_sources(filter: Option<Stub>) -> Vec<(Stub, PathBuf)> {
-    sources_in(
-        env_nonempty("SERVAL_API_DIR").map(PathBuf::from).as_deref(),
-        filter,
-    )
+fn resolve_mcp_path(override_path: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = override_path {
+        return p.exists().then(|| p.to_path_buf());
+    }
+    let mut candidates = vec![
+        PathBuf::from(
+            "/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Applications/ResolveMCP",
+        ),
+        PathBuf::from("/opt/resolve/bin/ResolveMCP"),
+    ];
+    if cfg!(target_os = "windows") {
+        let win_dir = win_resolve_dir();
+        candidates.insert(0, win_dir.join("ResolveMCP").join("ResolveMCP.exe"));
+        candidates.insert(0, win_dir.join("ResolveMCP.exe"));
+    }
+    candidates.into_iter().find(|p| p.exists())
 }
 
-fn sources_in(custom_dir: Option<&Path>, filter: Option<Stub>) -> Vec<(Stub, PathBuf)> {
-    let candidates: Vec<(Stub, PathBuf)> = match custom_dir {
-        Some(dir) => STUBS
-            .iter()
-            .map(|&s| (s, dir.join(s.file_name())))
+fn developer_files_in(custom_dir: Option<&Path>, subdir: &str, file: &str) -> Vec<PathBuf> {
+    match custom_dir {
+        Some(dir) => vec![dir.join(file)],
+        None => developer_dirs()
+            .into_iter()
+            .map(|d| d.join(subdir).join(file))
             .collect(),
-        None => STUBS
-            .iter()
-            .flat_map(|&s| {
-                developer_dirs()
-                    .into_iter()
-                    .map(move |d| (s, d.join(s.developer_subdir()).join(s.file_name())))
-            })
-            .collect(),
-    };
-    candidates
+    }
+}
+
+fn find_stub_file(custom_dir: Option<&Path>, stub: Stub) -> Option<PathBuf> {
+    if let Some(dir) = custom_dir {
+        let p = dir.join(stub.file_name());
+        return p.exists().then_some(p);
+    }
+    for dir in developer_dirs() {
+        for subdir in stub.developer_subdirs() {
+            let candidate = dir.join(subdir).join(stub.file_name());
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+pub fn find_developer_file(subdir: &str, file: &str) -> Option<PathBuf> {
+    let custom = env_nonempty("SERVAL_API_DIR").map(PathBuf::from);
+    developer_files_in(custom.as_deref(), subdir, file)
         .into_iter()
-        .filter(|(s, p)| filter.map_or(true, |f| f == *s) && p.exists())
+        .find(|p| p.exists())
+}
+
+fn sources_with(
+    custom_dir: Option<&Path>,
+    mcp_override: Option<&Path>,
+    filter: Option<Stub>,
+) -> Vec<(Stub, StubSource)> {
+    let mcp_path = match custom_dir {
+        Some(_) => mcp_override.filter(|p| p.exists()).map(Path::to_path_buf),
+        None => resolve_mcp_path(mcp_override),
+    };
+    let mut out = Vec::new();
+    for stub in STUBS {
+        if !stub.matches(filter) {
+            continue;
+        }
+        if let Some(file) = find_stub_file(custom_dir, stub) {
+            out.push((stub, StubSource::File(file)));
+            continue;
+        }
+        if let (Some(entry_name), Some(zip_path)) = (stub.mcp_entry(), mcp_path.as_ref()) {
+            out.push((
+                stub,
+                StubSource::ZipEntry {
+                    zip_path: zip_path.clone(),
+                    entry_name,
+                },
+            ));
+        }
+    }
+    out
+}
+
+pub fn stub_sources(filter: Option<Stub>) -> Vec<(Stub, PathBuf)> {
+    let custom = env_nonempty("SERVAL_API_DIR").map(PathBuf::from);
+    let mcp = env_nonempty("SERVAL_RESOLVE_MCP").map(PathBuf::from);
+    sources_with(custom.as_deref(), mcp.as_deref(), filter)
+        .into_iter()
+        .map(|(s, src)| (s, src.path().to_path_buf()))
         .collect()
 }
 
@@ -98,7 +230,10 @@ pub fn search_api(
     filter: Option<Stub>,
     limit: Option<usize>,
 ) -> Result<String, String> {
-    search(query, class_filter, filter, limit, &stub_sources(filter))
+    let custom = env_nonempty("SERVAL_API_DIR").map(PathBuf::from);
+    let mcp = env_nonempty("SERVAL_RESOLVE_MCP").map(PathBuf::from);
+    let sources = sources_with(custom.as_deref(), mcp.as_deref(), filter);
+    search(query, class_filter, filter, limit, &sources)
 }
 
 fn search(
@@ -106,61 +241,113 @@ fn search(
     class_filter: Option<&str>,
     filter: Option<Stub>,
     limit: Option<usize>,
-    sources: &[(Stub, PathBuf)],
+    sources: &[(Stub, StubSource)],
 ) -> Result<String, String> {
     if sources.is_empty() {
-        return Err(
-            "No DaVinci Resolve API stub files found (checked Developer/Scripting/DaVinciResolveScript.pyi)."
-                .into(),
-        );
+        return Err(NO_STUBS_ERR.into());
     }
 
     let tokens: Vec<String> = query.split_whitespace().map(|t| t.to_lowercase()).collect();
-    let class_lower = class_filter.map(|c| c.to_lowercase());
 
     if !tokens.is_empty() {
+        let class_lower = class_filter.map(str::to_lowercase);
         return search_lines(query, &tokens, class_lower.as_deref(), limit, sources);
     }
-    if let Some(want_class) = &class_lower {
-        for text in texts(sources, Stub::Resolve) {
-            if let Some(block) = extract_class_outline(&text?, want_class, limit) {
-                return Ok(format!("[resolve] class outline:\n{block}"));
+    if let Some(raw_class) = class_filter {
+        let want_class = raw_class.to_lowercase();
+        let mut loaded_any = false;
+        let mut empty_fallback: Option<String> = None;
+        for (stub, src) in sources.iter().filter(|(s, _)| s.is_python_stub()) {
+            let Some(text) = src.read_text()? else {
+                continue;
+            };
+            loaded_any = true;
+            if let Some((block, member_count)) =
+                extract_class_outline_counted(&text, &want_class, limit)
+            {
+                let formatted = format!("[{}] class outline:\n{block}", stub.label());
+                if member_count > 0 {
+                    return Ok(formatted);
+                }
+                if empty_fallback.is_none() {
+                    empty_fallback = Some(formatted);
+                }
             }
         }
-        return Err(format!("Class not found: {}", class_filter.unwrap_or("")));
+        if let Some(fallback) = empty_fallback {
+            return Ok(fallback);
+        }
+        if !loaded_any {
+            return Err(NO_STUBS_ERR.into());
+        }
+        return Err(format!("Class not found: {raw_class}"));
     }
     if filter == Some(Stub::Fusion) {
+        let mut classes = Vec::new();
         let mut sections = Vec::new();
-        for text in texts(sources, Stub::Fusion) {
-            sections.extend(text?.lines().filter_map(heading).filter(|h| !h.is_empty()));
+        let mut loaded_any = false;
+        for (stub, src) in sources {
+            let Some(text) = src.read_text()? else {
+                continue;
+            };
+            loaded_any = true;
+            if stub.is_python_stub() {
+                collect_classes(&text, &mut classes, None);
+            } else {
+                sections.extend(
+                    text.lines()
+                        .filter_map(heading)
+                        .filter(|h| !h.is_empty())
+                        .map(str::to_string),
+                );
+            }
         }
-        return Ok(summarize("Sections", "sections", sections, limit));
+        if !loaded_any {
+            return Err(NO_STUBS_ERR.into());
+        }
+        return Ok(match (classes.is_empty(), sections.is_empty()) {
+            (false, false) => format!(
+                "{}\n{}",
+                summarize("Classes", "classes", classes, limit),
+                summarize("Sections", "sections", sections, limit),
+            ),
+            (false, true) => summarize("Classes", "classes", classes, limit),
+            (true, _) => summarize("Sections", "sections", sections, limit),
+        });
     }
     let mut classes = Vec::new();
-    for text in texts(sources, Stub::Resolve) {
-        classes.extend(
-            text?
-                .lines()
-                .filter_map(parse_toplevel_type_name)
-                .map(|ty| ty.name.to_string()),
-        );
+    let mut seen = HashSet::new();
+    let mut loaded_any = false;
+    for (_, src) in sources.iter().filter(|(s, _)| s.is_python_stub()) {
+        let Some(text) = src.read_text()? else {
+            continue;
+        };
+        loaded_any = true;
+        collect_classes(&text, &mut classes, Some(&mut seen));
+    }
+    if !loaded_any {
+        return Err(NO_STUBS_ERR.into());
     }
     Ok(summarize("Classes", "classes", classes, limit))
 }
 
-fn texts(
-    sources: &[(Stub, PathBuf)],
-    stub: Stub,
-) -> impl Iterator<Item = Result<String, String>> + '_ {
-    sources
-        .iter()
-        .filter(move |(s, _)| *s == stub)
-        .map(|(_, path)| fs::read_to_string(path).map_err(|e| e.to_string()))
+fn collect_classes(text: &str, out: &mut Vec<String>, mut seen: Option<&mut HashSet<String>>) {
+    for (name, _) in text.lines().filter_map(parse_toplevel_type) {
+        if let Some(ref mut set) = seen {
+            if !set.insert(name.to_string()) {
+                continue;
+            }
+        }
+        out.push(name.to_string());
+    }
 }
 
-fn heading(line: &str) -> Option<String> {
-    let rest = line.strip_prefix('#')?;
-    Some(rest.trim_start_matches(['#', ' ']).trim().to_string())
+fn heading(line: &str) -> Option<&str> {
+    Some(
+        line.strip_prefix('#')?
+            .trim_start_matches(['#', ' '])
+            .trim(),
+    )
 }
 
 fn summarize(label: &str, noun: &str, mut items: Vec<String>, limit: Option<usize>) -> String {
@@ -178,59 +365,86 @@ fn summarize(label: &str, noun: &str, mut items: Vec<String>, limit: Option<usiz
     out
 }
 
+fn update_docstring_state(trimmed: &str, in_docstring: &mut Option<&'static str>) -> bool {
+    if let Some(delim) = *in_docstring {
+        if trimmed.contains(delim) {
+            *in_docstring = None;
+        }
+        return true;
+    }
+    if let Some((delim, rest)) = ["\"\"\"", "'''"]
+        .into_iter()
+        .find_map(|d| trimmed.strip_prefix(d).map(|rest| (d, rest)))
+    {
+        if !rest.contains(delim) {
+            *in_docstring = Some(delim);
+        }
+        return true;
+    }
+    false
+}
+
 fn search_lines(
     query: &str,
     tokens: &[String],
     class_lower: Option<&str>,
     limit: Option<usize>,
-    sources: &[(Stub, PathBuf)],
+    sources: &[(Stub, StubSource)],
 ) -> Result<String, String> {
     let mut def_hits: Vec<String> = Vec::new();
     let mut other_hits: Vec<String> = Vec::new();
+    let mut loaded_any = false;
 
-    for (stub, path) in sources {
-        let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    for (stub, src) in sources {
+        let Some(text) = src.read_text()? else {
+            continue;
+        };
+        loaded_any = true;
         let lines: Vec<&str> = text.lines().collect();
         let label = stub.label();
-        let mut current_class = String::new();
+        let mut current_class = "";
+        let mut current_class_lc = String::new();
+        let mut in_docstring: Option<&'static str> = None;
 
-        for (i, line) in lines.iter().enumerate() {
-            match stub {
-                Stub::Resolve => {
-                    if let Some(ty) = parse_toplevel_type_name(line) {
-                        current_class = ty.name.to_string();
-                    } else if !line.is_empty()
-                        && !line.starts_with([' ', '\t'])
-                        && !line.starts_with('#')
-                        && !line.starts_with('@')
-                    {
-                        current_class.clear();
+        for (i, &line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            let in_doc = if stub.is_python_stub() {
+                update_docstring_state(trimmed, &mut in_docstring)
+            } else {
+                false
+            };
+
+            let mut is_type_decl = false;
+            if stub.is_python_stub() {
+                if !in_doc {
+                    if let Some((name, _)) = parse_toplevel_type(line) {
+                        current_class = name;
+                        current_class_lc = name.to_lowercase();
+                        is_type_decl = true;
+                    } else if !line.is_empty() && !line.starts_with([' ', '\t', '#', '@']) {
+                        current_class = "";
+                        current_class_lc.clear();
                     }
                 }
-                Stub::Fusion => {
-                    if let Some(h) = heading(line) {
-                        current_class = h;
-                    }
-                }
+            } else if let Some(h) = heading(line) {
+                current_class = h;
+                current_class_lc = h.to_lowercase();
             }
 
             if let Some(want_class) = class_lower {
-                if !current_class.to_lowercase().contains(want_class) {
+                if !current_class_lc.contains(want_class) {
                     continue;
                 }
             }
 
-            let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
             let lower = trimmed.to_lowercase();
-            let is_def = trimmed.starts_with("def ")
-                || (*stub == Stub::Resolve && parse_toplevel_type_name(line).is_some());
-            let class_lc = current_class.to_lowercase();
+            let is_def = is_type_decl || trimmed.starts_with("def ");
 
             let matched = if is_def && tokens.len() > 1 {
-                def_line_matches(tokens, &lower, &class_lc)
+                def_line_matches(tokens, &lower, &current_class_lc)
             } else {
                 tokens.iter().all(|tok| lower.contains(tok))
             };
@@ -238,22 +452,25 @@ fn search_lines(
                 continue;
             }
 
+            let mut hit = format!("[{label}:{current_class}:{}] {trimmed}", i + 1);
             if is_def {
-                let doc = lines
+                if let Some(doc) = lines
                     .get(i + 1)
                     .map(|l| l.trim())
                     .filter(|l| l.starts_with("\"\"\"") || l.starts_with("'''"))
-                    .unwrap_or("");
-                let snippet = if doc.is_empty() {
-                    format!("[{label}:{current_class}:{}] {trimmed}", i + 1)
-                } else {
-                    format!("[{label}:{current_class}:{}] {trimmed}\n  {doc}", i + 1)
-                };
-                def_hits.push(snippet);
+                {
+                    hit.push_str("\n  ");
+                    hit.push_str(doc);
+                }
+                def_hits.push(hit);
             } else {
-                other_hits.push(format!("[{label}:{current_class}:{}] {trimmed}", i + 1));
+                other_hits.push(hit);
             }
         }
+    }
+
+    if !loaded_any {
+        return Err(NO_STUBS_ERR.into());
     }
 
     let total = def_hits.len() + other_hits.len();
@@ -288,42 +505,17 @@ fn def_line_matches(tokens: &[String], def_line_lower: &str, class_lower: &str) 
             .any(|tok| def_line_lower.contains(tok.as_str()))
 }
 
-#[derive(Clone, Copy)]
-enum TypeDeclKind {
-    Class,
-    FunctionalTypedDict,
-}
-
-struct TopLevelType<'a> {
-    name: &'a str,
-    kind: TypeDeclKind,
-}
-
-fn parse_toplevel_type_name(line: &str) -> Option<TopLevelType<'_>> {
+fn parse_toplevel_type(line: &str) -> Option<(&str, bool)> {
     if line.is_empty() || line.starts_with([' ', '\t']) {
         return None;
     }
     if let Some(rest) = line.strip_prefix("class ") {
         let name = rest.split(['(', ':']).next().unwrap_or(rest).trim();
-        if is_ident(name) {
-            return Some(TopLevelType {
-                name,
-                kind: TypeDeclKind::Class,
-            });
-        }
-        return None;
+        return is_ident(name).then_some((name, false));
     }
-    if let Some((lhs, rhs)) = line.split_once('=') {
-        let name = lhs.trim();
-        let rhs = rhs.trim_start();
-        if is_ident(name) && rhs.starts_with("TypedDict(") {
-            return Some(TopLevelType {
-                name,
-                kind: TypeDeclKind::FunctionalTypedDict,
-            });
-        }
-    }
-    None
+    let (lhs, rhs) = line.split_once('=')?;
+    let name = lhs.trim();
+    (is_ident(name) && rhs.trim_start().starts_with("TypedDict(")).then_some((name, true))
 }
 
 fn is_ident(s: &str) -> bool {
@@ -335,68 +527,64 @@ fn is_ident(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn extract_class_outline(
+fn extract_class_outline_counted(
     text: &str,
     want_class_lower: &str,
     limit: Option<usize>,
-) -> Option<String> {
+) -> Option<(String, usize)> {
     let lines: Vec<&str> = text.lines().collect();
     let (start, is_functional_td) = lines.iter().enumerate().find_map(|(idx, line)| {
-        parse_toplevel_type_name(line).and_then(|ty| {
-            if ty.name.to_lowercase() == want_class_lower {
-                Some((idx, matches!(ty.kind, TypeDeclKind::FunctionalTypedDict)))
-            } else {
-                None
-            }
-        })
+        parse_toplevel_type(line)
+            .filter(|(name, _)| name.to_lowercase() == want_class_lower)
+            .map(|(_, is_td)| (idx, is_td))
     })?;
 
     let mut members = Vec::new();
-    let mut in_docstring: Option<&str> = None;
+    let mut in_docstring: Option<&'static str> = None;
+    let mut pending_decorator: Option<&str> = None;
 
     for line in &lines[start + 1..] {
+        let t = line.trim();
+        if in_docstring.is_some() {
+            update_docstring_state(t, &mut in_docstring);
+            continue;
+        }
         if !line.is_empty() && !line.starts_with([' ', '\t']) {
             break;
         }
-        let t = line.trim();
         if t.is_empty() {
             continue;
         }
-        if let Some(delim) = in_docstring {
-            if t.contains(delim) {
-                in_docstring = None;
-            }
-            continue;
-        }
-        if let Some((delim, rest)) = ["\"\"\"", "'''"]
-            .into_iter()
-            .find_map(|d| t.strip_prefix(d).map(|rest| (d, rest)))
-        {
-            if !rest.contains(delim) {
-                in_docstring = Some(delim);
-            }
+        if update_docstring_state(t, &mut in_docstring) {
             continue;
         }
         if t.starts_with('#') {
             continue;
         }
+        if !is_functional_td && t.starts_with('@') {
+            pending_decorator = Some(t);
+            continue;
+        }
 
-        if is_functional_td {
-            if (t.starts_with('\'') || t.starts_with('"')) && t.contains(':') {
+        let is_quoted = t.starts_with(['\'', '"']);
+        let is_member = if is_functional_td {
+            is_quoted && t.contains(':')
+        } else {
+            t.starts_with("def ") || (!is_quoted && t.contains(':'))
+        };
+        if is_member {
+            if let Some(dec) = pending_decorator.take().filter(|_| t.starts_with("def ")) {
+                members.push(format!("  {dec} {t}"));
+            } else {
                 members.push(format!("  {t}"));
             }
-        } else if t.starts_with("def ")
-            || (!t.starts_with('"') && !t.starts_with('\'') && t.contains(':'))
-        {
-            members.push(format!("  {t}"));
+        } else {
+            pending_decorator = None;
         }
     }
 
     let total = members.len();
-    let shown = match limit {
-        Some(n) => total.min(n),
-        None => total,
-    };
+    let shown = limit.map_or(total, |n| total.min(n));
 
     let mut out = Vec::with_capacity(shown + 2);
     out.push(lines[start].to_string());
@@ -407,13 +595,22 @@ fn extract_class_outline(
             total - shown
         ));
     }
-    Some(out.join("\n"))
+    Some((out.join("\n"), total))
+}
+
+#[cfg(test)]
+fn extract_class_outline(
+    text: &str,
+    want_class_lower: &str,
+    limit: Option<usize>,
+) -> Option<String> {
+    extract_class_outline_counted(text, want_class_lower, limit).map(|(out, _)| out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn run(
         dir: &Path,
@@ -422,17 +619,27 @@ mod tests {
         filter: Option<Stub>,
         limit: Option<usize>,
     ) -> Result<String, String> {
-        search(query, class, filter, limit, &sources_in(Some(dir), filter))
+        search(
+            query,
+            class,
+            filter,
+            limit,
+            &sources_with(Some(dir), None, filter),
+        )
     }
 
     fn make_temp_stub_dir(pyi: &str, fusion_md: Option<&str>) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("serval-api-test-{}-{nanos}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("serval-api-test-{}-{id}", std::process::id()));
+            match fs::create_dir(&dir) {
+                Ok(()) => break dir,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("Cannot create {}: {e}", dir.display()),
+            }
+        };
         fs::write(dir.join("DaVinciResolveScript.pyi"), pyi).unwrap();
         if let Some(md) = fusion_md {
             fs::write(dir.join("FusionTools.md"), md).unwrap();
@@ -467,6 +674,8 @@ class TimelineItem:
         ...
     def ExportFrame(self, offset: int) -> dict:
         ...
+
+class Fusion: ...
 ";
 
     const SAMPLE_FUSION: &str = "\
@@ -474,6 +683,44 @@ class TimelineItem:
 - **Glow**: adds glow
 ## Color
 - **Color Corrector**: adjusts color
+";
+
+    const SAMPLE_FUSION_API: &str = "\
+class Composition(Object):
+\t@property
+\tdef ActiveTool(self) -> Tool:
+\t\t\"\"\"Currently active tool\"\"\"
+\t\t...
+\t@property
+\tdef AutoPos(self) -> bool: ...
+\t@AutoPos.setter
+\tdef AutoPos(self, value: bool) -> None: ...
+\tdef AddTool(self, id: str) -> Tool:
+\t\t\"\"\"Adds a tool\"\"\"
+\t\t...
+
+class Fusion(Object):
+\t@property
+\tdef Build(self) -> float:
+\t\t\"\"\"The build number of Fusion.
+\"\"\"
+\t\t...
+\tdef GetCurrentComp(self) -> Composition:
+\t\t\"\"\"Returns current comp\"\"\"
+\t\t...
+
+class Operator(Object):
+\tdef SetInput(self, id: str, value: Any, time: float) -> bool:
+\t\t\"\"\"Sets an input value\"\"\"
+\t\t...
+";
+
+    const SAMPLE_UI_API: &str = "\
+class UIManager:
+\tdef FindWindow(self, id: str = ...) -> UIWidget | None:
+\t\t\"\"\"Finds the first window matching an ID\"\"\"
+\t\t...
+\tdef GetEvent(self, wait: bool = ...) -> dict | None: ...
 ";
 
     #[test]
@@ -510,10 +757,46 @@ class TimelineItem:
     }
 
     #[test]
+    fn outline_handles_tabs_properties_and_unindented_docstring_close() {
+        let comp = extract_class_outline(SAMPLE_FUSION_API, "composition", None).unwrap();
+        assert!(
+            comp.contains("@property def ActiveTool(self) -> Tool:"),
+            "{comp}"
+        );
+        assert!(
+            comp.contains("@AutoPos.setter def AutoPos(self, value: bool) -> None: ..."),
+            "{comp}"
+        );
+        assert!(
+            comp.contains("def AddTool(self, id: str) -> Tool:"),
+            "{comp}"
+        );
+        assert!(
+            !comp.contains("GetCurrentComp"),
+            "bleed into Fusion: {comp}"
+        );
+
+        let fusion = extract_class_outline(SAMPLE_FUSION_API, "fusion", None).unwrap();
+        assert!(
+            fusion.contains("@property def Build(self) -> float:"),
+            "{fusion}"
+        );
+        assert!(
+            fusion.contains("def GetCurrentComp(self) -> Composition:"),
+            "unindented docstring end cut off class Fusion: {fusion}"
+        );
+    }
+
+    #[test]
     fn search_validates_stub_and_handles_limit_zero_and_fusion() {
         let dir = make_temp_stub_dir(SAMPLE_PYI, Some(SAMPLE_FUSION));
 
-        assert!(Stub::parse_filter("bogus").is_err());
+        assert_eq!(Stub::parse_filter("resolve"), Ok(Some(Stub::Resolve)));
+        assert_eq!(Stub::parse_filter("fusion"), Ok(Some(Stub::Fusion)));
+        assert_eq!(Stub::parse_filter("ui"), Ok(Some(Stub::Ui)));
+        assert_eq!(Stub::parse_filter("all"), Ok(None));
+        let err = Stub::parse_filter("bogus").unwrap_err();
+        assert!(err.contains("resolve|fusion|ui|all"), "{err}");
 
         let lim0 = run(&dir, "GetStart", None, Some(Stub::Resolve), Some(0)).unwrap();
         assert!(!lim0.contains("No matches"), "limit 0 lied: {lim0}");
@@ -530,6 +813,70 @@ class TimelineItem:
         assert!(classes_list.contains("CDL"), "{classes_list}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_discovers_fusion_api_and_ui_from_dir_and_zip() {
+        let dir = make_temp_stub_dir(SAMPLE_PYI, Some(SAMPLE_FUSION));
+        fs::write(dir.join("fusion_api.pyi"), SAMPLE_FUSION_API).unwrap();
+        fs::write(dir.join("ui_api.pyi"), SAMPLE_UI_API).unwrap();
+
+        let set_input = run(&dir, "SetInput", None, Some(Stub::Fusion), None).unwrap();
+        assert!(set_input.contains("[fusion-api:Operator:"), "{set_input}");
+        assert!(set_input.contains("def SetInput"), "{set_input}");
+
+        let glow = run(&dir, "Glow", None, Some(Stub::Fusion), None).unwrap();
+        assert!(glow.contains("[fusion:Blur:"), "{glow}");
+
+        let ui_hit = run(&dir, "FindWindow", None, Some(Stub::Ui), None).unwrap();
+        assert!(ui_hit.contains("[ui:UIManager:"), "{ui_hit}");
+        let ui_miss = run(&dir, "SetInput", None, Some(Stub::Ui), None).unwrap();
+        assert!(ui_miss.contains("No matches"), "{ui_miss}");
+
+        let comp = run(&dir, "", Some("Composition"), None, None).unwrap();
+        assert!(comp.starts_with("[fusion-api] class outline:"), "{comp}");
+        assert!(comp.contains("def AddTool"), "{comp}");
+
+        let ui_cls = run(&dir, "", Some("UIManager"), None, None).unwrap();
+        assert!(ui_cls.starts_with("[ui] class outline:"), "{ui_cls}");
+        assert!(ui_cls.contains("def FindWindow"), "{ui_cls}");
+
+        let fusion_cls = run(&dir, "", Some("Fusion"), None, None).unwrap();
+        assert!(
+            fusion_cls.starts_with("[fusion-api] class outline:"),
+            "{fusion_cls}"
+        );
+        assert!(fusion_cls.contains("def GetCurrentComp"), "{fusion_cls}");
+
+        let cur_comp = run(
+            &dir,
+            "GetCurrentComp",
+            Some("Fusion"),
+            Some(Stub::Fusion),
+            None,
+        )
+        .unwrap();
+        assert!(cur_comp.contains("[fusion-api:Fusion:"), "{cur_comp}");
+
+        let zip_dir = make_temp_stub_dir(SAMPLE_PYI, None);
+        let zip_path = zip_dir.join("ResolveMCP");
+        let zip_bytes = zip_read::test_stored_zip(&[
+            ("resources/api/fusion_api.pyi", SAMPLE_FUSION_API.as_bytes()),
+            ("resources/api/ui_api.pyi", SAMPLE_UI_API.as_bytes()),
+        ]);
+        fs::write(&zip_path, zip_bytes).unwrap();
+
+        let sources = sources_with(Some(&zip_dir), Some(&zip_path), None);
+        let from_zip = search("FindWindow", None, None, None, &sources).unwrap();
+        assert!(from_zip.contains("[ui:UIManager:"), "{from_zip}");
+        let from_zip_cls = search("", Some("Composition"), None, None, &sources).unwrap();
+        assert!(
+            from_zip_cls.starts_with("[fusion-api] class outline:"),
+            "{from_zip_cls}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&zip_dir);
     }
 
     #[test]

@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import tempfile
+from unittest.mock import patch
 
 from serval_harness import ROOT, Serval
 
@@ -57,17 +58,15 @@ def test_daemon_stdlib_only():
 
 def test_wedged_and_stale_handles():
     with Serval("mock_wedged.py", SERVAL_AUDIT_LOG="off") as s:
-        res = s.call("status")
-        assert res["ok"] is False and res["errorDetail"]["code"] == "INSTANCE_STUCK", res
+        s.err("INSTANCE_STUCK", "status")
 
     with Serval("mock_stale.py", SERVAL_AUDIT_LOG="off") as s:
-        assert s.call("status")["ok"] is True
+        s.data("status")
         s.exec("resolve.stale = True; result = True")
-        st = s.call("status")
-        assert st["ok"] is True and st["data"]["library"]["ProjectLibraryName"] == "FreshLib", st
+        st = s.data("status")
+        assert st["library"]["ProjectLibraryName"] == "FreshLib", st
         s.exec("resolve.stale = True; result = True")
-        res = s.do([{"op": "save_project"}])
-        assert res["ok"] is False and res["errorDetail"]["code"] == "CONNECTION_LOST", res
+        s.do_err("CONNECTION_LOST", [{"op": "save_project"}])
 
 
 def test_missing_param_fix_is_uniform():
@@ -103,28 +102,23 @@ def test_track_enumeration_errors_surface_as_connection_lost():
             "cls.GetItemListInTrack = dead\n"
             "result = True"
         )
-        res = s.do([
+        res = s.do_err("CONNECTION_LOST", [
             {"op": "set_timecode", "tc": "01:00:01:00"},
             {"op": "set_clip_color", "target": "V1:0", "color": "Blue"},
         ])
-        assert res["ok"] is False and res["errorDetail"]["code"] == "CONNECTION_LOST", res
         assert res["errorDetail"]["retryable"] is False and res["errorDetail"]["details"]["failedOpIndex"] == 1, res
 
-        res = s.do([{"op": "set_clip_color", "target": "all", "color": "Blue"}])
-        assert res["ok"] is False and res["errorDetail"]["code"] == "CONNECTION_LOST", res
+        res = s.do_err("CONNECTION_LOST", [{"op": "set_clip_color", "target": "all", "color": "Blue"}])
         assert res["errorDetail"]["details"]["failedOpIndex"] == 0, res
 
-        res = s.do([{"op": "add_take_conform", "mappings": [{"target": "V1:0", "newMediaName": "A001_RAW.MOV"}]}])
-        assert res["ok"] is False and res["errorDetail"]["code"] == "CONNECTION_LOST", res
+        s.do_err("CONNECTION_LOST", [{"op": "add_take_conform", "mappings": [{"target": "V1:0", "newMediaName": "A001_RAW.MOV"}]}])
 
         before = s.exec("result = type(project.GetCurrentTimeline()).enum_calls")
-        res = s.call("inspect")
-        assert res["ok"] is False and res["errorDetail"]["code"] == "CONNECTION_LOST", res
+        s.err("CONNECTION_LOST", "inspect")
         assert s.exec("result = type(project.GetCurrentTimeline()).enum_calls") == before + 2
 
         s.exec("def gone(self, *a):\n    raise RuntimeError('remote handle gone')\ntype(resolve).OpenPage = gone\nresult = True")
-        res = s.do([{"op": "set_timecode", "tc": "01:00:02:00", "requirePage": "color"}])
-        assert res["ok"] is False and res["errorDetail"]["code"] == "CONNECTION_LOST", res
+        res = s.do_err("CONNECTION_LOST", [{"op": "set_timecode", "tc": "01:00:02:00", "requirePage": "color"}])
         assert res["errorDetail"]["details"]["failedOpIndex"] == 0, res
 
 
@@ -142,7 +136,7 @@ def test_malformed_track_selectors_are_invalid_params():
             ], "--continue-on-error")
             assert res["ok"] and res["data"]["failed"] == 1 and res["data"]["executed"] == 2, (target, res)
             assert res["data"]["results"][0]["errorDetail"]["code"] == "INVALID_PARAMS", (target, res)
-        ok = s.op({"op": "set_clip_color", "target": {"trackType": "video", "trackIndex": "1"}, "color": "Blue"})
+        ok = s.op({"op": "set_clip_color", "target": {"trackType": "video", "trackIndex": "1"}, "color": "Blue"}, expect_ok=False)
         assert ok["applied"] >= 1, ok
 
 
@@ -162,8 +156,8 @@ def test_exec_base_exceptions_and_streams():
         assert s.exec("result = timeline.GetItemListInTrack('video', 1)[0].GetClipColor()") == "Orange"
 
         assert s.exec("import sys\nresult = [sys.stdout.tell(), sys.stdout.readable()]") == [0, True]
-        res = s.call("exec", "--code", "import sys\nprint('before')\nsys.stdout.close()\nprint('after')\nresult = 1")
-        assert res["ok"] and res["data"]["output"] == "before\nafter\n", res
+        out = s.data("exec", "--code", "import sys\nprint('before')\nsys.stdout.close()\nprint('after')\nresult = 1")
+        assert out["output"] == "before\nafter\n", out
         assert s.exec("import sys\nresult = sys.stdout.closed") is False
 
     with Serval("mock_baseexc.py", SERVAL_HANDSHAKE_TIMEOUT="2") as s:
@@ -184,41 +178,37 @@ def test_snapshot_and_audit_integrity():
         assert any(n.startswith("Secondary Cut_serval_snap_") for n in snaps), snaps
         assert any(n.startswith("Main Cut_serval_snap_") for n in snaps), snaps
 
-        res = s.do([
+        res = s.do_err("CONNECTION_LOST", [
             {"op": "set_timeline", "name": "Main Cut"},
             {"op": "set_clip_color", "target": "V1:0", "color": "Orange"},
             {"op": "exec", "code": "def drop(r=resolve):\n    del r.GetProjectManager\nresolve.GetProjectManager = drop\nresult = 'drop'"},
             {"op": "set_clip_color", "target": "V1:2", "color": "Red"},
         ])
-        assert res["ok"] is False and res["errorDetail"]["code"] == "CONNECTION_LOST", res
         det = res["errorDetail"]["details"]
         assert det["failedOpIndex"] == 3 and len(det["partialResults"]) == 3, det
         last = s.audited_batches()[-1]
         assert last["aborted"] == "CONNECTION_LOST" and last["executed"] == 3, last
         assert last["ops"][:3] == ["set_timeline", "set_clip_color", "exec"], last
 
-        res = s.do([
+        res = s.do_err("TIMEOUT", [
             {"op": "set_timecode", "tc": "03:00:00:00"},
             {"op": "exec", "timeout": 0.5, "code": "import time; time.sleep(3)"},
         ])
-        assert res["ok"] is False and res["errorDetail"]["code"] == "TIMEOUT", res
         assert res["errorDetail"]["retryable"] is False and "inspect" in res["errorDetail"]["fix"], res
         assert res["errorDetail"]["details"]["failedOpIndex"] == 1, res
         last = s.audited_batches()[-1]
         assert last["aborted"] == "TIMEOUT" and last["executed"] == 1, last
 
-        res = s.call("exec", "--timeout", "1", "--code", "import time; time.sleep(3)")
-        assert res["ok"] is False and res["errorDetail"]["code"] == "TIMEOUT" and res["errorDetail"]["retryable"] is False, res
+        res = s.err("TIMEOUT", "exec", "--timeout", "1", "--code", "import time; time.sleep(3)")
+        assert res["errorDetail"]["retryable"] is False, res
 
     with Serval() as s:
-        blocker = s.path("not_a_dir")
-        with open(blocker, "w") as fh:
-            fh.write("x")
+        blocker = s.write("not_a_dir", "x")
         s.env["SERVAL_AUDIT_LOG"] = os.path.join(blocker, "audit.jsonl")
         res = s.do([{"op": "set_clip_color", "target": "V1:0", "color": "Blue"}])
         assert res["ok"] and res["data"].get("auditError"), res
-        res = s.call("exec", "--code", "result = 1")
-        assert res["ok"] and res["data"].get("auditError"), res
+        ex = s.data("exec", "--code", "result = 1")
+        assert ex.get("auditError"), ex
 
     with Serval() as s:
         res = s.do([
@@ -238,8 +228,7 @@ def test_snapshot_and_audit_integrity():
 
     with Serval() as s:
         s.exec("type(project).SetCurrentTimeline = lambda self, tl: False")
-        res = s.do([{"op": "set_clip_color", "target": "V1:0", "color": "Blue"}], "--snapshot")
-        assert res["ok"] is False and res["errorDetail"]["code"] == "TIMELINE_SWITCH_FAILED", res
+        s.do_err("TIMELINE_SWITCH_FAILED", [{"op": "set_clip_color", "target": "V1:0", "color": "Blue"}], "--snapshot")
         last = s.audited_batches()[-1]
         assert last["aborted"] == "TIMELINE_SWITCH_FAILED" and last["executed"] == 0, last
         assert last["snapshot"].startswith("Main Cut_serval_snap_"), last
@@ -251,8 +240,7 @@ def test_audit_rotation():
     with Serval() as s:
         audit_path = s.env["SERVAL_AUDIT_LOG"]
         for tag in ("FIRST", "SECOND"):
-            with open(audit_path, "w") as fh:
-                fh.write(tag + "\n" + "x" * audit_log.AUDIT_ROTATE_BYTES + "\n")
+            s.write("audit.jsonl", tag + "\n" + "x" * audit_log.AUDIT_ROTATE_BYTES + "\n")
             s.op({"op": "set_clip_color", "target": "V1:0", "color": "Blue"})
         with open(audit_path + ".1") as fh:
             assert fh.read(6) == "SECOND"
@@ -282,10 +270,7 @@ def test_audit_rotation():
                     out[n] = fh.readline().strip()
             return out
 
-        old_env = os.environ.get("SERVAL_AUDIT_LOG")
-        os.environ["SERVAL_AUDIT_LOG"] = rot_path
-        os.replace = flaky_replace
-        try:
+        with patch.dict(os.environ, {"SERVAL_AUDIT_LOG": rot_path}), patch("os.replace", side_effect=flaky_replace):
             for i in range(3):
                 err = audit_log.append_audit_log({"cmd": "do", "i": i})
                 assert err and "in use" in err, err
@@ -299,9 +284,110 @@ def test_audit_rotation():
             assert audit_log.append_audit_log({"cmd": "do", "i": 4}) is None
             st = archive_state()
             assert st[1].startswith("LIVE") and [st[n] for n in range(2, 6)] == ["ARCHIVE1", "ARCHIVE2", "ARCHIVE3", "ARCHIVE4"], st
-        finally:
-            os.replace = real_replace
-            if old_env is None:
-                os.environ.pop("SERVAL_AUDIT_LOG", None)
-            else:
-                os.environ["SERVAL_AUDIT_LOG"] = old_env
+
+
+def test_inspect_edit_tracks_and_range():
+    with Serval() as s:
+        s.do([
+            {"op": "add_marker", "target": "V1:0", "frame": 12, "color": "Red", "name": "Sync"},
+            {"op": "set_fades", "target": "V1:0", "fadeIn": 6},
+        ])
+        s.exec("timeline.GetItemListInTrack('video', 1)[0]._flags = ['Blue']")
+        tl = s.data("inspect", "--edit", "--tracks", "v1,A1", "--range", "86500..01:00:05:00")["timeline"]
+        assert [d["track"] for d in tl["trackDetails"]["video"]] == ["V1"] and tl["trackDetails"]["audio"][0]["track"] == "A1"
+        assert tl["tracks"] == {"video": 3, "audio": 1, "subtitle": 0} and tl["totalClips"] == 7
+        assert [c["id"] for c in tl["clips"]] == ["v1-0", "tr-0", "v1-1", "a1-0"], [c["id"] for c in tl["clips"]]
+        v10, tr, v11, a10 = tl["clips"]
+        assert v10["src"] == [24, 144] and v10["fadeIn"] == 6 and v10["flags"] == ["Blue"], v10
+        assert v10["markers"] == [{"frame": 12, "color": "Red", "name": "Sync", "duration": 1}], v10
+        assert "speed" not in v10 and "fadeOut" not in v10
+        assert "src" not in tr and v11["speed"] == 150.0 and "markers" not in v11 and "flags" not in v11, (tr, v11)
+        assert set(a10) - set(v10) == set() and "speed" not in a10
+
+        plain = s.data("inspect", "--range", "..86519")["timeline"]["clips"]
+        assert {c["id"] for c in plain} == {"v1-0", "tr-0", "v2-0", "v3-50p", "a1-0"} and "src" not in plain[0], plain
+
+        for args, code in (
+            (("--tracks", "V9"), "TARGET_NOT_FOUND"),
+            (("--tracks", "X1"), "INVALID_PARAMS"),
+            (("--range", "86520"), "INVALID_PARAMS"),
+            (("--range", "86600..86500"), "INVALID_PARAMS"),
+        ):
+            s.err(code, "inspect", *args)
+
+
+def test_inspect_include_transcript_and_get_transcription():
+    with Serval() as s:
+        s.exec("""
+def whole_only(self, k=None):
+    if k is not None:
+        raise RuntimeError('single-key GetClipProperty is forbidden')
+    return dict(self._props)
+type(mp.GetRootFolder().GetClipList()[0]).GetClipProperty = whole_only
+""")
+        tl = s.data("inspect", "--include-transcript", "--all-clips")["timeline"]
+        by_id = {c["id"]: c for c in tl["clips"]}
+        assert "src" not in by_id["v1-0"], by_id["v1-0"]
+        assert by_id["v1-0"]["transcript"] == [
+            [86412, "Hello world", "Speaker 1"],
+            [86472, "Second line"],
+        ], by_id["v1-0"]
+        assert by_id["a1-0"]["transcript"] == [
+            [86400, "Before Hello world", "Speaker 1"],
+            [86486, "Second line"],
+        ], by_id["a1-0"]
+        for no_tr_id in ("tr-0", "v1-gen", "v2-0", "v1-1"):
+            assert "transcript" not in by_id[no_tr_id], (no_tr_id, by_id[no_tr_id])
+        assert s.exec("result = len(project._mpis['proxy'].transcription_calls)") == 1
+
+        ranged = s.data("inspect", "--transcript", "--tracks", "V1", "--range", "86420..86460")["timeline"]["clips"]
+        assert ranged[0]["transcript"] == [[86412, "Hello world", "Speaker 1"]], ranged[0]
+        windowed = s.data("inspect", "--include-transcript", "--tracks", "V1", "--window", "1")["timeline"]["clips"]
+        assert windowed[0]["transcript"] == [[86424, "world", "Speaker 1"]], windowed[0]
+
+        s.exec("""
+raw = project._mpis['raw']
+raw._props['FPS'] = '29.97 DF'
+raw._props['Start TC'] = '01:00:00;00'
+raw._transcription = {
+    'language': 'en',
+    'segments': [{
+        'start': '01:01:00;02',
+        'end': '01:01:01;02',
+        'speaker': 'Host',
+        'words': [
+            {'start': '01:01:00;02', 'end': '01:01:00;17', 'text': 'Drop'},
+            {'start': '01:01:00;17', 'end': '01:01:01;02', 'text': 'frame'},
+        ],
+    }],
+}
+frz = timeline.GetItemListInTrack('video', 2)[2]
+frz._src_start = 1780
+frz._src_end = 1880
+""")
+        df_clips = {c["id"]: c for c in s.data("inspect", "--include-transcript", "--tracks", "V2")["timeline"]["clips"]}
+        assert df_clips["v2-frz"]["transcript"] == [[86910, "Drop frame", "Host"]], df_clips["v2-frz"]
+
+        prev = s.op({"op": "get_transcription", "target": "V1:0"}, "--dry-run")
+        assert prev["wouldAffectCount"] == 1 and prev["targets"] == [{"id": "mpi-proxy-0001", "name": "A001_PROXY.mov"}], prev
+        got = s.op({"op": "get_transcription", "target": "V1:0"})
+        assert len(got["items"]) == 1 and got["items"][0]["id"] == "mpi-proxy-0001"
+        assert got["items"][0]["transcription"]["language"] == "en"
+        assert s.exec("result = project._mpis['proxy'].transcription_calls[-1]") is False
+
+        nested = s.op({"op": "get_transcription", "media": ["A001_PROXY.mov"], "useNestedClipTranscription": True})
+        assert nested["items"][0]["name"] == "A001_PROXY.mov"
+        assert s.exec("result = project._mpis['proxy'].transcription_calls[-1]") is True
+
+        for bad_spec in (
+            {"op": "get_transcription", "media": ["A001_PROXY.mov"], "target": "V1:0"},
+            {"op": "get_transcription", "media": ["A001_PROXY.mov"], "useNestedClipTranscription": "true"},
+            {"op": "get_transcription", "media": ["A001_PROXY.mov"], "useNestedClipTranscription": 1},
+        ):
+            for extra in (["--dry-run"], []):
+                s.fails(bad_spec, "INVALID_PARAMS", *extra)
+
+        s.exec("type(project._mpis['proxy']).GetTranscription = None")
+        safe_tl = s.data("inspect", "--include-transcript", "--tracks", "V1")["timeline"]
+        assert "transcript" not in safe_tl["clips"][0]
+        s.fails({"op": "get_transcription", "target": "V1:0"}, "UNSUPPORTED_API")

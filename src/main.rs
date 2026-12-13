@@ -1,3 +1,4 @@
+mod api_docs;
 mod api_search;
 mod audit;
 mod cli;
@@ -7,7 +8,9 @@ mod doctor;
 mod error;
 mod ipc;
 mod json;
+mod launch;
 mod output;
+mod zip_read;
 
 use std::env;
 use std::process::ExitCode;
@@ -35,21 +38,40 @@ USAGE:
 COMMANDS:
   status                                  Check Resolve connection, version, page, project, timeline
   doctor [--no-probe]                     Diagnose Resolve paths, scripting prefs, daemon, and live connectivity
-  inspect [--window SEC] [--max-clips N] [--all-clips] [--rich] [--media] [--markers] [--render] [--all] [--timeline NAME]
-                                          One-shot compact workspace snapshot (includes per-track metadata)
+  launch [--timeout SEC]                  Start Resolve if it is not running, then wait until the daemon connects (default 60 s)
+  inspect [--window SEC] [--max-clips N] [--all-clips] [--rich] [--edit] [--include-transcript]
+          [--tracks V1,A2] [--range A..B] [--media] [--markers] [--render] [--all] [--timeline NAME]
+                                          One-shot compact workspace snapshot (includes per-track metadata);
+                                          --edit adds source range, speed, fades, clip markers and flags;
+                                          --include-transcript adds clip-mapped spoken words and speakers;
+                                          --range takes frames or timecodes and keeps overlapping clips
   audit [--timeline NAME | --history [N]] Read-only conform health check, or tail local JSONL write audit log
   do [--ops JSON | --file PATH | --stdin] [--dry-run] [--snapshot] [--continue-on-error]
                                           Execute (or dry-run preview) a batch of Resolve 21.2 ops in one turn
   frame --out PATH [--offset N | --tc TC] [--max-dim N] [--quality 1-100] [--roi x,y,w,h] [--target SEL] [--timeline NAME]
+        [--source timeline|item|clip|photo] [--clip NAME|ID]
                                           Export frame via Resolve 21.2 native ExportFrame (any page)
-  thumbs --out PATH --frames 0,24,48 [--max-dim N] [--quality 1-100] [--timeline NAME]
+  thumbs --out PATH [--frames 0,24,48 | --count N [--start F|TC] [--end F|TC]] [--max-dim N] [--quality 1-100]
+         [--target SEL] [--source timeline|item|clip|photo] [--clip NAME|ID] [--timeline NAME]
                                           Export labelled thumbnail sheet via native ExportThumbnails
+  grade [--target SEL] [--source item|timeline|photo] [--layer N] [--tc TC] [--track N] [--timeline NAME]
+                                          Read a node graph (tools, labels, LUTs, CDL) and color management
+  luts [--kind lut|dctl|all | --read PATH]
+                                          List LUT/DCTL files under Resolve's LUT folder, or read a DCTL source file
+  extras                                  List Extras packages (AI models) and their install status
   diff --a TL1 [--b TL2] --frames 0,24,48 [--max-dim N] [--quality 1-100] [--out-dir DIR]
                                           Compare two timelines frame-by-frame (ExportFrame + PSNR, restores active timeline)
+  fusion [--target SEL] [--comp NAME|N] [--timeline NAME]
+                                          Read Fusion comps (tools, non-default inputs, links, keyframes) on timeline items
+  jobs                                    Status of Resolve async jobs (scene cuts, subtitles, transcription,
+                                          quick export, smart reframe, slate analysis, clone, render queue)
   exec [--code PY | --file PATH | --stdin] [--timeout SEC]
                                           Run arbitrary Python in resident ResolvePython (zero cold start)
-  api [QUERY] [--class NAME] [--stub resolve|fusion|all] [--limit N]
+  api [QUERY] [--class NAME] [--stub resolve|fusion|ui|all] [--limit N]
                                           Pure-Rust local search over Resolve 21.2 API stubs (~4–5 ms)
+  api --doc readme|dctl|fusion-ref [--section HEADING]
+                                          Heading outline of a Developer doc, or one section of it
+  api --changelog [--since VERSION]       Scripting API changelog sections, newest first
   daemon <status|start|stop|restart|log>  Manage resident background daemon
 
 ENV:
@@ -58,7 +80,8 @@ ENV:
   SERVAL_LOG          Daemon log file path (default: /tmp/serval-<uid>.log)
   SERVAL_PYTHON       Python interpreter for daemon (default: ResolvePython)
   SERVAL_DAEMON       Override path to daemon/serval_daemon.py
-  SERVAL_API_DIR      Override directory containing DaVinciResolveScript.pyi / FusionTools.md
+  SERVAL_API_DIR      Override directory containing DaVinciResolveScript.pyi, FusionTools.md and the --doc/--changelog files
+  SERVAL_LUT_DIR      Override Resolve's LUT folder used by luts and the LUT file ops
   SERVAL_AUDIT_LOG    JSONL write audit log path (default: ~/.local/state/serval/audit.jsonl; 'off' to disable)
   RESOLVE_SCRIPT_LIB  Override path to fusionscript.so"
     );

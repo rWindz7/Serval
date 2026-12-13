@@ -9,18 +9,17 @@ from serval_harness import Serval
 
 def test_status_and_conform_audit():
     with Serval() as s:
-        st = s.call("status")
-        assert st["ok"] and st["data"]["version"] == "21.2.1.0001"
-        assert st["data"]["library"]["ProjectLibraryName"] == "Studio_Shared_Lib"
+        st = s.data("status")
+        assert st["version"] == "21.2.1.0001"
+        assert st["library"]["ProjectLibraryName"] == "Studio_Shared_Lib"
 
-        au = s.call("audit")
-        assert au["ok"]
-        summary = au["data"]["summary"]
-        assert summary["offline"] == 2, f"Expected 2 offline, got {au['data']['offline']}"
-        assert summary["retimed"] == 3, f"Expected 3 retimed (150%, 0%, -50%), got {au['data']['retimed']}"
+        au = s.data("audit")
+        summary = au["summary"]
+        assert summary["offline"] == 2, f"Expected 2 offline, got {au['offline']}"
+        assert summary["retimed"] == 3, f"Expected 3 retimed (150%, 0%, -50%), got {au['retimed']}"
         assert summary["reversed"] == 1
         assert summary["compounds"] == 2
-        assert au["data"]["transitions"] == 1, f"Generator must not be counted as transition: {au['data']['transitions']}"
+        assert au["transitions"] == 1, f"Generator must not be counted as transition: {au['transitions']}"
 
 
 def test_dry_run_guardrails():
@@ -105,9 +104,7 @@ result = {'linked': [x.GetUniqueId() for x in v10.GetLinkedItems()], 'color': v1
 
 def test_replace_clip_safe():
     with Serval() as s:
-        new_rev = s.path("A002_REV_UPSCALED.mov")
-        with open(new_rev, "wb") as fh:
-            fh.write(b"upscaled")
+        new_rev = s.write("A002_REV_UPSCALED.mov", b"upscaled")
         s.fails({
             "op": "replace_clip_safe",
             "checkFfprobe": False,
@@ -230,9 +227,7 @@ def test_bins_render_and_timeline_roundtrip():
         assert rj["MarkIn"] == 0 and rj["MarkOut"] == 119 and rj["FormatWidth"] == 3840
         assert rj["RenderAtSourceResolution"] is True and rj["DisableSizingAndBlankingOutput"] is True and rj["FlatPass"] == 1
 
-        imp_file = s.path("extra_clip.mov")
-        with open(imp_file, "wb") as fh:
-            fh.write(b"clip")
+        imp_file = s.write("extra_clip.mov", b"clip")
         r21 = s.do([
             {"op": "trim", "target": "V2:0", "start": 86850, "end": 86950},
             {"op": "rename_bin", "folderPath": "Master/RAW/Day1", "name": "Day1_Renamed"},
@@ -305,9 +300,7 @@ def test_workflow_failed_skipped_types():
         _assert_report_types(s.op(append, "--dry-run"), failed=None, skipped=1)
         _assert_report_types(s.op(append), failed=None, skipped=1)
 
-        new_rev = s.path("A002_REV_NEW.mov")
-        with open(new_rev, "wb") as fh:
-            fh.write(b"new")
+        new_rev = s.write("A002_REV_NEW.mov", b"new")
         s.exec("mpi = [c for c in mp.GetRootFolder().GetClipList() if c.GetName() == 'A002_REV.mov'][0]\nmpi.ReplaceClipPreserveSubClip = lambda p: False")
         rep = s.op({"op": "replace_clip_safe", "checkFfprobe": False, "replacements": [{"mediaName": "A002_REV.mov", "newPath": new_rev}]})
         _assert_report_types(rep, failed=1, skipped=None)
@@ -321,11 +314,11 @@ def test_workflow_failed_skipped_types():
         fin = s.op({"op": "finalize_takes"})
         _assert_report_types(fin, failed=0, skipped=None)
 
-        col = s.op({"op": "set_clip_color", "mapping": {"tr-0": "Blue", "v1-0": "Blue"}})
+        col = s.op({"op": "set_clip_color", "mapping": {"tr-0": "Blue", "v1-0": "Blue"}}, expect_ok=False)
         _assert_report_types(col, failed=1, skipped=None)
         assert col["failed"][0]["id"] == "tr-0", col
 
-        trk = s.op({"op": "set_track_name", "trackType": "video", "trackIndex": 99, "name": "X"})
+        trk = s.op({"op": "set_track_name", "trackType": "video", "trackIndex": 99, "name": "X"}, expect_ok=False)
         _assert_report_types(trk, failed=1, skipped=None)
         ok_trk = s.op({"op": "set_track_name", "trackType": "video", "trackIndex": 1, "name": "X"})
         _assert_report_types(ok_trk, failed=0, skipped=None)
@@ -336,8 +329,9 @@ def test_eager_multi_item_ops():
         eag = s.do([
             {"op": "set_clip_color", "target": {"track": "V1"}, "color": "Orange"},
             {"op": "set_lut", "target": {"track": "V1"}, "nodeIndex": 1, "lutPath": "/tmp/test.cube"},
-        ])
-        assert eag["ok"] and eag["data"]["failed"] == 0, eag
+        ], "--continue-on-error")
+        assert eag["ok"] and eag["data"]["failed"] == 2, eag
+        assert eag["data"]["results"][0]["ok"] is False and eag["data"]["results"][1]["ok"] is False, eag
         col_r = eag["data"]["results"][0]["result"]
         assert col_r["ok"] is False and col_r["count"] == 4 and col_r["applied"] == 3 and col_r["failedCount"] == 1 and col_r["skippedGenerators"] == 1, col_r
         lut_r = eag["data"]["results"][1]["result"]
@@ -367,19 +361,19 @@ def test_color_space_doctor_page_guard_and_audit_log():
         })
         assert cs["updated"] == 1 and cs["mismatches"] == 1
 
-        doc = s.call("doctor")
-        assert doc["ok"] and doc["data"]["liveProbe"]["ok"] is True
-        assert doc["data"]["socket"]["mode"] == ("tcp-token" if sys.platform == "win32" else "0600")
+        doc = s.data("doctor")
+        assert doc["liveProbe"]["ok"] is True
+        assert doc["socket"]["mode"] == ("tcp-token" if sys.platform == "win32" else "0600")
 
-        pg = s.call("do", "--stdin", stdin=json.dumps([
+        pg = s.data("do", "--stdin", stdin=json.dumps([
             {"op": "open_page", "page": "edit"},
             {"op": "apply_auto_color", "target": "V1:0"},
             {"op": "set_cdl", "target": "V1:0", "NodeIndex": 2, "cdl": {"slope": "1.02 1.0 1.0", "saturation": "1.05"}},
             {"op": "set_fades", "target": "V1:0", "fade_in": 6, "fade_out": 8},
         ], indent=2))
-        assert pg["ok"] and pg["data"]["failed"] == 0, pg
-        assert pg["data"]["results"][1]["result"]["pageGuarded"] == "color"
-        repaired = pg["data"]["results"][2]["result"]["repairedParams"]
+        assert pg["failed"] == 0, pg
+        assert pg["results"][1]["result"]["pageGuarded"] == "color"
+        repaired = pg["results"][2]["result"]["repairedParams"]
         assert "NodeIndex->node" in repaired and "cdl.slope->cdl.Slope" in repaired and "cdl.Saturation->float" in repaired
         vc = s.exec("""
 v10 = timeline.GetItemListInTrack('video', 1)[0]
@@ -394,5 +388,179 @@ result = {'cdl': v10._cdl, 'fades': v10.GetFades(), 'page': resolve.GetCurrentPa
         assert os.path.isfile(s.env["SERVAL_AUDIT_LOG"])
         if sys.platform != "win32":
             assert (os.stat(s.env["SERVAL_AUDIT_LOG"]).st_mode & 0o777) == 0o600
-        hist = s.call("audit", "--history", "5")
-        assert hist["ok"] and 1 <= hist["data"]["count"] <= 5
+        hist = s.data("audit", "--history", "5")
+        assert 1 <= hist["count"] <= 5
+
+
+def test_missing_resolve_method_reports_unsupported_api():
+    with Serval() as s:
+        ins = s.fails({"op": "insert_title", "name": "Text+"}, "UNSUPPORTED_API")
+        assert ins["errorDetail"]["details"] == {"class": "MockTimeline", "method": "InsertTitleIntoTimeline"}, ins
+        assert "serval api InsertTitleIntoTimeline" in ins["errorDetail"]["fix"], ins
+
+        s.exec("type(timeline.GetItemListInTrack('video', 1)[0]).SetSpeed = None")
+        spd = s.fails({"op": "set_speed", "target": "V1:0", "percentage": 50}, "UNSUPPORTED_API")
+        assert "MockItem.SetSpeed" in spd["error"], spd
+
+        ex = s.err("EXEC_ERROR", "exec", "--code", "getattr(timeline, 'GetTrackCont', None)('video')")
+        assert "serval api" in ex["errorDetail"]["fix"], ex
+        plain = s.err("EXEC_ERROR", "exec", "--code", "raise ValueError('x')")
+        assert "fix" not in plain["errorDetail"], plain
+
+
+def test_read_paths_use_canonical_getters():
+    with Serval() as s:
+        s.exec("""
+type(timeline).GetSetting = lambda self, k: '30'
+def whole_only(self, k=None):
+    if k is not None:
+        raise RuntimeError('single-key GetClipProperty is deprecated')
+    return dict(self._props)
+type(mp.GetRootFolder().GetClipList()[0]).GetClipProperty = whole_only
+""")
+        data = s.data("inspect", "--rich", "--media", "--all-clips")
+        assert data["timeline"]["fps"] == 24.0, data["timeline"]["fps"]
+        v10 = data["timeline"]["clips"][0]
+        assert v10["mpiType"] == "Video" and v10["opacity"] == 100.0, v10
+        raw = next(c for c in data["mediaPool"][0]["clips"] if c["name"] == "A001_RAW.MOV")
+        assert raw == {"name": "A001_RAW.MOV", "id": "mpi-raw-0002", "type": "Video", "duration": "00:00:10:00", "fps": "24"}, raw
+        assert s.data("audit")["summary"]["offline"] == 2
+
+
+def test_async_jobs_report_status():
+    with Serval() as s:
+        idle = s.data("jobs")
+        assert set(idle) == {"sceneCuts", "subtitles", "transcription", "quickExport", "smartReframe", "slateAnalysis", "clone", "render"}, idle
+        assert idle["sceneCuts"] == {"JobStatus": "Inactive"} and idle["clone"]["JobStatus"] == "Complete" and idle["render"] == {}
+
+        assert s.op({"op": "detect_scene_cuts"}) == {"started": True, "status": {"JobStatus": "Analyzing", "CompletionPercentage": 5}}
+        assert s.op({"op": "create_subtitles"})["status"] == {"JobStatus": "Initializing"}
+
+        dr = s.op({"op": "transcribe", "target": {"ids": ["v1-0", "a1-0", "v1-gen"]}}, "--dry-run")
+        assert dr["wouldAffectCount"] == 1 and dr["targets"] == [{"id": "mpi-proxy-0001", "name": "A001_PROXY.mov"}], dr
+        tr = s.op({"op": "transcribe", "media": ["A001_RAW.MOV", {"mediaId": "mpi-rev-0003"}], "speakerDetection": True})
+        assert tr["count"] == 2 and tr["applied"] == 2 and tr["status"]["JobStatus"] == "Analyzing", tr
+        cl = s.op({"op": "clear_transcription", "media": [{"mediaName": "A001_RAW.MOV"}]})
+        assert cl["applied"] == 1 and cl["failedCount"] == 0, cl
+        calls = s.exec("result = [c.transcribe_calls for c in mp.GetRootFolder().GetClipList() if c.GetName() in ('A001_RAW.MOV', 'A002_REV.mov')]")
+        assert calls == [[["transcribe", True], ["clear"]], [["transcribe", True]]], calls
+        s.fails({"op": "transcribe", "media": ["A001_RAW.MOV"], "target": "V1:0"}, "INVALID_PARAMS", "--dry-run")
+        gen = s.fails({"op": "transcribe", "target": {"ids": ["v1-gen"]}}, "TARGET_NOT_FOUND", "--dry-run")
+        assert "no media pool clips" in gen["error"], gen
+
+        bad = s.fails({"op": "quick_export", "preset": "H264"}, "INVALID_PARAMS", "--dry-run")
+        assert bad["errorDetail"]["details"]["presets"] == ["H.264", "H.265", "YouTube 1080p"] and "H.264" in bad["errorDetail"]["fix"], bad
+        qd = s.op({"op": "quick_export", "preset": "H.264", "targetDir": s.tmp, "customName": "cut"}, "--dry-run")
+        assert qd["settings"] == {"TargetDir": s.tmp, "CustomName": "cut"} and qd["timeline"] == "Main Cut", qd
+        assert s.exec("result = len(project.quick_exports)") == 0
+        qe = s.op({"op": "quick_export", "preset": "H.264", "videoQuality": 0})
+        assert qe == {"ok": True, "preset": "H.264", "timeline": "Main Cut", "status": {"JobStatus": "Rendering", "CompletionPercentage": 0}}, qe
+
+        s.op({"op": "add_render_job"})
+        busy = s.data("jobs")
+        assert busy["quickExport"]["JobStatus"] == "Rendering" and busy["transcription"]["JobStatus"] == "Analyzing", busy
+        assert busy["render"] == {"job-001": {"JobStatus": "Ready", "CompletionPercentage": 0}}, busy
+
+        s.exec("type(project).GetSmartReframeStatus = None")
+        assert s.data("jobs")["smartReframe"]["error"]["code"] == "UNSUPPORTED_API"
+
+
+def test_quick_export_and_transcribe_strict_param_types():
+    with Serval() as s:
+        for bad_bool in ("false", "true", 1, 0, None):
+            for extra in (["--dry-run"], []):
+                s.fails({"op": "quick_export", "preset": "YouTube 1080p", "enableUpload": bad_bool}, "INVALID_PARAMS", *extra)
+                s.fails({"op": "transcribe", "media": ["A001_RAW.MOV"], "speakerDetection": bad_bool}, "INVALID_PARAMS", *extra)
+        for bad_spec in (
+            {"op": "quick_export", "preset": "YouTube 1080p", "customName": 123},
+            {"op": "quick_export", "preset": "YouTube 1080p", "videoQuality": True},
+            {"op": "quick_export", "preset": "YouTube 1080p", "videoQuality": "0"},
+            {"op": "quick_export", "preset": "YouTube 1080p", "videoQuality": 1.5},
+            {"op": "quick_export", "preset": "YouTube 1080p", "targetDir": 123},
+        ):
+            for extra in (["--dry-run"], []):
+                s.fails(bad_spec, "INVALID_PARAMS", *extra)
+        assert s.exec("result = project.quick_exports") == []
+
+        default_prev = s.op({"op": "quick_export", "preset": "YouTube 1080p"}, "--dry-run")
+        assert "EnableUpload" not in default_prev["settings"], default_prev
+        s.op({"op": "quick_export", "preset": "YouTube 1080p", "enableUpload": False})
+        assert s.exec("result = project.quick_exports[-1][1]") == {"EnableUpload": False}
+        s.op({"op": "quick_export", "preset": "YouTube 1080p", "enableUpload": True})
+        assert s.exec("result = project.quick_exports[-1][1]") == {"EnableUpload": True}
+
+        s.op({"op": "transcribe", "media": ["A001_RAW.MOV"], "speakerDetection": False})
+        assert s.exec("result = [c.transcribe_calls for c in mp.GetRootFolder().GetClipList() if c.GetName() == 'A001_RAW.MOV'][0]") == [["transcribe", False]]
+
+
+def test_quick_export_preview_tracks_batch_timeline_switches():
+    with Serval() as s:
+        batch = [{"op": "set_timeline", "name": "Secondary Cut"}, {"op": "quick_export", "preset": "H.264"}]
+        dry = s.do(batch, "--dry-run")["data"]["results"][1]["result"]
+        assert dry["timeline"] == "Secondary Cut" and "timelineDependsOnEarlierOp" not in dry, dry
+        live = s.do(batch)["data"]["results"][1]["result"]
+        assert live["timeline"] == "Secondary Cut", live
+
+        for switch_op, expected in (
+            ({"op": "create_timeline", "name": "New Cut"}, "New Cut"),
+            ({"op": "duplicate_timeline", "name": "Dup Cut"}, "Dup Cut"),
+            ({"op": "import_timeline", "path": s.path("in.otio"), "timelineName": "Imp Cut"}, "Imp Cut"),
+            ({"op": "import_timeline", "path": s.path("in.otio"), "options": {"timelineName": "Opt Cut"}}, "Opt Cut"),
+        ):
+            r1 = s.do([switch_op, {"op": "quick_export", "preset": "H.264"}], "--dry-run")["data"]["results"][1]["result"]
+            assert r1["timeline"] == expected and "timelineDependsOnEarlierOp" not in r1, (switch_op, r1)
+
+        for uncertain_op in (
+            {"op": "exec", "code": "result = 1"},
+            {"op": "import_timeline", "path": s.path("in.otio")},
+        ):
+            r1 = s.do([uncertain_op, {"op": "quick_export", "preset": "H.264"}], "--dry-run")["data"]["results"][1]["result"]
+            assert r1["timeline"] is None and r1["timelineDependsOnEarlierOp"] is True, (uncertain_op, r1)
+
+        recovered = s.do([
+            {"op": "exec", "code": "result = 1"},
+            {"op": "set_timeline", "name": "Main Cut"},
+            {"op": "quick_export", "preset": "H.264"},
+        ], "--dry-run")["data"]["results"][2]["result"]
+        assert recovered["timeline"] == "Main Cut" and "timelineDependsOnEarlierOp" not in recovered, recovered
+
+
+def test_quick_export_preview_ignores_preview_only_switches():
+    with Serval() as s:
+        for flag in ("dryRun", "dry_run"):
+            batch = [
+                {"op": "set_timeline", "name": "Secondary Cut", flag: True},
+                {"op": "quick_export", "preset": "H.264"},
+            ]
+            for flags in (["--dry-run"], []):
+                steps = s.do(batch, *flags)["data"]["results"]
+                assert steps[1]["result"]["timeline"] == "Main Cut", steps
+
+
+def test_missing_resolve_apis_report_unsupported_api():
+    with Serval() as s:
+        s.exec("resolve.GetExtrasPackages = lambda: []")
+        assert s.data("extras") == {"count": 0, "installed": 0, "packages": []}
+        s.exec("del resolve.GetExtrasPackages\ntype(resolve).GetExtrasPackages = None")
+        s.err("UNSUPPORTED_API", "extras")
+
+    with Serval() as s:
+        s.exec("""
+type(resolve).InstallExtrasPackage = None
+type(timeline).DetectSceneCuts = None
+type(timeline).CreateSubtitlesFromAudio = None
+type(resolve).ValidateDCTL = None
+type(project).RefreshLUTList = None
+""")
+        s.env["SERVAL_LUT_DIR"] = s.path("luts")
+        os.makedirs(s.env["SERVAL_LUT_DIR"], exist_ok=True)
+        for spec in (
+            {"op": "install_extras", "name": "AI Voice Training", "confirmDownload": True},
+            {"op": "detect_scene_cuts"},
+            {"op": "create_subtitles"},
+            {"op": "validate_dctl", "source": "DEFINE_DCTL"},
+            {"op": "write_lut_file", "name": "fx.dctl", "content": "DEFINE_DCTL"},
+            {"op": "refresh_luts"},
+        ):
+            s.fails(spec, "UNSUPPORTED_API")
+        s.fails({"op": "write_lut_file", "name": "fx.dctl", "content": "DEFINE_DCTL"}, "UNSUPPORTED_API", "--dry-run")

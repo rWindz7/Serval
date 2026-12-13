@@ -3,13 +3,14 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::config::env_nonempty;
 use crate::json::{self, Obj};
 use crate::output::Output;
 
 const AUDIT_KEEP_ARCHIVES: usize = 5;
 
 fn expand_tilde_with_home(raw: &str, home: Option<&str>) -> PathBuf {
-    if let Some(h) = home.filter(|s| !s.trim().is_empty()) {
+    if let Some(h) = home {
         if raw == "~" {
             return PathBuf::from(h);
         }
@@ -33,10 +34,9 @@ fn audit_log_path_from_env(
         return Some(absolute(expand_tilde_with_home(t, home)));
     }
     let state_base = state_override
-        .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
         .or_else(|| {
-            home.filter(|h| !h.trim().is_empty()).map(|h| {
+            home.map(|h| {
                 if cfg!(target_os = "windows") {
                     PathBuf::from(h)
                 } else {
@@ -61,13 +61,11 @@ fn absolute(p: PathBuf) -> PathBuf {
 pub fn audit_log_path() -> Option<PathBuf> {
     let audit_env = env::var("SERVAL_AUDIT_LOG").ok();
     let state_override = if cfg!(target_os = "windows") {
-        env::var("LOCALAPPDATA").ok()
+        env_nonempty("LOCALAPPDATA")
     } else {
-        env::var("XDG_STATE_HOME").ok()
+        env_nonempty("XDG_STATE_HOME")
     };
-    let home = env::var("HOME")
-        .ok()
-        .or_else(|| env::var("USERPROFILE").ok());
+    let home = env_nonempty("HOME").or_else(|| env_nonempty("USERPROFILE"));
     audit_log_path_from_env(
         audit_env.as_deref(),
         state_override.as_deref(),
