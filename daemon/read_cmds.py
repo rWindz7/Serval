@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
-from media_pool import clip_prop, iter_folders
+from media_pool import clip_prop, clip_props, iter_folders
 from resolve_core import (
     ALL_TRACK_TYPES,
     ServalError,
@@ -58,9 +58,11 @@ def _clip_summary(
     }
     if rich and itype != "transition":
         mpi = safe(item.GetMediaPoolItem)
-        summary["mpiType"] = safe(lambda: mpi.GetClipProperty("Type")) if mpi is not None else ""
-        summary["compositeMode"] = safe(lambda: item.GetProperty("CompositeMode"))
-        summary["opacity"] = safe(lambda: item.GetProperty("Opacity"))
+        props = safe(item.GetProperties)
+        props = props if isinstance(props, dict) else {}
+        summary["mpiType"] = clip_prop(mpi, "Type") if mpi is not None else ""
+        summary["compositeMode"] = props.get("CompositeMode", False)
+        summary["opacity"] = props.get("Opacity", False)
         summary["fusionCount"] = int(safe(lambda: item.GetFusionCompCount(), 0) or 0)
         summary["linkedCount"] = len(iter_values(safe(lambda: item.GetLinkedItems())))
     return summary
@@ -179,6 +181,17 @@ def _inspect_timeline(tl: Any, proj: Any, *, window_seconds: Any, max_clips: int
     return tl_data
 
 
+def _media_summary(clip: Any) -> Dict[str, Any]:
+    props = clip_props(clip)
+    return {
+        "name": safe(clip.GetName),
+        "id": safe(clip.GetUniqueId),
+        "type": props.get("Type"),
+        "duration": props.get("Duration"),
+        "fps": props.get("FPS"),
+    }
+
+
 def _media_pool_folders(mp: Any) -> List[Dict[str, Any]]:
     folders: List[Dict[str, Any]] = []
     for path, folder in itertools.islice(iter_folders(live(mp.GetRootFolder, "MediaPool.GetRootFolder")), 40):
@@ -186,16 +199,7 @@ def _media_pool_folders(mp: Any) -> List[Dict[str, Any]]:
         folders.append({
             "path": path,
             "clipCount": len(fclips),
-            "clips": [
-                {
-                    "name": safe(c.GetName),
-                    "id": safe(c.GetUniqueId),
-                    "type": clip_prop(c, "Type"),
-                    "duration": clip_prop(c, "Duration"),
-                    "fps": clip_prop(c, "FPS"),
-                }
-                for c in fclips[:40]
-            ],
+            "clips": [_media_summary(c) for c in fclips[:40]],
         })
     return folders
 

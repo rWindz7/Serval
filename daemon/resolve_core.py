@@ -189,11 +189,10 @@ def timeline_fps(tl: Any, proj: Any = None) -> float:
     for obj in (tl, proj):
         if obj is None:
             continue
-        raw = safe(lambda o=obj: o.GetSetting("timelineFrameRate"))
+        settings = safe(obj.GetSettings)
+        raw = settings.get("timelineFrameRate") if isinstance(settings, dict) else None
         if raw is None:
-            settings = safe(obj.GetSettings)
-            if isinstance(settings, dict):
-                raw = settings.get("timelineFrameRate")
+            raw = safe(lambda o=obj: o.GetSetting("timelineFrameRate"))
         fps = parse_fps(raw, 0.0)
         if fps > 0:
             return fps

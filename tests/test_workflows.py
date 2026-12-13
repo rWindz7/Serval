@@ -413,3 +413,21 @@ def test_missing_resolve_method_reports_unsupported_api():
         plain = s.call("exec", "--code", "raise ValueError('x')")
         assert "fix" not in plain["errorDetail"], plain
 
+
+def test_read_paths_use_canonical_getters():
+    with Serval() as s:
+        s.exec("""
+type(timeline).GetSetting = lambda self, k: '30'
+def whole_only(self, k=None):
+    if k is not None:
+        raise RuntimeError('single-key GetClipProperty is deprecated')
+    return dict(self._props)
+type(mp.GetRootFolder().GetClipList()[0]).GetClipProperty = whole_only
+""")
+        data = s.call("inspect", "--rich", "--media", "--all-clips")["data"]
+        assert data["timeline"]["fps"] == 24.0, data["timeline"]["fps"]
+        v10 = data["timeline"]["clips"][0]
+        assert v10["mpiType"] == "Video" and v10["opacity"] == 100.0, v10
+        raw = next(c for c in data["mediaPool"][0]["clips"] if c["name"] == "A001_RAW.MOV")
+        assert raw == {"name": "A001_RAW.MOV", "id": "mpi-raw-0002", "type": "Video", "duration": "00:00:10:00", "fps": "24"}, raw
+        assert s.call("audit")["data"]["summary"]["offline"] == 2
