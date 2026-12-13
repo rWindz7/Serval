@@ -80,6 +80,11 @@ const FRAME: &[Flag] = &[
     TIMELINE,
 ];
 const THUMBS: &[Flag] = &[OUT, FRAMES, MAX_DIM, QUALITY, TIMELINE];
+const FUSION: &[Flag] = &[
+    Flag(&["--target"], Field::Str("target")),
+    Flag(&["--comp"], Field::Str("comp")),
+    TIMELINE,
+];
 const DIFF: &[Flag] = &[
     Flag(&["--a"], Field::Str("a")),
     Flag(&["--b"], Field::Str("b")),
@@ -331,6 +336,7 @@ pub fn run(sub: &str, args: &[String]) -> Result<Output, CliError> {
         "frame" => (parse_flags("frame", args, FRAME)?.build(), 120),
         "thumbs" => (parse_flags("thumbs", args, THUMBS)?.build(), 120),
         "diff" => (diff_payload(args)?, 180),
+        "fusion" => (parse_flags("fusion", args, FUSION)?.build(), 60),
         "exec" => exec_payload(args)?,
         "api" => return cmd_api(args),
         "daemon" => return cmd_daemon(args),
@@ -392,6 +398,10 @@ mod tests {
         assert_eq!(
             history(&["--history", "5", "--history", "--timeline", "T"]),
             Ok(Some(20))
+        );
+        assert_eq!(
+            build("fusion", &["--target", "V2:0", "--comp", "2"], FUSION).unwrap(),
+            r#"{"target":"V2:0","comp":"2"}"#
         );
         assert_eq!(
             build("status", &["x"], &[]).unwrap_err(),
