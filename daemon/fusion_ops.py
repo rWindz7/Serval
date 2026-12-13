@@ -273,9 +273,11 @@ def op_import_fusion_comp(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     path = fusion_file(spec)
 
     def imp(item: Any) -> Dict[str, Any]:
+        before = _comp_names(item)
         if item.ImportFusionComp(path) is None:
             raise ItemFailed("import_failed", path=path)
-        return _comp_label(item)
+        after = _comp_names(item)
+        return {"comps": after, "added": len(after) > len(before)}
 
     return _per_item(resolve, spec, imp)
 
@@ -325,8 +327,14 @@ def op_insert_fusion_composition(resolve: Any, spec: Dict[str, Any]) -> Dict[str
 def op_create_fusion_clip(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     tl = get_timeline(resolve, spec.get("timeline"))
     items = resolve_target_items(tl, spec.get("target"))
+    expected = max(int(it.GetEnd()) for it in items) - min(int(it.GetStart()) for it in items)
     clip = tl.CreateFusionClip(items)
-    return {"ok": clip is not None, "count": len(items), "id": safe(clip.GetUniqueId) if clip else None}
+    out: Dict[str, Any] = {"ok": clip is not None, "count": len(items), "id": safe(clip.GetUniqueId) if clip else None}
+    got = safe(clip.GetDuration) if clip else None
+    if got is not None and int(got) != expected:
+        out["ok"] = False
+        out["durationMismatch"] = {"expected": expected, "got": int(got)}
+    return out
 
 
 def comp_edit_op(edit: Callable[[Any, Dict[str, Any]], Dict[str, Any]]) -> Callable[[Any, Dict[str, Any]], Any]:

@@ -192,6 +192,7 @@ class MockFusionComp:
 class MockFusionHost:
     def __init__(self):
         self._comps = []
+        self._loaded = 0
 
     def GetFusionCompCount(self): return len(self._comps)
     def GetFusionCompNameList(self): return [n for n, _ in self._comps]
@@ -206,7 +207,10 @@ class MockFusionHost:
         if not os.path.isfile(path):
             return None
         comp = MockFusionComp.text_plus()
-        self._comps.append((f"Composition {len(self._comps) + 1}", comp))
+        if not self._comps:
+            self._comps.append(("Composition 1", comp))
+        else:
+            self._comps[self._loaded] = (self._comps[self._loaded][0], comp)
         return comp
     def ExportFusionComp(self, path, idx):
         if not 1 <= idx <= len(self._comps):
@@ -214,7 +218,12 @@ class MockFusionHost:
         with open(path, "w") as fh:
             fh.write(f"COMP:{self._comps[idx - 1][0]}")
         return True
-    def LoadFusionCompByName(self, name): return self.GetFusionCompByName(name)
+    def LoadFusionCompByName(self, name):
+        names = [n for n, _ in self._comps]
+        if name not in names:
+            return None
+        self._loaded = names.index(name)
+        return self._comps[self._loaded][1]
     def RenameFusionCompByName(self, old, new):
         if self.GetFusionCompByName(old) is None:
             return False
@@ -223,6 +232,7 @@ class MockFusionHost:
     def DeleteFusionCompByName(self, name):
         before = len(self._comps)
         self._comps = [(n, c) for n, c in self._comps if n != name]
+        self._loaded = 0
         return len(self._comps) < before
 
 class MockItem(MockFusionHost):
@@ -538,7 +548,13 @@ class MockTimeline:
     def CreateFusionClip(self, items):
         if not items:
             return None
-        return self._insert_fusion("Fusion Clip 1")
+        start = min(it.GetStart() for it in items)
+        end = max(it.GetEnd() for it in items) + getattr(self, "fusion_clip_overrun", 0)
+        track = self._tracks["video"].setdefault(1, [])
+        clip = MockItem(f"fu-{len(track)}", "Fusion Clip 1", start, end, "video", 1)
+        clip._comps.append(("Composition 1", MockFusionComp()))
+        track.append(clip)
+        return clip
     def DeleteGaps(self): self.gaps_deleted += 1; return True
     def DeleteClips(self, items, ripple=False):
         self.deleted_clips.extend([it.GetUniqueId() for it in items])

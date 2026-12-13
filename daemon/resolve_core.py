@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import json
 import sys
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
@@ -334,7 +335,12 @@ def parse_track_label(label: str) -> Optional[Tuple[str, int]]:
     return None
 
 
-def _parse_string_selector(selector: str) -> Dict[str, Any]:
+def _parse_string_selector(selector: str) -> Any:
+    if selector.lstrip().startswith("{"):
+        try:
+            return json.loads(selector)
+        except ValueError as exc:
+            raise ServalError(f"Target selector is not valid JSON: {exc}", code="INVALID_PARAMS") from exc
     track_part, sep, idx_part = selector.partition(":")
     track = parse_track_label(track_part) if sep else None
     if track and idx_part and (idx_part.isdigit() or (idx_part[0] == "-" and idx_part[1:].isdigit())):
