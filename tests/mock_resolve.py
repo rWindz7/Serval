@@ -258,7 +258,7 @@ class MockItem:
     def ExportFrame(self, offset, opts=None):
         fp = opts["filePath"]
         with open(fp, "wb") as fh:
-            fh.write(b"FAKEJPG_CLIP")
+            fh.write(f"FAKEJPG_CLIP:{offset}".encode())
         return {"success": True, "width": 640, "height": 360}
 
 class MockTimeline:
