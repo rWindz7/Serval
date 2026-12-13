@@ -104,6 +104,24 @@ def live(fn: Callable[[], Any], what: str) -> Any:
         raise StaleHandleError(f"{what} raised {type(exc).__name__}: {exc}") from exc
 
 
+def api_class(obj: Any) -> str:
+    head = str(obj).partition(" (")[0]
+    return head if head.isidentifier() else type(obj).__name__
+
+
+def resolve_method(obj: Any, name: str) -> Callable[..., Any]:
+    fn = getattr(obj, name, None)
+    if fn is None:
+        owner = api_class(obj)
+        raise ServalError(
+            f"{owner}.{name} is not available on this Resolve object",
+            code="UNSUPPORTED_API",
+            fix=f"Resolve returns None for unknown method names; check the spelling and owner class with `serval api {name}`.",
+            details={"class": owner, "method": name},
+        )
+    return fn
+
+
 def iter_values(obj: Any) -> List[Any]:
     """Handle Resolve remote API quirk where GetClipList/GetSubFolders can return a dict."""
     if obj is None:

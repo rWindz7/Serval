@@ -396,3 +396,20 @@ result = {'cdl': v10._cdl, 'fades': v10.GetFades(), 'page': resolve.GetCurrentPa
             assert (os.stat(s.env["SERVAL_AUDIT_LOG"]).st_mode & 0o777) == 0o600
         hist = s.call("audit", "--history", "5")
         assert hist["ok"] and 1 <= hist["data"]["count"] <= 5
+
+
+def test_missing_resolve_method_reports_unsupported_api():
+    with Serval() as s:
+        ins = s.fails({"op": "insert_title", "name": "Text+"}, "UNSUPPORTED_API")
+        assert ins["errorDetail"]["details"] == {"class": "MockTimeline", "method": "InsertTitleIntoTimeline"}, ins
+        assert "serval api InsertTitleIntoTimeline" in ins["errorDetail"]["fix"], ins
+
+        s.exec("type(timeline.GetItemListInTrack('video', 1)[0]).SetSpeed = None")
+        spd = s.fails({"op": "set_speed", "target": "V1:0", "percentage": 50}, "UNSUPPORTED_API")
+        assert "MockItem.SetSpeed" in spd["error"], spd
+
+        ex = s.call("exec", "--code", "getattr(timeline, 'GetTrackCont', None)('video')")
+        assert ex["errorDetail"]["code"] == "EXEC_ERROR" and "serval api" in ex["errorDetail"]["fix"], ex
+        plain = s.call("exec", "--code", "raise ValueError('x')")
+        assert "fix" not in plain["errorDetail"], plain
+
