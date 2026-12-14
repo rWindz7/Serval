@@ -371,7 +371,11 @@ class MockItem(MockFusionHost):
         return True
     def GetFades(self): return self._fades
     def AddTransition(self, opts):
-        tr = MockItem(f"tr-{len(self._transitions)+1}", opts.get("type", "Cross Dissolve"), self._end - 6, self._end + 6, "transition", self._ti, mpi=None)
+        ttype = opts.get("type", "Cross Dissolve")
+        if ttype not in ("Cross Dissolve", "Push", "Smooth Cut", "Cross Fade 0 dB"):
+            return None
+        tr = MockItem(f"tr-{len(self._transitions)+1}", ttype, self._end - 6, self._end + 6, "transition", self._ti, mpi=None)
+        tr._props.update({"TransitionType": ttype, "TransitionCategory": opts.get("category", "simple")})
         self._transitions.append((opts, tr))
         return tr
     def AddEffect(self, cat, eid):
@@ -476,7 +480,8 @@ class MockTimeline:
             self._tracks = {"video": {1: []}, "audio": {1: []}, "subtitle": {}}
         else:
             v1_0 = MockItem("v1-0", "A001_PROXY.mov", 86400, 86520, "video", 1, mpi=mpis.get("proxy"), left_offset=24, src_start=24, src_end=144)
-            v1_tr = MockItem("tr-0", "Cross Dissolve", 86514, 86526, "transition", 1, mpi=None)
+            v1_tr = MockItem("tr-0", "交叉叠化", 86514, 86526, "transition", 1, mpi=None)
+            v1_tr._props.update({"TransitionType": "Cross Dissolve", "TransitionCategory": "simple"})
             v1_1 = MockItem("v1-1", "A002_REV.mov", 86520, 86640, "video", 1, mpi=mpis.get("rev"), left_offset=0, src_start=200, src_end=80, speed=150.0)
             v1_2 = MockItem("v1-2", "VFX: Shot 01", 86640, 86760, "video", 1, mpi=mpis.get("vfx_seq"), left_offset=0, src_start=0, src_end=120, speed=100.0)
             v1_gen = MockItem("v1-gen", "Solid Color", 86760, 86800, "generator", 1, mpi=None)

@@ -405,6 +405,8 @@ fn search_lines(
         let mut current_class = "";
         let mut current_class_lc = String::new();
         let mut in_docstring: Option<&'static str> = None;
+        let mut owner: Option<usize> = None;
+        let mut emitted: HashSet<usize> = HashSet::new();
 
         for (i, &line) in lines.iter().enumerate() {
             let trimmed = line.trim();
@@ -413,6 +415,9 @@ fn search_lines(
             } else {
                 false
             };
+            if !in_doc && !trimmed.is_empty() {
+                owner = Some(i);
+            }
 
             let mut is_type_decl = false;
             if stub.is_python_stub() {
@@ -452,16 +457,31 @@ fn search_lines(
                 continue;
             }
 
-            let mut hit = format!("[{label}:{current_class}:{}] {trimmed}", i + 1);
-            if is_def {
-                if let Some(doc) = lines
+            let anchor = if in_doc { owner.unwrap_or(i) } else { i };
+            if !emitted.insert(anchor) {
+                continue;
+            }
+            let anchor_line = lines[anchor].trim();
+            let doc = if anchor != i {
+                Some(trimmed)
+            } else if stub.is_python_stub() {
+                lines
                     .get(i + 1)
                     .map(|l| l.trim())
                     .filter(|l| l.starts_with("\"\"\"") || l.starts_with("'''"))
-                {
-                    hit.push_str("\n  ");
-                    hit.push_str(doc);
-                }
+            } else {
+                None
+            };
+            let mut hit = format!("[{label}:{current_class}:{}] {anchor_line}", anchor + 1);
+            if let Some(doc) = doc {
+                hit.push_str("\n  ");
+                hit.push_str(doc);
+            }
+            if anchor_line.starts_with("class ") && anchor_line.contains("(TypedDict") {
+                hit.push_str("\n  keys: ");
+                hit.push_str(&typed_dict_keys(&lines, anchor).join(", "));
+            }
+            if anchor_line.starts_with("def ") || parse_toplevel_type(lines[anchor]).is_some() {
                 def_hits.push(hit);
             } else {
                 other_hits.push(hit);
@@ -494,6 +514,24 @@ fn search_lines(
         ));
     }
     Ok(out)
+}
+
+fn typed_dict_keys<'a>(lines: &[&'a str], start: usize) -> Vec<&'a str> {
+    let mut keys = Vec::new();
+    let mut in_docstring: Option<&'static str> = None;
+    for line in &lines[start + 1..] {
+        if !line.is_empty() && !line.starts_with([' ', '\t']) {
+            break;
+        }
+        let t = line.trim();
+        if t.is_empty() || update_docstring_state(t, &mut in_docstring) {
+            continue;
+        }
+        if let Some((key, _)) = t.split_once(':').filter(|(k, _)| is_ident(k.trim())) {
+            keys.push(key.trim());
+        }
+    }
+    keys
 }
 
 fn def_line_matches(tokens: &[String], def_line_lower: &str, class_lower: &str) -> bool {
@@ -539,9 +577,10 @@ fn extract_class_outline_counted(
             .map(|(_, is_td)| (idx, is_td))
     })?;
 
-    let mut members = Vec::new();
+    let mut members: Vec<String> = Vec::new();
     let mut in_docstring: Option<&'static str> = None;
     let mut pending_decorator: Option<&str> = None;
+    let mut awaiting_doc: Option<usize> = None;
 
     for line in &lines[start + 1..] {
         let t = line.trim();
@@ -556,8 +595,17 @@ fn extract_class_outline_counted(
             continue;
         }
         if update_docstring_state(t, &mut in_docstring) {
+            if let Some(field) = awaiting_doc.take().and_then(|idx| members.get_mut(idx)) {
+                let body = &t[3..];
+                let doc = body.strip_suffix(&t[..3]).unwrap_or(body).trim();
+                if !doc.is_empty() {
+                    field.push_str("  # ");
+                    field.push_str(doc);
+                }
+            }
             continue;
         }
+        awaiting_doc = None;
         if t.starts_with('#') {
             continue;
         }
@@ -576,6 +624,9 @@ fn extract_class_outline_counted(
             if let Some(dec) = pending_decorator.take().filter(|_| t.starts_with("def ")) {
                 members.push(format!("  {dec} {t}"));
             } else {
+                if !t.starts_with("def ") {
+                    awaiting_doc = Some(members.len());
+                }
                 members.push(format!("  {t}"));
             }
         } else {
@@ -907,6 +958,41 @@ class UIManager:
 
         let res3 = run(&dir, "NodeIndex", Some("CDL"), Some(Stub::Resolve), None).unwrap();
         assert!(res3.contains("[resolve:CDL:"), "{res3}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn docstring_hits_show_the_key_they_document() {
+        let pyi = "\
+class TransitionOptions(TypedDict, total=False):
+\ttype: str
+\t\"\"\"Transition type name, e.g. 'Cross Dissolve'\"\"\"
+\tposition: str
+\t\"\"\"Edge of the item: 'start' or 'end'\"\"\"
+\tduration: int | None
+";
+        let dir = make_temp_stub_dir(pyi, None);
+
+        let res = run(&dir, "edge", None, Some(Stub::Resolve), None).unwrap();
+        assert_eq!(
+            res,
+            "[resolve:TransitionOptions:4] position: str\n  \"\"\"Edge of the item: 'start' or 'end'\"\"\"",
+        );
+
+        let res = run(&dir, "transition", None, Some(Stub::Resolve), None).unwrap();
+        assert!(
+            res.starts_with("[resolve:TransitionOptions:1] class TransitionOptions(TypedDict, total=False):\n  keys: type, position, duration\n"),
+            "{res}"
+        );
+        assert_eq!(res.matches("type: str").count(), 1, "duplicate hit: {res}");
+
+        let outline = extract_class_outline(pyi, "transitionoptions", None).unwrap();
+        assert!(
+            outline.contains("  position: str  # Edge of the item: 'start' or 'end'\n"),
+            "{outline}"
+        );
+        assert!(outline.ends_with("  duration: int | None"), "{outline}");
 
         let _ = fs::remove_dir_all(&dir);
     }
