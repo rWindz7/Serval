@@ -76,6 +76,16 @@ def test_wedged_and_stale_handles():
         assert s.data("status")["library"]["ProjectLibraryName"] == "FreshLib"
 
 
+def test_crash_after_a_command_names_that_command():
+    with Serval("mock_crash.py", SERVAL_AUDIT_LOG="off", SERVAL_HANDSHAKE_TIMEOUT="2") as s:
+        os.makedirs(s.path("resolve-logs"), exist_ok=True)
+        assert s.exec("resolve.crash_soon(); result = 'returned'") == "returned"
+        for cmd in ("status", "inspect"):
+            detail = s.err("RESOLVE_NOT_RUNNING", cmd)["errorDetail"]
+            assert "the previous command `exec`, so that command likely triggered it" in detail["message"], (cmd, detail)
+            assert detail["details"]["afterCommand"]["cmd"] == "exec", (cmd, detail)
+
+
 def test_missing_param_fix_is_uniform():
     with Serval(SERVAL_AUDIT_LOG="off") as s:
         standard = s.fails({"op": "set_timeline"}, "INVALID_PARAMS")["errorDetail"]["fix"]
