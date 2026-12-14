@@ -173,6 +173,12 @@ def test_exec_base_exceptions_and_streams():
         assert res["errorDetail"]["details"]["lastError"].startswith("KeyboardInterrupt"), res
         assert ms < 1500, ms
 
+        s.write("resolve-logs/ResolveDebug.txt", "UI | INFO | ok\n\n==========[CRASH DUMP]==========\n#TIME Tue Dec 15 00:01:04 2026 - Uptime 00:00:23 (hh:mm:ss)\nSignal Number = 11\n")
+        crashed = s.err("RESOLVE_NOT_RUNNING", "status")["errorDetail"]
+        assert crashed["message"] == "DaVinci Resolve crashed (Tue Dec 15 00:01:04 2026) and is not running.", crashed
+        assert "serval launch" in crashed["fix"] and "External scripting" not in crashed["fix"], crashed
+        assert crashed["details"]["crashLog"] == s.path("resolve-logs/ResolveDebug.txt"), crashed
+
 
 def test_snapshot_and_audit_integrity():
     with Serval() as s:
