@@ -145,8 +145,9 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         if probe.done() and (probe.exception() is not None or not probe.result()):
             raise StaleHandleError(
                 "DaVinci Resolve stopped answering during the script, so this error may come from a crash, "
-                "not from the script. A crash dump is at the end of the newest "
-                "logs/LogArchive/ResolveDebug_*.txt in Resolve's support folder.\n" + "\n".join(parts).strip()
+                "not from the script. Resolve writes a crash dump at the end of logs/ResolveDebug.txt in its "
+                "support folder and moves it to logs/LogArchive/ResolveDebug_C1.txt on the next launch.\n"
+                + "\n".join(parts).strip()
             )
         raise ServalError(
             "\n".join(parts).strip(),

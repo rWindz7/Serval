@@ -71,7 +71,7 @@ def test_wedged_and_stale_handles():
     with Serval("mock_stale.py", SERVAL_AUDIT_LOG="off") as s:
         crashed = s.err("CONNECTION_LOST", "exec", "--code", "resolve.stale = True\nresolve.GetVersionString()()")
         detail = crashed["errorDetail"]
-        assert "stopped answering" in detail["message"] and "ResolveDebug_" in detail["message"], detail
+        assert "stopped answering" in detail["message"] and "logs/ResolveDebug.txt" in detail["message"], detail
         assert "misspelled" not in detail.get("fix", ""), detail
         assert s.data("status")["library"]["ProjectLibraryName"] == "FreshLib"
 
