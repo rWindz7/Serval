@@ -49,6 +49,26 @@ class StaleHandleError(ServalError):
         )
 
 
+def resolve_answers(handle: Any) -> bool:
+    """Invoke actual Resolve RPCs (never rely on `hasattr` on PyRemoteObject)."""
+    pm = handle.GetProjectManager()
+    if pm is None:
+        return False
+    for method_name in (
+        "GetCurrentProjectLibrary",
+        "GetCurrentDatabase",
+        "GetCurrentProject",
+        "GetProjectListInCurrentFolder",
+    ):
+        try:
+            res = getattr(pm, method_name)()
+        except (AttributeError, TypeError):
+            continue
+        if res is not None:
+            return True
+    return False
+
+
 def require(
     spec: Dict[str, Any],
     key: str,

@@ -30,7 +30,7 @@ import jobs  # noqa: E402
 import read_cmds  # noqa: E402
 import wf_conform  # noqa: E402
 from file_lock import acquire_lock, release_lock  # noqa: E402
-from resolve_core import ServalError  # noqa: E402
+from resolve_core import ServalError, resolve_answers  # noqa: E402
 from timed_call import call_with_timeout  # noqa: E402
 
 
@@ -182,29 +182,9 @@ class ResolveSession:
     def invalidate(self) -> None:
         self._resolve = None
 
-    @staticmethod
-    def _probe_liveness_sync(handle: Any) -> bool:
-        """Invoke actual Resolve RPCs (never rely on `hasattr` on PyRemoteObject)."""
-        pm = handle.GetProjectManager()
-        if pm is None:
-            return False
-        for method_name in (
-            "GetCurrentProjectLibrary",
-            "GetCurrentDatabase",
-            "GetCurrentProject",
-            "GetProjectListInCurrentFolder",
-        ):
-            try:
-                res = getattr(pm, method_name)()
-            except (AttributeError, TypeError):
-                continue
-            if res is not None:
-                return True
-        return False
-
     @classmethod
     def _check_liveness(cls, handle: Any, *, timeout: float = 5.0) -> bool:
-        probe = call_with_timeout(lambda: cls._probe_liveness_sync(handle), timeout=timeout)
+        probe = call_with_timeout(lambda: resolve_answers(handle), timeout=timeout)
         if not probe.done():
             raise ServalError(
                 "Timed out checking DaVinci Resolve liveness (ProjectManager RPC hung; instance may have a modal dialog).",
