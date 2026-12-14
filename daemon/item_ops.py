@@ -278,6 +278,9 @@ def fades_args(spec: Dict[str, Any]) -> Tuple[Any, ...]:
     return (fades,)
 
 
+CDL_KEYS = ("Slope", "Offset", "Power", "Saturation")
+
+
 def cdl_args(spec: Dict[str, Any]) -> Tuple[Any, ...]:
     cdl = dict(spec["cdl"])
     cdl.setdefault("NodeIndex", int(spec.get("node", 1)))
