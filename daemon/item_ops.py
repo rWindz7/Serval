@@ -278,20 +278,6 @@ def fades_args(spec: Dict[str, Any]) -> Tuple[Any, ...]:
     return (fades,)
 
 
-CDL_KEYS = ("Slope", "Offset", "Power", "Saturation")
-
-
-def cdl_args(spec: Dict[str, Any]) -> Tuple[Any, ...]:
-    cdl = dict(spec["cdl"])
-    cdl.setdefault("NodeIndex", int(spec.get("node", 1)))
-    if not isinstance(cdl["NodeIndex"], int):
-        try:
-            cdl["NodeIndex"] = int(cdl["NodeIndex"])
-        except (TypeError, ValueError):
-            pass
-    return (cdl,)
-
-
 def op_apply_auto_color(resolve: Any, spec: Dict[str, Any]) -> Any:
     tl = get_timeline(resolve, spec.get("timeline"))
     items = resolve_target_items(tl, spec.get("target"))

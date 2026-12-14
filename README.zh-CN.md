@@ -20,7 +20,7 @@ DaVinci Resolve Studio 21.2+
 ## 能做什么
 
 - **一次调用读完整个工作区。** `serval inspect` 返回项目、当前时间线、每条轨道的元数据、片段，以及可选的 `--include-transcript` 转写文本与说话人。`serval audit` 返回只读的 conform 体检报告，包括离线素材、变速和倒放片段、分辨率和帧率不一致、启用中的 take，以及复合片段。`serval fusion`、`serval grade`（支持时间线、片段、照片、节点栈层及按时间码/轨道选片）、`serval luts`（含 `--read` 读取 DCTL 源文件）和 `serval jobs` 分别读取 Fusion 合成、带当前色彩管理设置的节点图、LUT/DCTL 文件，以及 AI 任务和渲染任务的状态。
-- **一次调用跑完一批编辑。** `serval do` 接收一个 JSON 操作列表，一次往返全部执行。它支持 87 种操作，覆盖修剪、变速、淡入淡出、转场、CDL 调色、标记、渲染任务、基于 take 的 conform、Fusion 合成编辑、LUT/DCTL 文件、转写读取和 Resolve 的 AI 任务。默认在首个操作失败（包括返回结构化 `ok: false`）时停止后续步骤；传入 `--continue-on-error` 可继续执行。
+- **一次调用跑完一批编辑。** `serval do` 接收一个 JSON 操作列表，一次往返全部执行。它支持 88 种操作，覆盖修剪、变速、淡入淡出、转场、CDL 调色（含 ASC `.cc`/`.ccc`/`.cdl` 文件）、标记、渲染任务、基于 take 的 conform、Fusion 合成编辑、LUT/DCTL 文件、转写读取和 Resolve 的 AI 任务。默认在首个操作失败（包括返回结构化 `ok: false`）时停止后续步骤；传入 `--continue-on-error` 可继续执行。
 - **每次写入都能先预览、先备份。** `--dry-run` 只报告会改什么，不向 Resolve 写入任何东西。`--snapshot` 先复制一份时间线。Serval 从不自行调用 `SaveProject()`。
 - **agent 能看到结果。** `serval frame` 和 `serval thumbs` 用 Resolve 原生的 `ExportFrame` 和 `ExportThumbnails` 导出单帧或带标注的缩略图拼板，支持时间线（含时间码范围）、时间线片段、媒体池源片和相册，在任何页面都能用。`serval diff` 用 PSNR 逐帧比较两条时间线。
 - **不开 Resolve 也能查 API。** `serval api` 用 Rust 搜索本地的 `DaVinciResolveScript.pyi`、`FusionTools.md`，以及 ResolveMCP 自带的 `fusion_api.pyi` 和 `ui_api.pyi`（`--stub resolve|fusion|ui|all`），约 6 ms。`serval api --doc` 和 `--changelog` 读取本地 Developer 目录里的 README、DCTL 与 Fusion 工具参考，以及脚本 API 更新日志。
@@ -187,7 +187,7 @@ serval do --snapshot --stdin <<'EOF'
 	{"op": "add_transition", "target": "V1:0", "type": "Cross Dissolve", "duration": 12},
 	{"op": "set_fades", "target": "A1:0", "fadeIn": 6, "fadeOut": 12},
 	{"op": "trim", "target": {"name": "Text+"}, "duration": 72},
-	{"op": "set_cdl", "target": "V1:0", "node": 1, "cdl": {"Slope": "1.05 1.0 0.98", "Saturation": "1.05"}},
+	{"op": "set_cdl", "target": "V1:0", "node": 1, "cdl": {"Slope": "1.05 1.0 0.98", "Offset": "0 0 0", "Power": "1 1 1", "Saturation": 1.05}},
 	{"op": "add_marker", "frame": 24, "color": "Green", "name": "Approved"}
 ]
 EOF
