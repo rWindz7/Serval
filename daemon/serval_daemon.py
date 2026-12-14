@@ -30,7 +30,7 @@ import jobs  # noqa: E402
 import read_cmds  # noqa: E402
 import wf_conform  # noqa: E402
 from file_lock import acquire_lock, release_lock  # noqa: E402
-from resolve_core import ServalError, resolve_answers  # noqa: E402
+from resolve_core import ServalError, resolve_answers, resolve_crash  # noqa: E402
 from timed_call import call_with_timeout  # noqa: E402
 
 
@@ -234,6 +234,15 @@ class ResolveSession:
                 if h is not None:
                     return h
 
+        crash = resolve_crash()
+        if crash:
+            raise ServalError(
+                f"DaVinci Resolve crashed ({crash['crashTime']}) and is not running.",
+                code="RESOLVE_NOT_RUNNING",
+                fix=f"Start it with `serval launch`, then run `serval inspect` to check what the last commands changed before retrying them. The crash dump is at the end of {crash['crashLog']}.",
+                retryable=True,
+                details=crash,
+            )
         msg = "DaVinci Resolve is not running or external scripting is disabled."
         details: Optional[Dict[str, Any]] = None
         if last_exc is not None:
@@ -415,12 +424,14 @@ class ServalDaemon:
                     continue
                 if read_only:
                     raise
+                crash = resolve_crash()
                 raise ServalError(
-                    f"Resolve connection {'lost' if lost else 'error'} during mutating command {cmd!r}: {exc}",
+                    f"Resolve connection {'lost' if lost else 'error'} during mutating command {cmd!r}: {exc}"
+                    + (f". DaVinci Resolve crashed ({crash['crashTime']}); the crash dump is at the end of {crash['crashLog']}." if crash else ""),
                     code="CONNECTION_LOST",
                     fix="Do not blindly replay writes; run `serval inspect` to verify timeline state first.",
                     retryable=False,
-                    details=exc.details if lost else None,
+                    details={**((exc.details or {}) if lost else {}), **(crash or {})} or None,
                 ) from exc
 
     def _is_socket_live(self) -> bool:

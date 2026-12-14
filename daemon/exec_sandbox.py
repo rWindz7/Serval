@@ -146,7 +146,7 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
             raise StaleHandleError(
                 "DaVinci Resolve stopped answering during the script, so this error may come from a crash, "
                 "not from the script. Resolve writes a crash dump at the end of logs/ResolveDebug.txt in its "
-                "support folder and moves it to logs/LogArchive/ResolveDebug_C1.txt on the next launch.\n"
+                "support folder and moves it into logs/LogArchive on the next launch.\n"
                 + "\n".join(parts).strip()
             )
         raise ServalError(
