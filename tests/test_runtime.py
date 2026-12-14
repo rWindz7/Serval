@@ -187,7 +187,7 @@ def test_exec_base_exceptions_and_streams():
         crashed = s.err("RESOLVE_NOT_RUNNING", "status")["errorDetail"]
         assert crashed["message"] == "DaVinci Resolve crashed (Tue Dec 15 00:01:04 2026) and is not running.", crashed
         assert "serval launch" in crashed["fix"] and "External scripting" not in crashed["fix"], crashed
-        assert crashed["details"]["crashLog"] == s.path("resolve-logs/ResolveDebug.txt"), crashed
+        assert crashed["details"]["crashLog"] == os.path.join(s.path("resolve-logs"), "ResolveDebug.txt"), crashed
 
 
 def test_snapshot_and_audit_integrity():
