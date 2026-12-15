@@ -5,6 +5,7 @@ import math
 from functools import partial
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
+import compound_ops
 import extras
 import fusion_ops
 import item_ops
@@ -269,6 +270,15 @@ def _comp_op(fn: Callable[[Any, Dict[str, Any]], Any], *, single_target: bool = 
     return _standard(fn, preview=_comp_preview(single_target), preview_context=("comps_unsettled",), **kwargs)
 
 
+def _compound(fn: compound_ops.CompoundFn, *, opens: bool = False, required: Tuple[Tuple[str, Any], ...] = (), **kwargs: Any) -> Op:
+    return _standard(
+        compound_ops.compound_op(fn, opens=opens),
+        required=(("compound", (str, dict)),) + required,
+        preview=compound_ops.compound_preview(opens),
+        **kwargs,
+    )
+
+
 _NAME = (("name", _TEXT),)
 _TIMELINE_CONTEXT = ("preview_timeline",)
 _PATH = (("path", _TEXT),)
@@ -310,17 +320,40 @@ OPS: Dict[str, Op] = {
         required=_TRACK_ID,
     ),
     "set_track_name": _standard(
-        timeline_ops.track_op(lambda tl, tt, ti, e: tl.SetTrackName(tt, ti, str(e["name"]))),
+        timeline_ops.track_op(timeline_ops.set_track_name),
         check=_check_track_batch(("name", _TEXT)),
     ),
     "set_track_enabled": _standard(
-        timeline_ops.track_op(lambda tl, tt, ti, e: tl.SetTrackEnable(tt, ti, bool(e["enabled"]))),
+        timeline_ops.track_op(timeline_ops.set_track_enabled),
         check=_check_track_batch(("enabled", bool)),
     ),
     "set_track_locked": _standard(
-        timeline_ops.track_op(lambda tl, tt, ti, e: tl.SetTrackLock(tt, ti, bool(e["locked"]))),
+        timeline_ops.track_op(timeline_ops.set_track_locked),
         check=_check_track_batch(("locked", bool)),
     ),
+    "compound_rename": _compound(compound_ops.rename, required=_NAME),
+    "compound_set_track_name": _compound(
+        compound_ops.tracks(timeline_ops.set_track_name),
+        check=_check_track_batch(("name", _TEXT)),
+    ),
+    "compound_set_track_enabled": _compound(
+        compound_ops.tracks(timeline_ops.set_track_enabled),
+        opens=True,
+        check=_check_track_batch(("enabled", bool)),
+    ),
+    "compound_set_track_locked": _compound(
+        compound_ops.tracks(timeline_ops.set_track_locked),
+        opens=True,
+        check=_check_track_batch(("locked", bool)),
+    ),
+    "compound_add_marker": _compound(
+        compound_ops.add_marker,
+        aliases=_FRAME_ALIASES,
+        required=(("frame", int),),
+        numeric={"duration": int},
+    ),
+    "compound_delete_marker": _compound(compound_ops.delete_marker, aliases=_FRAME_ALIASES, check=compound_ops.check_delete_marker),
+    "compound_delete_clips": _compound(compound_ops.delete_clips, opens=True, required=(("target", (str, dict)),)),
     "delete_clips": _standard(item_ops.op_delete_clips),
     "delete_gaps": _standard(timeline_ops.tl_ok(lambda tl, _s: tl.DeleteGaps())),
     "trim": _standard(

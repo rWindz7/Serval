@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
-from media_pool import MediaPoolIndex, append_info, clip_frame_count, clip_prop, clip_props, is_compound_clip, is_still_clip
+from media_pool import MediaPoolIndex, append_info, clip_frame_count, clip_prop, clip_props, compound_of, is_compound_clip, is_still_clip
 from resolve_core import (
     ServalError,
     as_current_timeline,
@@ -375,16 +375,17 @@ def op_decompose_compound(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) 
     for it in raw_items:
         uid = safe(it.GetUniqueId)
         name = safe(it.GetName)
-        mpi = safe(it.GetMediaPoolItem)
-        clip_type = clip_prop(mpi, "Type") if mpi is not None else None
-        if mpi is None or not is_compound_clip(clip_type):
-            skipped_non_compounds.append({
-                "id": uid,
-                "name": name,
-                "type": clip_type or safe(it.GetType),
-                "reason": "not_compound_clip",
-            })
-            continue
+        if compound_of(it) is None:
+            mpi = safe(it.GetMediaPoolItem)
+            clip_type = clip_prop(mpi, "Type") if mpi is not None else None
+            if not is_compound_clip(clip_type):
+                skipped_non_compounds.append({
+                    "id": uid,
+                    "name": name,
+                    "type": clip_type or safe(it.GetType),
+                    "reason": "not_compound_clip",
+                })
+                continue
         linked_uids = (
             [str(u) for lk in iter_values(safe(it.GetLinkedItems)) if (u := safe(lk.GetUniqueId))]
             if decompose_linked and not dry_run

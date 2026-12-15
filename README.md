@@ -20,7 +20,7 @@ DaVinci Resolve Studio 21.2+
 ## What you get
 
 - **One call reads the whole workspace.** `serval inspect` returns the project, the current timeline, per-track metadata, clips, and optional `--include-transcript` spoken text and speakers. `serval audit` returns a read-only conform health report: offline media, retimed and reversed clips, resolution and FPS mismatches, active takes, and compound clips. `serval fusion`, `serval grade` (timeline, clip, photo, node stack layers, or timecode/track lookup), `serval luts` (including `--read` for DCTL source files), and `serval jobs` read Fusion comps, node graphs with active color management, LUT/DCTL files, and the status of AI and render jobs.
-- **One call runs a batch of edits.** `serval do` takes a JSON list of operations and runs them in one round trip. It knows 87 operations, from trims, speed changes, fades, and transitions to CDL grades, markers, render jobs, take-based conform, Fusion comp edits, LUT/DCTL files, transcriptions, and Resolve's AI jobs. By default a batch stops on the first failing operation (including structured `ok: false` results); pass `--continue-on-error` to keep going.
+- **One call runs a batch of edits.** `serval do` takes a JSON list of operations and runs them in one round trip. It knows 94 operations, from trims, speed changes, fades, and transitions to CDL grades, markers, edits inside compound clips, render jobs, take-based conform, Fusion comp edits, LUT/DCTL files, transcriptions, and Resolve's AI jobs. By default a batch stops on the first failing operation (including structured `ok: false` results); pass `--continue-on-error` to keep going.
 - **Every write can be previewed and backed up.** `--dry-run` reports what would change and writes nothing to Resolve. `--snapshot` duplicates the timeline first. Serval never calls `SaveProject()` on its own.
 - **The agent can see the result.** `serval frame` and `serval thumbs` export a frame or a labelled contact sheet with Resolve's native `ExportFrame` and `ExportThumbnails`, across timelines (including timecode bounds), timeline items, media pool clips, and photo albums, on any page. `serval diff` compares two timelines frame by frame with PSNR.
 - **API lookup without Resolve.** `serval api` searches the local `DaVinciResolveScript.pyi`, `FusionTools.md`, and ResolveMCP's `fusion_api.pyi` and `ui_api.pyi` (`--stub resolve|fusion|ui|all`) in Rust, in about 6 ms. `serval api --doc` and `--changelog` read the local Developer README, the DCTL and Fusion tool references, and the scripting changelog.
@@ -92,6 +92,7 @@ Each row is a behavior of Resolve 21.2 that breaks naive scripts, and what Serva
 | `AppendToTimeline` overwrites clips that already occupy the target slot. | `batch_append` checks the target track first and blocks a collision, or reports it in `--dry-run`. |
 | `MoveClips` can drop items in large batches. | `batch_move_clips` moves at most 60 clips per call and reads back every clip's new folder. |
 | `SetRenderSettings` returns `False` when it receives `ReplaceExistingFilesInPlace`, and `MarkOut` is inclusive. | Serval removes that key with a warning and sets `MarkOut` to `endFrame - 1`. |
+| On a compound clip (21.2.2), `SetTrackLock`, `SetTrackEnable`, `DeleteClips` and `SetCurrentTimecode` only work after `OpenInTimeline` opens it in a timeline tab. | The `compound_*` ops that need it open the compound clip, then switch back to the original timeline and page and report `restored`. |
 | Some operations, such as `ApplyAutoColor`, do nothing outside the Color page. | Serval switches to the page the operation needs and switches back afterwards. |
 | Resolve's script objects return `None` for a method they do not have, so a typo surfaces later as `'NoneType' object is not callable`. | Operations fail with `UNSUPPORTED_API`, naming the class and method. `serval exec` adds a fix that points to `serval api`. |
 | After a Text+ is extended, `SetInput` without a time does nothing, because the comp's current time is past its range. | `fusion_set_inputs` always passes the comp's render start, or the `time` you give, and reads every value back. |
@@ -101,7 +102,7 @@ Each row is a behavior of Resolve 21.2 that breaks naive scripts, and what Serva
 
 ## Requirements and platforms
 
-- DaVinci Resolve **Studio** 21.2 or later. 21.2.1 or later is needed for `SetStart`, `SetEnd`, `Folder.SetName`, `DecomposeInPlace`, and the 21.2.1 render flags.
+- DaVinci Resolve **Studio** 21.2 or later. 21.2.1 or later is needed for `SetStart`, `SetEnd`, `Folder.SetName`, `DecomposeInPlace`, and the 21.2.1 render flags. The `compound_*` ops and the compound clip contents in `inspect --edit` need 21.2.2; on 21.2.1, `inspect` leaves the contents out.
 - External scripting turned on in Resolve: **Preferences > System > General > External scripting using > Local**.
 - A Rust toolchain (`cargo`) to build the CLI.
 
@@ -171,7 +172,7 @@ serval inspect --window 30          # clips within 30 seconds of the playhead
 serval inspect --all-clips --rich   # every clip, with composite mode and link count
 serval audit                        # read-only conform health report
 serval audit --history 20           # the newest 20 audit log entries
-serval inspect --edit --tracks V1,A1 --range 01:00:00:00..01:00:10:00   # source range, speed, fades, clip markers
+serval inspect --edit --tracks V1,A1 --range 01:00:00:00..01:00:10:00   # source range, speed, fades, clip markers, compound clip contents
 serval inspect --include-transcript # clip-mapped transcription text and speakers
 serval grade --target V1:0          # node graph and color management (--source item|timeline|photo, --layer N, --tc TC, --track N)
 serval luts --read Film/look.dctl   # read a DCTL source file under Resolve's LUT folder
