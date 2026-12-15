@@ -20,7 +20,7 @@ DaVinci Resolve Studio 21.2+
 ## 能做什么
 
 - **一次调用读完整个工作区。** `serval inspect` 返回项目、当前时间线、每条轨道的元数据、片段，以及可选的 `--include-transcript` 转写文本与说话人。`serval audit` 返回只读的 conform 体检报告，包括离线素材、变速和倒放片段、分辨率和帧率不一致、启用中的 take，以及复合片段。`serval fusion`、`serval grade`（支持时间线、片段、照片、节点栈层及按时间码/轨道选片）、`serval luts`（含 `--read` 读取 DCTL 源文件）和 `serval jobs` 分别读取 Fusion 合成、带当前色彩管理设置的节点图、LUT/DCTL 文件，以及 AI 任务和渲染任务的状态。
-- **一次调用跑完一批编辑。** `serval do` 接收一个 JSON 操作列表，一次往返全部执行。它支持 88 种操作，覆盖修剪、变速、淡入淡出、转场、CDL 调色（含 ASC `.cc`/`.ccc`/`.cdl` 文件）、标记、渲染任务、基于 take 的 conform、Fusion 合成编辑、LUT/DCTL 文件、转写读取和 Resolve 的 AI 任务。默认在首个操作失败（包括返回结构化 `ok: false`）时停止后续步骤；传入 `--continue-on-error` 可继续执行。
+- **一次调用跑完一批编辑。** `serval do` 接收一个 JSON 操作列表，一次往返全部执行。它支持 95 种操作，覆盖修剪、变速、淡入淡出、转场、CDL 调色（含 ASC `.cc`/`.ccc`/`.cdl` 文件）、标记、复合片段内部编辑、渲染任务、基于 take 的 conform、Fusion 合成编辑、LUT/DCTL 文件、转写读取和 Resolve 的 AI 任务。默认在首个操作失败（包括返回结构化 `ok: false`）时停止后续步骤；传入 `--continue-on-error` 可继续执行。
 - **每次写入都能先预览、先备份。** `--dry-run` 只报告会改什么，不向 Resolve 写入任何东西。`--snapshot` 先复制一份时间线。Serval 从不自行调用 `SaveProject()`。
 - **agent 能看到结果。** `serval frame` 和 `serval thumbs` 用 Resolve 原生的 `ExportFrame` 和 `ExportThumbnails` 导出单帧或带标注的缩略图拼板，支持时间线（含时间码范围）、时间线片段、媒体池源片和相册，在任何页面都能用。`serval diff` 用 PSNR 逐帧比较两条时间线。
 - **不开 Resolve 也能查 API。** `serval api` 用 Rust 搜索本地的 `DaVinciResolveScript.pyi`、`FusionTools.md`，以及 ResolveMCP 自带的 `fusion_api.pyi` 和 `ui_api.pyi`（`--stub resolve|fusion|ui|all`），约 6 ms。`serval api --doc` 和 `--changelog` 读取本地 Developer 目录里的 README、DCTL 与 Fusion 工具参考，以及脚本 API 更新日志。
@@ -92,6 +92,7 @@ Intel Core i9-14900K，DaVinci Resolve Studio 21.2.1.7，本地项目库，2026-
 | `AppendToTimeline` 会覆盖目标位置上已有的片段。 | `batch_append` 先检查目标轨道，遇到冲突就拦下，或在 `--dry-run` 里报告。 |
 | `MoveClips` 大批量移动时可能漏掉片段。 | `batch_move_clips` 每次最多移动 60 个片段，并逐个读回片段所在的文件夹。 |
 | `SetRenderSettings` 收到 `ReplaceExistingFilesInPlace` 时会返回 `False`，`MarkOut` 是闭区间。 | Serval 去掉这个键并给出警告，`MarkOut` 设为 `endFrame - 1`。 |
+| 对复合片段（21.2.2），`SetTrackLock`、`SetTrackEnable`、`DeleteClips` 和 `SetCurrentTimecode` 要先用 `OpenInTimeline` 在时间线标签页里打开才会生效。 | 需要打开的 `compound_*` 操作会先打开复合片段，完成后切回原时间线和原页面，并返回 `restored`。 |
 | 有些操作（比如 `ApplyAutoColor`）不在调色页面时不起作用。 | Serval 切到操作需要的页面，完成后切回原页面。 |
 | Resolve 的脚本对象遇到不存在的方法名时返回 `None`，拼错的方法名要到调用时才报 `'NoneType' object is not callable`。 | 操作返回 `UNSUPPORTED_API`，并写明类名和方法名。`serval exec` 会附上提示，建议用 `serval api` 核对。 |
 | Text+ 延长后，不带时间参数的 `SetInput` 不起作用，因为合成的当前时间已经超出范围。 | `fusion_set_inputs` 总是传入合成的渲染起点（或你给的 `time`），并逐个读回检查。 |
@@ -101,7 +102,7 @@ Intel Core i9-14900K，DaVinci Resolve Studio 21.2.1.7，本地项目库，2026-
 
 ## 环境要求与平台
 
-- DaVinci Resolve **Studio** 21.2 或更高版本。`SetStart`、`SetEnd`、`Folder.SetName`、`DecomposeInPlace` 和 21.2.1 新增的渲染选项需要 21.2.1 或更高版本。
+- DaVinci Resolve **Studio** 21.2 或更高版本。`SetStart`、`SetEnd`、`Folder.SetName`、`DecomposeInPlace` 和 21.2.1 新增的渲染选项需要 21.2.1 或更高版本。`compound_*` 操作和 `inspect --edit` 里的复合片段内容需要 21.2.2；在 21.2.1 上，`inspect` 不输出这部分内容。
 - 在 Resolve 里打开外部脚本：**偏好设置 > 系统 > 常规 > 外部脚本使用 > 本地**。
 - 用 Rust 工具链（`cargo`）编译 CLI。
 
@@ -171,7 +172,7 @@ serval inspect --window 30          # 播放头前后 30 秒内的片段
 serval inspect --all-clips --rich   # 全部片段，含合成模式和链接数
 serval audit                        # 只读的 conform 体检报告
 serval audit --history 20           # 最新的 20 条审计日志
-serval inspect --edit --tracks V1,A1 --range 01:00:00:00..01:00:10:00   # 源范围、速度、淡入淡出、片段标记
+serval inspect --edit --tracks V1,A1 --range 01:00:00:00..01:00:10:00   # 源范围、速度、淡入淡出、片段标记、复合片段内容
 serval inspect --include-transcript # 按片段区间映射的转写文本和说话人
 serval grade --target V1:0          # 节点图和色彩管理（支持 --source item|timeline|photo、--layer N、--tc TC、--track N）
 serval luts --read Film/look.dctl   # 读取 Resolve LUT 目录下的 DCTL 源文件

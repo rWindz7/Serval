@@ -575,3 +575,91 @@ type(project).RefreshLUTList = None
         ):
             s.fails(spec, "UNSUPPORTED_API")
         s.fails({"op": "write_lut_file", "name": "fx.dctl", "content": "DEFINE_DCTL"}, "UNSUPPORTED_API", "--dry-run")
+
+
+_CC = "result = project._mpis['compound'].compound"
+_CC_STATE = _CC + """
+cc = result
+result = {
+    'cur': project.GetCurrentTimeline().GetName(), 'page': resolve.GetCurrentPage(), 'opens': cc.open_calls,
+    'locked': cc._track_locked['video'], 'enabled': cc._track_enabled['video'], 'names': cc._track_names['video'],
+    'name': cc.GetName(), 'markers': sorted(cc._markers), 'inner': [c.GetUniqueId() for c in cc._tracks['video'][1]],
+}"""
+
+
+def test_inspect_edit_lists_compound_clip_contents():
+    with Serval() as s:
+        tl = s.data("inspect", "--edit", "--all-clips")["timeline"]
+        by_id = {c["id"]: c for c in tl["clips"]}
+        assert by_id["v2-comp"]["compoundId"] == by_id["a1-comp"]["compoundId"] == "cc-0007"
+        assert "compoundId" not in by_id["v1-0"]
+        assert list(tl["compounds"]) == ["cc-0007"], tl["compounds"]
+        cc = tl["compounds"]["cc-0007"]
+        assert (cc["name"], cc["startFrame"], cc["endFrame"]) == ("Compound_01", 0, 100)
+        assert [(d["track"], d["name"], d["clips"]) for d in cc["trackDetails"]["video"]] == [("V1", "Inner V1", 2), ("V2", "Inner V2", 0)]
+        assert [(c["id"], c["track"], c["src"]) for c in cc["clips"]] == [
+            ("cc-v1-0", "V1", [0, 60]), ("cc-v1-1", "V1", [0, 40]), ("cc-a1-0", "A1", [10, 130]),
+        ], cc["clips"]
+        assert cc["markers"] == [{"frame": 10, "color": "Red", "name": "Inner", "duration": 1, "customData": "cd-inner"}]
+        assert "compounds" not in s.data("inspect")["timeline"]
+
+
+def test_compound_ops_open_then_restore_timeline_and_page():
+    with Serval() as s:
+        s.op({"op": "open_page", "page": "color"})
+        dry = s.op({"op": "compound_set_track_locked", "compound": "V2:1", "trackType": "video", "trackIndex": 2, "locked": True}, "--dry-run")
+        assert dry["compound"] == {"id": "cc-0007", "name": "Compound_01", "itemId": "v2-comp"} and dry["opensInTimeline"] is True, dry
+        assert s.exec(_CC_STATE)["opens"] == 0
+
+        res = s.do([
+            {"op": "compound_set_track_locked", "compound": "V2:1", "trackType": "video", "trackIndex": 2, "locked": True},
+            {"op": "compound_set_track_name", "compound": "A1:1", "trackType": "video", "trackIndex": 1, "name": "Hero"},
+            {"op": "compound_rename", "compound": "V2:1", "name": "Compound_Renamed"},
+        ])
+        locked, named, renamed = (r["result"] for r in res["data"]["results"])
+        assert locked["ok"] and locked["restored"] and locked["compound"]["id"] == "cc-0007", locked
+        enabled = s.op({"op": "compound_set_track_enabled", "compound": {"ids": ["v2-comp", "a1-comp"]}, "tracks": [
+            {"trackType": "video", "trackIndex": 1, "enabled": False}, {"trackType": "video", "trackIndex": 9, "enabled": False},
+        ]}, expect_ok=False)
+        assert enabled["updated"] == 1 and enabled["failed"][0]["trackIndex"] == 9 and enabled["restored"], enabled
+        assert named["ok"] and "restored" not in named and renamed == {**renamed, "ok": True, "name": "Compound_Renamed"}, (named, renamed)
+        st = s.exec(_CC_STATE)
+        assert (st["cur"], st["page"], st["opens"]) == ("Main Cut", "color", 2), st
+        assert st["locked"]["2"] is True and st["enabled"]["1"] is False and st["names"]["1"] == "Hero" and st["name"] == "Compound_Renamed", st
+
+
+def test_compound_markers_and_inner_clip_delete():
+    with Serval() as s:
+        s.do([
+            {"op": "compound_add_marker", "compound": "V2:1", "frameId": 20, "color": "Blue", "name": "N", "customData": "cd-20"},
+            {"op": "compound_delete_marker", "compound": "V2:1", "customData": "cd-inner"},
+        ])
+        assert s.exec(_CC_STATE)["markers"] == [20]
+        s.op({"op": "compound_delete_marker", "compound": "V2:1", "color": "Blue"})
+        s.fails({"op": "compound_delete_marker", "compound": "V2:1", "frame": 20, "color": "Blue"}, "INVALID_PARAMS")
+
+        dry = s.op({"op": "compound_delete_clips", "compound": "V2:1", "target": "V1:1"}, "--dry-run")
+        assert dry["targets"] == [{"id": "cc-v1-1", "name": "A002_REV.mov"}] and dry["opensInTimeline"] is True, dry
+        dele = s.op({"op": "compound_delete_clips", "compound": "V2:1", "target": "V1:1"})
+        assert dele["ok"] and dele["count"] == 1 and dele["restored"], dele
+        st = s.exec(_CC_STATE)
+        assert st["markers"] == [] and st["inner"] == ["cc-v1-0"] and st["cur"] == "Main Cut", st
+
+        s.fails({"op": "compound_rename", "compound": "V1:0", "name": "X"}, "NOT_COMPOUND_CLIP")
+        s.fails({"op": "compound_delete_clips", "compound": "V2:1"}, "INVALID_PARAMS")
+
+
+def test_compound_detection_prefers_get_compound_clip_and_degrades_on_21_2_1():
+    with Serval() as s:
+        s.exec("project._mpis['compound']._props['Type'] = 'Timeline'")
+        dec = s.op({"op": "decompose_compound", "target": {"ids": ["v2-comp"]}}, "--dry-run")
+        assert dec["wouldDecompose"] == 1, dec
+
+    with Serval() as s:
+        s.exec("type(timeline.GetItemListInTrack('video', 1)[0]).GetCompoundClip = None")
+        tl = s.data("inspect", "--edit", "--all-clips")["timeline"]
+        assert "compounds" not in tl and not any("compoundId" in c for c in tl["clips"]), tl
+        err = s.fails({"op": "compound_rename", "compound": "V2:1", "name": "X"}, "UNSUPPORTED_API")
+        assert err["errorDetail"]["details"] == {"class": "TimelineItem", "method": "GetCompoundClip"}, err
+        dec = s.op({"op": "decompose_compound", "target": {"ids": ["v2-comp", "v1-0"]}}, "--dry-run")
+        assert dec["targets"] == [{"id": "v2-comp", "name": "Compound_01"}] and dec["skippedNonCompounds"][0]["id"] == "v1-0", dec

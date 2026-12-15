@@ -42,7 +42,7 @@ COMMANDS:
   inspect [--window SEC] [--max-clips N] [--all-clips] [--rich] [--edit] [--include-transcript]
           [--tracks V1,A2] [--range A..B] [--media] [--markers] [--render] [--all] [--timeline NAME]
                                           One-shot compact workspace snapshot (includes per-track metadata);
-                                          --edit adds source range, speed, fades, clip markers and flags;
+                                          --edit adds source range, speed, fades, clip markers, flags and compound clip contents;
                                           --include-transcript adds clip-mapped spoken words and speakers;
                                           --range takes frames or timecodes and keeps overlapping clips
   audit [--timeline NAME | --history [N]] Read-only conform health check, or tail local JSONL write audit log

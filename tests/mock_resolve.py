@@ -47,6 +47,7 @@ class MockMediaPoolItem:
         if online_status is not None:
             self._props["Online Status"] = online_status
         self._transcription = transcription
+        self.compound = None
         self.replace_calls = []
         self.transcribe_calls = []
         self.transcription_calls = []
@@ -64,6 +65,7 @@ class MockMediaPoolItem:
         self.transcription_calls.append(bool(useNestedClipTranscription))
         return self._transcription
     def GetName(self): return self._name
+    def GetCompoundClip(self): return self.compound
     def GetClipProperty(self, k=None):
         if k is None:
             return dict(self._props)
@@ -301,6 +303,9 @@ class MockItem(MockFusionHost):
     def GetMediaPoolItem(self):
         self._check_valid()
         return self._mpi
+    def GetCompoundClip(self):
+        self._check_valid()
+        return self._mpi.compound if self._mpi is not None else None
     def GetStart(self): return self._start
     def GetEnd(self): return self._end
     def GetDuration(self): return self._end - self._start
@@ -633,6 +638,70 @@ class MockTimeline:
             fh.write(f"FAKESHEET:{frames}".encode())
         return {"success": True, "width": 1280, "height": 720, "columns": 2, "rows": 2, "cellWidth": 640, "cellHeight": 360}
 
+class MockCompoundClip(MockTimeline):
+    """Resolve 21.2.2: track lock/enable, DeleteTrack, DeleteClips, DeleteGaps and SetCurrentTimecode
+    return False unless the compound clip is open. The mock opens it as the current timeline and Edit page,
+    so a test fails if an op forgets to open it or to switch back."""
+
+    def __init__(self, proj, mpi, mpis):
+        MockTimeline.__init__(self, mpi.GetName(), proj=proj, empty=True)
+        self._uid = "cc-0007"
+        self._mpi = mpi
+        self._tc = "00:00:00:00"
+        self._markers = {10: {"color": "Red", "name": "Inner", "note": "", "duration": 1, "customData": "cd-inner"}}
+        self._tracks = {
+            "video": {
+                1: [
+                    MockItem("cc-v1-0", "A001_RAW.MOV", 0, 60, "video", 1, mpi=mpis["raw"], left_offset=0, src_start=0, src_end=60),
+                    MockItem("cc-v1-1", "A002_REV.mov", 60, 100, "video", 1, mpi=mpis["rev"], left_offset=0, src_start=0, src_end=40),
+                ],
+                2: [],
+            },
+            "audio": {1: [MockItem("cc-a1-0", "A001_RAW.MOV", 0, 60, "audio", 1, mpi=mpis["raw"], left_offset=0)]},
+            "subtitle": {},
+        }
+        self._track_names = {"video": {1: "Inner V1", 2: "Inner V2"}, "audio": {1: "Inner A1"}, "subtitle": {}}
+        self._track_enabled = {"video": {1: True, 2: True}, "audio": {1: True}, "subtitle": {}}
+        self._track_locked = {"video": {1: False, 2: False}, "audio": {1: False}, "subtitle": {}}
+        self.open_calls = 0
+
+    def _is_open(self): return self._proj.GetCurrentTimeline() is self
+    def GetStartFrame(self): return 0
+    def GetEndFrame(self): return 100
+    def GetMediaPoolItem(self): return self._mpi
+    def SetName(self, name):
+        self._name = self._mpi._name = name
+        return True
+    def OpenInTimeline(self):
+        self.open_calls += 1
+        self._proj._current = self
+        _INSTANCE._page = "edit"
+        return True
+    def SetTrackEnable(self, tt, idx, en): return self._is_open() and MockTimeline.SetTrackEnable(self, tt, idx, en)
+    def SetTrackLock(self, tt, idx, lk): return self._is_open() and MockTimeline.SetTrackLock(self, tt, idx, lk)
+    def SetCurrentTimecode(self, tc): return self._is_open() and MockTimeline.SetCurrentTimecode(self, tc)
+    def DeleteGaps(self): return self._is_open() and MockTimeline.DeleteGaps(self)
+    def DeleteClips(self, items, ripple=False):
+        if not self._is_open():
+            return False
+        for track in self._tracks.values():
+            for idx, clips in track.items():
+                track[idx] = [c for c in clips if c not in items]
+        return MockTimeline.DeleteClips(self, items, ripple)
+    def AddMarker(self, frame, color, name, note, dur, custom=None):
+        if frame in self._markers:
+            return False
+        self._markers[frame] = {"color": color, "name": name, "note": note, "duration": dur, "customData": custom or ""}
+        return True
+    def DeleteMarkersByColor(self, color):
+        hits = [f for f, m in self._markers.items() if color == "All" or m["color"] == color]
+        for f in hits:
+            del self._markers[f]
+        return bool(hits)
+    def DeleteMarkerByCustomData(self, data):
+        hit = next((f for f, m in self._markers.items() if m.get("customData") == data), None)
+        return hit is not None and self._markers.pop(hit) is not None
+
 class MockPhoto:
     def __init__(self, uid="photo-1", name="Still_01.jpg"):
         self._uid = uid
@@ -821,6 +890,7 @@ class MockProject:
         self._current = MockTimeline("Main Cut", self._mpis, proj=self)
         self._secondary = MockTimeline("Secondary Cut", self._mpis, proj=self, empty=True)
         self._timelines = [self._current, self._secondary]
+        self._mpis["compound"].compound = MockCompoundClip(self, self._mpis["compound"], self._mpis)
         self._mp = MockMediaPool(self, self._mpis)
         self._rendering = False
         self._render_mode = 1

@@ -99,6 +99,11 @@ def is_compound_clip(clip_type: Any) -> bool:
     return str(clip_type or "").strip().lower() in _COMPOUND_TYPES
 
 
+def compound_of(item: Any) -> Any:
+    getter = getattr(item, "GetCompoundClip", None)
+    return safe(getter) if getter is not None else None
+
+
 def is_virtual_clip(clip_type: Any) -> bool:
     return str(clip_type or "").strip().lower() in _VIRTUAL_CLIP_TYPES
 

@@ -238,9 +238,8 @@ def op_set_clip_color(resolve: Any, spec: Dict[str, Any]) -> Any:
     return res
 
 
-def op_add_marker(resolve: Any, spec: Dict[str, Any]) -> Any:
-    tl = get_timeline(resolve, spec.get("timeline"))
-    marker_args: Tuple[Any, ...] = (
+def marker_args(spec: Dict[str, Any]) -> Tuple[Any, ...]:
+    args: Tuple[Any, ...] = (
         spec["frame"],
         str(spec.get("color", "Blue")),
         str(spec.get("name", "")),
@@ -248,10 +247,16 @@ def op_add_marker(resolve: Any, spec: Dict[str, Any]) -> Any:
         int(spec.get("duration", 1)),
     )
     if spec.get("customData") is not None:
-        marker_args += (spec["customData"],)
+        args += (spec["customData"],)
+    return args
+
+
+def op_add_marker(resolve: Any, spec: Dict[str, Any]) -> Any:
+    tl = get_timeline(resolve, spec.get("timeline"))
+    args = marker_args(spec)
     if spec.get("target") is not None:
-        return apply_to_items(resolve_target_items(tl, spec["target"]), lambda it: it.AddMarker(*marker_args))
-    return {"ok": bool(tl.AddMarker(*marker_args))}
+        return apply_to_items(resolve_target_items(tl, spec["target"]), lambda it: it.AddMarker(*args))
+    return {"ok": bool(tl.AddMarker(*args))}
 
 
 def op_delete_marker(resolve: Any, spec: Dict[str, Any]) -> Any:

@@ -148,28 +148,43 @@ def op_add_track(resolve: Any, spec: Dict[str, Any]) -> Any:
     return {"ok": bool(tl.AddTrack(tt, sub) if sub else tl.AddTrack(tt))}
 
 
-def track_op(apply: Callable[[Any, str, int, Dict[str, Any]], Any]) -> Callable[[Any, Dict[str, Any]], Any]:
-    def run(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-        tl = get_timeline(resolve, spec.get("timeline"))
-        entries = spec.get("tracks") or [spec]
-        updated = 0
-        failed_entries: List[Dict[str, Any]] = []
-        for entry in entries:
-            tt = entry["trackType"]
-            ti = entry["trackIndex"]
-            if bool(apply(tl, tt, ti, entry)):
-                updated += 1
-            else:
-                failed_entries.append({"trackType": tt, "trackIndex": ti, "error": "Resolve call returned False"})
-        return {
-            "ok": len(failed_entries) == 0,
-            "updated": updated,
-            "total": len(entries),
-            "failedCount": len(failed_entries),
-            "failed": failed_entries,
-        }
+TrackApply = Callable[[Any, str, int, Dict[str, Any]], Any]
 
-    return run
+
+def apply_tracks(container: Any, spec: Dict[str, Any], apply: TrackApply) -> Dict[str, Any]:
+    entries = spec.get("tracks") or [spec]
+    updated = 0
+    failed_entries: List[Dict[str, Any]] = []
+    for entry in entries:
+        tt = entry["trackType"]
+        ti = entry["trackIndex"]
+        if bool(apply(container, tt, ti, entry)):
+            updated += 1
+        else:
+            failed_entries.append({"trackType": tt, "trackIndex": ti, "error": "Resolve call returned False"})
+    return {
+        "ok": len(failed_entries) == 0,
+        "updated": updated,
+        "total": len(entries),
+        "failedCount": len(failed_entries),
+        "failed": failed_entries,
+    }
+
+
+def track_op(apply: TrackApply) -> Callable[[Any, Dict[str, Any]], Any]:
+    return lambda resolve, spec: apply_tracks(get_timeline(resolve, spec.get("timeline")), spec, apply)
+
+
+def set_track_name(container: Any, tt: str, ti: int, entry: Dict[str, Any]) -> Any:
+    return container.SetTrackName(tt, ti, str(entry["name"]))
+
+
+def set_track_enabled(container: Any, tt: str, ti: int, entry: Dict[str, Any]) -> Any:
+    return container.SetTrackEnable(tt, ti, bool(entry["enabled"]))
+
+
+def set_track_locked(container: Any, tt: str, ti: int, entry: Dict[str, Any]) -> Any:
+    return container.SetTrackLock(tt, ti, bool(entry["locked"]))
 
 
 def insert_op(method: str, takes_name: bool = True) -> Callable[[Any, Dict[str, Any]], Any]:

@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from media_pool import clip_frame_count, clip_prop, clip_props, iter_clips, iter_folders
+from media_pool import clip_frame_count, clip_prop, clip_props, compound_of, iter_clips, iter_folders
 from resolve_core import (
     ALL_TRACK_TYPES,
     ServalError,
@@ -145,7 +145,7 @@ def _clip_summary(
     end: Any,
     *,
     rich: bool = False,
-    edit: bool = False,
+    compounds: Optional[Dict[Any, Dict[str, Any]]] = None,
     transcripts: Optional[Dict[Any, List[Tuple[Optional[str], List[Tuple[int, int, str]]]]]] = None,
     active_range: Tuple[float, float] = (float("-inf"), float("inf")),
 ) -> Dict[str, Any]:
@@ -178,8 +178,8 @@ def _clip_summary(
         summary["opacity"] = props.get("Opacity", False)
         summary["fusionCount"] = int(safe(lambda: item.GetFusionCompCount(), 0) or 0)
         summary["linkedCount"] = len(iter_values(safe(lambda: item.GetLinkedItems())))
-    if edit and itype != "transition":
-        summary.update(_edit_fields(item))
+    if compounds is not None and itype != "transition":
+        summary.update(_edit_fields(item, compounds))
     if transcripts is not None and itype != "transition":
         transcript = _item_transcript(item, start, end, summary.get("src"), active_range, transcripts)
         if transcript:
@@ -187,8 +187,50 @@ def _clip_summary(
     return summary
 
 
-def _edit_fields(item: Any) -> Dict[str, Any]:
+def _marker_list(markers: Any) -> List[Dict[str, Any]]:
+    if not isinstance(markers, dict):
+        return []
+    return [
+        {"frame": frame, **{k: v for k, v in info.items() if v not in ("", None)}}
+        for frame, info in sorted(markers.items(), key=lambda kv: float(kv[0]))
+    ]
+
+
+def _compound_entry(cc: Any, compounds: Dict[Any, Dict[str, Any]]) -> Dict[str, Any]:
+    entry: Dict[str, Any] = {
+        "name": safe(cc.GetName),
+        "startFrame": safe(cc.GetStartFrame),
+        "endFrame": safe(cc.GetEndFrame),
+        "trackDetails": {},
+        "clips": [],
+    }
+    for tt in ALL_TRACK_TYPES:
+        entry["trackDetails"][tt] = []
+        for ti in range(1, track_count(cc, tt) + 1):
+            items = track_items(cc, tt, ti)
+            transitions = 0
+            for idx, it in enumerate(items):
+                itype = safe(it.GetType)
+                transitions += itype == "transition"
+                entry["clips"].append(
+                    _clip_summary(it, tt, ti, idx, itype, safe(it.GetStart), safe(it.GetEnd), compounds=compounds)
+                )
+            entry["trackDetails"][tt].append(_track_detail(cc, tt, ti, len(items) - transitions, transitions))
+    markers = _marker_list(safe(cc.GetMarkers))
+    if markers:
+        entry["markers"] = markers
+    return entry
+
+
+def _edit_fields(item: Any, compounds: Dict[Any, Dict[str, Any]]) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
+    cc = compound_of(item)
+    if cc is not None:
+        cc_id = safe(cc.GetUniqueId)
+        out["compoundId"] = cc_id
+        if cc_id not in compounds:
+            compounds[cc_id] = {}
+            compounds[cc_id] = _compound_entry(cc, compounds)
     src = [safe(item.GetSourceStartFrame), safe(item.GetSourceEndFrame)]
     if None not in src:
         out["src"] = src
@@ -201,12 +243,9 @@ def _edit_fields(item: Any) -> Dict[str, Any]:
         for api_key, key in (("FadeIn", "fadeIn"), ("FadeOut", "fadeOut")):
             if fades.get(api_key):
                 out[key] = fades[api_key]
-    markers = safe(item.GetMarkers)
-    if isinstance(markers, dict) and markers:
-        out["markers"] = [
-            {"frame": frame, **{k: v for k, v in info.items() if v not in ("", None)}}
-            for frame, info in sorted(markers.items(), key=lambda kv: float(kv[0]))
-        ]
+    markers = _marker_list(safe(item.GetMarkers))
+    if markers:
+        out["markers"] = markers
     flags = iter_values(safe(item.GetFlagList))
     if flags:
         out["flags"] = flags
@@ -338,6 +377,7 @@ def _inspect_timeline(
         active_hi = min(active_hi, span[1])
     active_range = (active_lo, active_hi)
     transcripts: Optional[Dict[Any, List[Tuple[Optional[str], List[Tuple[int, int, str]]]]]] = {} if include_transcript else None
+    compounds: Optional[Dict[Any, Dict[str, Any]]] = {} if edit else None
 
     for tt in ALL_TRACK_TYPES:
         tcount = track_count(tl, tt)
@@ -377,7 +417,7 @@ def _inspect_timeline(
                         s_f,
                         e_f,
                         rich=rich,
-                        edit=edit,
+                        compounds=compounds,
                         transcripts=transcripts,
                         active_range=active_range,
                     )
@@ -401,6 +441,8 @@ def _inspect_timeline(
         "playheadItem": safe(cur_item.GetName) if cur_item else None,
         "selectedIds": [safe(s.GetUniqueId) for s in sel_items],
     }
+    if compounds:
+        tl_data["compounds"] = compounds
     if markers:
         tl_data["markers"] = safe(tl.GetMarkers) or {}
     return tl_data
