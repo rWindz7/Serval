@@ -368,7 +368,7 @@ def test_color_space_doctor_page_guard_and_audit_log():
         pg = s.data("do", "--stdin", stdin=json.dumps([
             {"op": "open_page", "page": "edit"},
             {"op": "apply_auto_color", "target": "V1:0"},
-            {"op": "set_cdl", "target": "V1:0", "NodeIndex": 2, "cdl": {"slope": "1.02 1.0 1.0", "saturation": "1.05"}},
+            {"op": "set_cdl", "target": "V1:0", "NodeIndex": 2, "fillMissing": True, "cdl": {"slope": "1.02 1.0 1.0", "saturation": "1.05"}},
             {"op": "set_fades", "target": "V1:0", "fade_in": 6, "fade_out": 8},
         ], indent=2))
         assert pg["failed"] == 0, pg
