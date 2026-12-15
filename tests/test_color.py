@@ -69,6 +69,22 @@ def test_thumbs_uniform_sampling():
         assert s.op({"op": "export_thumbnails", "out": out, "count": 2})["frames"] == [0, 599]
 
 
+def test_set_cdl_dry_run_shows_before_and_after():
+    with Serval() as s:
+        written = {"NodeIndex": 1, "Slope": "1.1 1 1", "Offset": "0 0 0", "Power": "1 1 1", "Saturation": 0.9}
+        s.op({"op": "set_cdl", "target": "V1:0", "cdl": written})
+        preview = s.op({"op": "set_cdl", "target": "V1:0", "node": 1, "cdl": {"Slope": "1.2 1 1"}}, "--dry-run")
+        assert preview["node"] == 1 and preview["after"] == {"Slope": "1.2 1 1"}, preview
+        assert preview["omittedKeys"] == ["Offset", "Power", "Saturation"], preview
+        assert preview["targets"] == [
+            {"id": "v1-0", "name": "A001_PROXY.mov", "nodeExists": True, "before": {k: written[k] for k in ("Slope", "Offset", "Power", "Saturation")}},
+        ], preview
+        assert s.data("grade")["nodes"][0]["cdl"]["Slope"] == "1.1 1 1"
+
+        missing = s.op({"op": "set_cdl", "target": "V1:0", "node": 5, "cdl": {"Slope": "1 1 1"}}, "--dry-run")
+        assert missing["targets"][0]["nodeExists"] is False and missing["targets"][0]["before"] is None, missing
+
+
 def test_grade_reads_nodes_and_color_management():
     with Serval() as s:
         s.op({"op": "set_cdl", "target": "V1:0", "cdl": {"NodeIndex": 1, "Slope": "1.1 1 1", "Offset": "0 0 0", "Power": "1 1 1", "Saturation": 0.9}})
