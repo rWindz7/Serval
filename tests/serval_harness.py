@@ -70,6 +70,7 @@ class Serval:
             "SERVAL_DAEMON": DAEMON,
             "SERVAL_MOCK_DVR": mock_path,
             "SERVAL_TEST_TMP": self.tmp,
+            "SERVAL_RESOLVE_LOG_DIR": self.path("resolve-logs"),
             **env,
         }
 

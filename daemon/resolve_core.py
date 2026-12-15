@@ -49,6 +49,56 @@ class StaleHandleError(ServalError):
         )
 
 
+def resolve_answers(handle: Any) -> bool:
+    """Invoke actual Resolve RPCs (never rely on `hasattr` on PyRemoteObject)."""
+    pm = handle.GetProjectManager()
+    if pm is None:
+        return False
+    for method_name in (
+        "GetCurrentProjectLibrary",
+        "GetCurrentDatabase",
+        "GetCurrentProject",
+        "GetProjectListInCurrentFolder",
+    ):
+        try:
+            res = getattr(pm, method_name)()
+        except (AttributeError, TypeError):
+            continue
+        if res is not None:
+            return True
+    return False
+
+
+def _resolve_log_dir() -> Optional[str]:
+    custom = os.environ.get("SERVAL_RESOLVE_LOG_DIR")
+    if custom:
+        return custom
+    if sys.platform == "darwin":
+        return os.path.expanduser("~/Library/Application Support/Blackmagic Design/DaVinci Resolve/logs")
+    if sys.platform == "win32":
+        return os.path.join(os.environ.get("APPDATA", ""), "Blackmagic Design", "DaVinci Resolve", "Support", "logs")
+    return None
+
+
+def resolve_crash() -> Optional[Dict[str, str]]:
+    """Resolve rotates ResolveDebug.txt on launch, so a crash dump in it means the last session crashed."""
+    log_dir = _resolve_log_dir()
+    if not log_dir:
+        return None
+    path = os.path.join(log_dir, "ResolveDebug.txt")
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(max(0, os.path.getsize(path) - 65536))
+            tail = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    dump = tail.rfind("[CRASH DUMP]")
+    if dump < 0:
+        return None
+    when = next((line[6:].split(" - ")[0].strip() for line in tail[dump:].splitlines() if line.startswith("#TIME ")), "unknown time")
+    return {"crashLog": path, "crashTime": when}
+
+
 def require(
     spec: Dict[str, Any],
     key: str,

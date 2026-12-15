@@ -68,6 +68,23 @@ def test_wedged_and_stale_handles():
         s.exec("resolve.stale = True; result = True")
         s.do_err("CONNECTION_LOST", [{"op": "save_project"}])
 
+    with Serval("mock_stale.py", SERVAL_AUDIT_LOG="off") as s:
+        crashed = s.err("CONNECTION_LOST", "exec", "--code", "resolve.stale = True\nresolve.GetVersionString()()")
+        detail = crashed["errorDetail"]
+        assert "stopped answering" in detail["message"] and "logs/ResolveDebug.txt" in detail["message"], detail
+        assert "misspelled" not in detail.get("fix", ""), detail
+        assert s.data("status")["library"]["ProjectLibraryName"] == "FreshLib"
+
+
+def test_crash_after_a_command_names_that_command():
+    with Serval("mock_crash.py", SERVAL_AUDIT_LOG="off", SERVAL_HANDSHAKE_TIMEOUT="2") as s:
+        os.makedirs(s.path("resolve-logs"), exist_ok=True)
+        assert s.exec("resolve.crash_soon(); result = 'returned'") == "returned"
+        for cmd in ("status", "inspect"):
+            detail = s.err("RESOLVE_NOT_RUNNING", cmd)["errorDetail"]
+            assert "the previous command `exec`, so that command likely triggered it" in detail["message"], (cmd, detail)
+            assert detail["details"]["afterCommand"]["cmd"] == "exec", (cmd, detail)
+
 
 def test_missing_param_fix_is_uniform():
     with Serval(SERVAL_AUDIT_LOG="off") as s:
@@ -165,6 +182,12 @@ def test_exec_base_exceptions_and_streams():
         assert res["ok"] is False and res["errorDetail"]["code"] == "RESOLVE_NOT_RUNNING", res
         assert res["errorDetail"]["details"]["lastError"].startswith("KeyboardInterrupt"), res
         assert ms < 1500, ms
+
+        s.write("resolve-logs/ResolveDebug.txt", "UI | INFO | ok\n\n==========[CRASH DUMP]==========\n#TIME Tue Dec 15 00:01:04 2026 - Uptime 00:00:23 (hh:mm:ss)\nSignal Number = 11\n")
+        crashed = s.err("RESOLVE_NOT_RUNNING", "status")["errorDetail"]
+        assert crashed["message"] == "DaVinci Resolve crashed (Tue Dec 15 00:01:04 2026) and is not running.", crashed
+        assert "serval launch" in crashed["fix"] and "External scripting" not in crashed["fix"], crashed
+        assert crashed["details"]["crashLog"] == os.path.join(s.path("resolve-logs"), "ResolveDebug.txt"), crashed
 
 
 def test_snapshot_and_audit_integrity():

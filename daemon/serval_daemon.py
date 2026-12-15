@@ -30,7 +30,7 @@ import jobs  # noqa: E402
 import read_cmds  # noqa: E402
 import wf_conform  # noqa: E402
 from file_lock import acquire_lock, release_lock  # noqa: E402
-from resolve_core import ServalError  # noqa: E402
+from resolve_core import ServalError, resolve_answers, resolve_crash  # noqa: E402
 from timed_call import call_with_timeout  # noqa: E402
 
 
@@ -182,29 +182,9 @@ class ResolveSession:
     def invalidate(self) -> None:
         self._resolve = None
 
-    @staticmethod
-    def _probe_liveness_sync(handle: Any) -> bool:
-        """Invoke actual Resolve RPCs (never rely on `hasattr` on PyRemoteObject)."""
-        pm = handle.GetProjectManager()
-        if pm is None:
-            return False
-        for method_name in (
-            "GetCurrentProjectLibrary",
-            "GetCurrentDatabase",
-            "GetCurrentProject",
-            "GetProjectListInCurrentFolder",
-        ):
-            try:
-                res = getattr(pm, method_name)()
-            except (AttributeError, TypeError):
-                continue
-            if res is not None:
-                return True
-        return False
-
     @classmethod
     def _check_liveness(cls, handle: Any, *, timeout: float = 5.0) -> bool:
-        probe = call_with_timeout(lambda: cls._probe_liveness_sync(handle), timeout=timeout)
+        probe = call_with_timeout(lambda: resolve_answers(handle), timeout=timeout)
         if not probe.done():
             raise ServalError(
                 "Timed out checking DaVinci Resolve liveness (ProjectManager RPC hung; instance may have a modal dialog).",
@@ -254,6 +234,15 @@ class ResolveSession:
                 if h is not None:
                     return h
 
+        crash = resolve_crash()
+        if crash:
+            raise ServalError(
+                f"DaVinci Resolve crashed ({crash['crashTime']}) and is not running.",
+                code="RESOLVE_NOT_RUNNING",
+                fix=f"Start it with `serval launch`, then run `serval inspect` to check what the last commands changed before retrying them. The crash dump is at the end of {crash['crashLog']}.",
+                retryable=True,
+                details=crash,
+            )
         msg = "DaVinci Resolve is not running or external scripting is disabled."
         details: Optional[Dict[str, Any]] = None
         if last_exc is not None:
@@ -375,6 +364,33 @@ def _drain(conn: socket.socket) -> None:
         pass
 
 
+# A call that crashes Resolve can still return to the script, and the process
+# exits about 0.1 s later, so the command that made the call answers OK.
+_CRASH_TRIGGER_WINDOW_SEC = 10
+
+
+def _name_crash_trigger(exc: ServalError, previous: Optional[Tuple[str, float, float]]) -> ServalError:
+    crash_time = (exc.details or {}).get("crashTime")
+    if previous is None or not crash_time:
+        return exc
+    cmd, started, ended = previous
+    try:
+        crashed = time.mktime(time.strptime(crash_time, "%a %b %d %H:%M:%S %Y"))
+    except ValueError:
+        return exc
+    if not started - 1 <= crashed <= ended + _CRASH_TRIGGER_WINDOW_SEC:
+        return exc
+    secs = max(0, round(crashed - ended))
+    when = f"{secs} s after" if secs else "during or right after"
+    return ServalError(
+        f"{exc} It crashed {when} the previous command `{cmd}`, so that command likely triggered it even though it reported no crash.",
+        code=exc.code,
+        fix=exc.fix,
+        retryable=exc.retryable,
+        details={**(exc.details or {}), "afterCommand": {"cmd": cmd, "secondsAfter": secs}},
+    )
+
+
 class ServalDaemon:
     def __init__(self, socket_path: str, pid_path: str, mock_module: Optional[str] = None) -> None:
         self.socket_path = socket_path
@@ -386,6 +402,7 @@ class ServalDaemon:
         self.should_stop = False
         self._auth_token: Optional[str] = None
         self._socket_ino: Optional[int] = None
+        self._last_command: Optional[Tuple[str, float, float]] = None
 
     def handle_request(self, req: Dict[str, Any]) -> Dict[str, Any]:
         t0 = time.perf_counter()
@@ -422,26 +439,36 @@ class ServalDaemon:
         if command is None:
             raise ServalError(f"Unknown command: {cmd!r}", code="UNKNOWN_COMMAND")
         read_only = command.read_only(args)
+        previous = self._last_command
         for attempt in range(2 if read_only else 1):
-            resolve = self.session.get()
             try:
-                return command.run(resolve, args)
+                resolve = self.session.get()
+            except ServalError as exc:
+                raise _name_crash_trigger(exc, previous)
+            started = time.time()
+            try:
+                result = command.run(resolve, args)
             except Exception as exc:
                 lost = isinstance(exc, ServalError)
                 if lost and exc.code != "CONNECTION_LOST":
+                    self._last_command = (cmd, started, time.time())
                     raise
                 self.session.invalidate()
                 if read_only and attempt == 0:
                     continue
                 if read_only:
                     raise
+                crash = resolve_crash()
                 raise ServalError(
-                    f"Resolve connection {'lost' if lost else 'error'} during mutating command {cmd!r}: {exc}",
+                    f"Resolve connection {'lost' if lost else 'error'} during mutating command {cmd!r}: {exc}"
+                    + (f". DaVinci Resolve crashed ({crash['crashTime']}); the crash dump is at the end of {crash['crashLog']}." if crash else ""),
                     code="CONNECTION_LOST",
                     fix="Do not blindly replay writes; run `serval inspect` to verify timeline state first.",
                     retryable=False,
-                    details=exc.details if lost else None,
+                    details={**((exc.details or {}) if lost else {}), **(crash or {})} or None,
                 ) from exc
+            self._last_command = (cmd, started, time.time())
+            return result
 
     def _is_socket_live(self) -> bool:
         if not os.path.exists(self.socket_path):
