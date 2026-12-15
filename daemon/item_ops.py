@@ -161,10 +161,24 @@ def op_add_transition(resolve: Any, spec: Dict[str, Any]) -> Any:
     if spec.get("duration") is not None:
         opts["duration"] = int(spec["duration"])
     created = []
+    rejected = []
     for it in items:
         tr = it.AddTransition(opts)
-        if tr is not None:
+        if tr is None:
+            rejected.append(safe(it.GetUniqueId))
+        else:
             created.append(safe(tr.GetUniqueId))
+    if rejected:
+        raise ServalError(
+            f"Resolve rejected AddTransition({opts}) on {len(rejected)} of {len(items)} items",
+            code="ADD_TRANSITION_FAILED",
+            fix=(
+                "'type' is Resolve's English API name, not the localized UI label (Resolve has no API to "
+                "list them): copy transitionType and transitionCategory from an existing transition in "
+                "`serval inspect --all-clips`. Also check that the clip has handle media."
+            ),
+            details={"rejected": rejected, "created": created},
+        )
     return {"added": len(created), "ids": created}
 
 
