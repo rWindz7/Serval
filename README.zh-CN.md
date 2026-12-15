@@ -107,7 +107,7 @@ Intel Core i9-14900K，DaVinci Resolve Studio 21.2.1.7，本地项目库，2026-
 
 | 平台 | 状态 | 通信方式 |
 | :--- | :--- | :--- |
-| macOS（Apple Silicon） | 已在 Resolve Studio 21.2.1.7 上测试 | Unix socket `/tmp/serval-<uid>.sock` |
+| macOS（Apple Silicon） | 已在 Resolve Studio 21.2.1.7 上测试，在 21.2.2.9 上做过冒烟测试 | Unix socket `/tmp/serval-<uid>.sock` |
 | Windows 11（`x86_64-pc-windows-msvc`） | 已在 Resolve Studio 21.2.1.7 上测试 | `127.0.0.1` 随机端口 TCP，256 位令牌存放在 `%LOCALAPPDATA%\serval\serval.endpoint` |
 | Linux | 未测试。Serval 会在 `/opt/resolve` 下查找 Resolve。 | Unix socket `/tmp/serval-<uid>.sock` |
 

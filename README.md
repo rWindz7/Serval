@@ -107,7 +107,7 @@ Each row is a behavior of Resolve 21.2 that breaks naive scripts, and what Serva
 
 | Platform | Status | Transport |
 | :--- | :--- | :--- |
-| macOS (Apple Silicon) | Tested against Resolve Studio 21.2.1.7 | Unix socket `/tmp/serval-<uid>.sock` |
+| macOS (Apple Silicon) | Tested against Resolve Studio 21.2.1.7; smoke-tested on 21.2.2.9 | Unix socket `/tmp/serval-<uid>.sock` |
 | Windows 11 (`x86_64-pc-windows-msvc`) | Tested against Resolve Studio 21.2.1.7 | `127.0.0.1` TCP on a random port, with a 256-bit token stored in `%LOCALAPPDATA%\serval\serval.endpoint` |
 | Linux | Not tested. Serval looks for Resolve under `/opt/resolve`. | Unix socket `/tmp/serval-<uid>.sock` |
 
