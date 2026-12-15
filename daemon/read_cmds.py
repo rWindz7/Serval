@@ -164,6 +164,11 @@ def _clip_summary(
         "enabled": safe(item.GetClipEnabled),
         "color": safe(item.GetClipColor) or "",
     }
+    if itype == "transition":
+        props = safe(item.GetProperties)
+        props = props if isinstance(props, dict) else {}
+        summary["transitionType"] = props.get("TransitionType")
+        summary["transitionCategory"] = props.get("TransitionCategory")
     if rich and itype != "transition":
         mpi = safe(item.GetMediaPoolItem)
         props = safe(item.GetProperties)

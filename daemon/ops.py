@@ -5,6 +5,7 @@ import math
 from functools import partial
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
+import cdl
 import compound_ops
 import extras
 import fusion_ops
@@ -430,7 +431,19 @@ OPS: Dict[str, Op] = {
         required=_PATH,
         numeric={"node": int},
     ),
-    "set_cdl": _standard(item_ops.items_op("SetCDL", item_ops.cdl_args), aliases=_NODE_ALIASES, repair=_repair_cdl, required=(("cdl", dict),), numeric={"node": int}),
+    "set_cdl": _standard(
+        partial(cdl.op_set_cdl, dry_run=False),
+        aliases=_NODE_ALIASES,
+        repair=_repair_cdl,
+        required=(("cdl", dict),),
+        preview=partial(cdl.op_set_cdl, dry_run=True),
+    ),
+    "apply_cdl_file": _standard(
+        partial(cdl.op_apply_cdl_file, dry_run=False),
+        aliases=_NODE_ALIASES + (("cdlPath", "path"),),
+        required=_PATH,
+        preview=partial(cdl.op_apply_cdl_file, dry_run=True),
+    ),
     "apply_drx": _standard(
         item_ops.items_op(
             "ApplyGradeFromDRX",

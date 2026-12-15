@@ -43,6 +43,12 @@ def test_inspect_track_ops_and_diff():
         assert "trackDetails" in tl_ir and tl_ir["trackDetails"]["audio"][0]["subType"] == "mono"
         first_non_tr = next(c for c in tl_ir["clips"] if c["type"] != "transition")
         assert "mpiType" in first_non_tr and "linkedCount" in first_non_tr
+        tr = next(c for c in tl_ir["clips"] if c["type"] == "transition")
+        assert (tr["name"], tr["transitionType"], tr["transitionCategory"]) == ("交叉叠化", "Cross Dissolve", "simple"), tr
+        added = s.op({"op": "add_transition", "target": "V1:1", "type": tr["transitionType"], "position": "end"})
+        assert added["added"] == 1, added
+        bad = s.fails({"op": "add_transition", "target": "V1:1", "type": "Cross Fade 0dB"}, "ADD_TRANSITION_FAILED")
+        assert "inspect" in bad["errorDetail"]["fix"] and bad["errorDetail"]["details"]["rejected"], bad
 
         tr_ops = s.do([
             {"op": "set_track_name", "tracks": [

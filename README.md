@@ -20,7 +20,7 @@ DaVinci Resolve Studio 21.2+
 ## What you get
 
 - **One call reads the whole workspace.** `serval inspect` returns the project, the current timeline, per-track metadata, clips, and optional `--include-transcript` spoken text and speakers. `serval audit` returns a read-only conform health report: offline media, retimed and reversed clips, resolution and FPS mismatches, active takes, and compound clips. `serval fusion`, `serval grade` (timeline, clip, photo, node stack layers, or timecode/track lookup), `serval luts` (including `--read` for DCTL source files), and `serval jobs` read Fusion comps, node graphs with active color management, LUT/DCTL files, and the status of AI and render jobs.
-- **One call runs a batch of edits.** `serval do` takes a JSON list of operations and runs them in one round trip. It knows 94 operations, from trims, speed changes, fades, and transitions to CDL grades, markers, edits inside compound clips, render jobs, take-based conform, Fusion comp edits, LUT/DCTL files, transcriptions, and Resolve's AI jobs. By default a batch stops on the first failing operation (including structured `ok: false` results); pass `--continue-on-error` to keep going.
+- **One call runs a batch of edits.** `serval do` takes a JSON list of operations and runs them in one round trip. It knows 95 operations, from trims, speed changes, fades, and transitions to CDL grades (including ASC `.cc`/`.ccc`/`.cdl` files), markers, edits inside compound clips, render jobs, take-based conform, Fusion comp edits, LUT/DCTL files, transcriptions, and Resolve's AI jobs. By default a batch stops on the first failing operation (including structured `ok: false` results); pass `--continue-on-error` to keep going.
 - **Every write can be previewed and backed up.** `--dry-run` reports what would change and writes nothing to Resolve. `--snapshot` duplicates the timeline first. Serval never calls `SaveProject()` on its own.
 - **The agent can see the result.** `serval frame` and `serval thumbs` export a frame or a labelled contact sheet with Resolve's native `ExportFrame` and `ExportThumbnails`, across timelines (including timecode bounds), timeline items, media pool clips, and photo albums, on any page. `serval diff` compares two timelines frame by frame with PSNR.
 - **API lookup without Resolve.** `serval api` searches the local `DaVinciResolveScript.pyi`, `FusionTools.md`, and ResolveMCP's `fusion_api.pyi` and `ui_api.pyi` (`--stub resolve|fusion|ui|all`) in Rust, in about 6 ms. `serval api --doc` and `--changelog` read the local Developer README, the DCTL and Fusion tool references, and the scripting changelog.
@@ -108,7 +108,7 @@ Each row is a behavior of Resolve 21.2 that breaks naive scripts, and what Serva
 
 | Platform | Status | Transport |
 | :--- | :--- | :--- |
-| macOS (Apple Silicon) | Tested against Resolve Studio 21.2.1.7 | Unix socket `/tmp/serval-<uid>.sock` |
+| macOS (Apple Silicon) | Tested against Resolve Studio 21.2.1.7; smoke-tested on 21.2.2.9 | Unix socket `/tmp/serval-<uid>.sock` |
 | Windows 11 (`x86_64-pc-windows-msvc`) | Tested against Resolve Studio 21.2.1.7 | `127.0.0.1` TCP on a random port, with a 256-bit token stored in `%LOCALAPPDATA%\serval\serval.endpoint` |
 | Linux | Not tested. Serval looks for Resolve under `/opt/resolve`. | Unix socket `/tmp/serval-<uid>.sock` |
 
@@ -188,7 +188,7 @@ serval do --snapshot --stdin <<'EOF'
 	{"op": "add_transition", "target": "V1:0", "type": "Cross Dissolve", "duration": 12},
 	{"op": "set_fades", "target": "A1:0", "fadeIn": 6, "fadeOut": 12},
 	{"op": "trim", "target": {"name": "Text+"}, "duration": 72},
-	{"op": "set_cdl", "target": "V1:0", "node": 1, "cdl": {"Slope": "1.05 1.0 0.98", "Saturation": "1.05"}},
+	{"op": "set_cdl", "target": "V1:0", "node": 1, "cdl": {"Slope": "1.05 1.0 0.98", "Offset": "0 0 0", "Power": "1 1 1", "Saturation": 1.05}},
 	{"op": "add_marker", "frame": 24, "color": "Green", "name": "Approved"}
 ]
 EOF
