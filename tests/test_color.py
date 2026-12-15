@@ -69,20 +69,100 @@ def test_thumbs_uniform_sampling():
         assert s.op({"op": "export_thumbnails", "out": out, "count": 2})["frames"] == [0, 599]
 
 
-def test_set_cdl_dry_run_shows_before_and_after():
-    with Serval() as s:
-        written = {"NodeIndex": 1, "Slope": "1.1 1 1", "Offset": "0 0 0", "Power": "1 1 1", "Saturation": 0.9}
-        s.op({"op": "set_cdl", "target": "V1:0", "cdl": written})
-        preview = s.op({"op": "set_cdl", "target": "V1:0", "node": 1, "cdl": {"Slope": "1.2 1 1"}}, "--dry-run")
-        assert preview["node"] == 1 and preview["after"] == {"Slope": "1.2 1 1"}, preview
-        assert preview["omittedKeys"] == ["Offset", "Power", "Saturation"], preview
-        assert preview["targets"] == [
-            {"id": "v1-0", "name": "A001_PROXY.mov", "nodeExists": True, "before": {k: written[k] for k in ("Slope", "Offset", "Power", "Saturation")}},
-        ], preview
-        assert s.data("grade")["nodes"][0]["cdl"]["Slope"] == "1.1 1 1"
+IDENTITY = {"Slope": "1.000000 1.000000 1.000000", "Offset": "0.000000 0.000000 0.000000", "Power": "1.000000 1.000000 1.000000", "Saturation": 1.0}
+FULL = {"Slope": "1.1 1 1", "Offset": "0 0 0", "Power": "1 1 1", "Saturation": 0.9}
 
-        missing = s.op({"op": "set_cdl", "target": "V1:0", "node": 5, "cdl": {"Slope": "1 1 1"}}, "--dry-run")
-        assert missing["targets"][0]["nodeExists"] is False and missing["targets"][0]["before"] is None, missing
+
+def stored_cdl(s, track_index=0):
+    return s.exec(f"result = timeline.GetItemListInTrack('video', 1)[{track_index}]._cdl")
+
+
+def test_set_cdl_requires_all_values_unless_filling():
+    with Serval() as s:
+        partial = {"op": "set_cdl", "target": "V1:0", "cdl": {"Slope": "1.2 1 1"}}
+        for extra in (["--dry-run"], []):
+            s.fails(partial, "INVALID_PARAMS", *extra)
+        s.fails({"op": "set_cdl", "target": "V1:0", "cdl": {**FULL, "Slope": "1 1"}}, "INVALID_PARAMS")
+        s.fails({**partial, "fillMissing": "yes"}, "INVALID_PARAMS")
+
+        s.op({"op": "set_cdl", "target": "V1:0", "cdl": FULL})
+        preview = s.op({**partial, "fillMissing": True}, "--dry-run")
+        target = preview["targets"][0]
+        assert target["before"] == FULL, target
+        assert target["after"] == {**FULL, "Slope": "1.2 1 1"}, target
+        assert stored_cdl(s)["Slope"] == "1.1 1 1"
+
+
+def test_set_cdl_targets_node_by_label_and_blocks_missing_nodes():
+    with Serval() as s:
+        s.op({"op": "set_node_label", "target": "V1:0", "node": 2, "label": "CDL"})
+        preview = s.op({"op": "set_cdl", "target": "V1:0", "node": "CDL", "cdl": FULL}, "--dry-run")
+        assert preview["wouldExecute"] is True and preview["targets"] == [
+            {"id": "v1-0", "name": "A001_PROXY.mov", "node": 2, "before": IDENTITY, "after": FULL},
+        ], preview
+        s.op({"op": "set_cdl", "target": "V1:0", "node": "CDL", "cdl": FULL})
+        assert stored_cdl(s) == {"NodeIndex": 2, **FULL}
+
+        for node, reason in (("Missing", "node_label_not_found"), (5, "node_not_found")):
+            spec = {"op": "set_cdl", "target": "V1:0", "node": node, "cdl": {**FULL, "Saturation": 0.5}}
+            dry = s.op(spec, "--dry-run")
+            assert dry["wouldExecute"] is False and dry["targets"][0]["error"] == reason and dry["undo"] == [], dry
+            s.fails(spec, "TARGET_NOT_FOUND")
+        assert stored_cdl(s)["Saturation"] == 0.9
+
+        s.op({"op": "set_node_label", "target": "V1:0", "node": 1, "label": "CDL"})
+        assert s.op({"op": "set_cdl", "target": "V1:0", "node": "CDL", "cdl": FULL}, "--dry-run")["targets"][0]["error"] == "node_label_ambiguous"
+
+
+def test_set_cdl_returns_undo_ops_that_restore_the_node():
+    with Serval() as s:
+        res = s.op({"op": "set_cdl", "target": "V1:0", "node": 1, "cdl": FULL})
+        assert res["applied"] == 1 and res["undo"] == [
+            {"op": "set_cdl", "target": {"id": "v1-0"}, "node": 1, "cdl": IDENTITY},
+        ], res
+        assert s.do(res["undo"])["data"]["failed"] == 0
+        assert stored_cdl(s) == {"NodeIndex": 1, **IDENTITY}
+
+
+def test_apply_cdl_file_matches_clip_names():
+    with Serval() as s:
+        ccc = s.path("look.ccc")
+        with open(ccc, "w", encoding="utf-8") as fh:
+            fh.write("""<?xml version="1.0" encoding="UTF-8"?>
+<ColorCorrectionCollection xmlns="urn:ASC:CDL:v1.01">
+  <ColorCorrection id="a001_proxy">
+    <SOPNode><Slope>1.1 1 1</Slope><Offset>0 0 0</Offset><Power>1 1 1</Power></SOPNode>
+    <SatNode><Saturation>0.9</Saturation></SatNode>
+  </ColorCorrection>
+  <ColorCorrection id="A002_REV.mov">
+    <SOPNode><Slope>0.9 0.9 0.9</Slope></SOPNode>
+  </ColorCorrection>
+  <ColorCorrection id="Z999"><SatNode><Saturation>1.2</Saturation></SatNode></ColorCorrection>
+</ColorCorrectionCollection>
+""")
+        dry = s.op({"op": "apply_cdl_file", "path": ccc}, "--dry-run")
+        assert [(t["name"], t["cdlId"]) for t in dry["targets"]] == [("A001_PROXY.mov", "a001_proxy"), ("A002_REV.mov", "A002_REV.mov")], dry
+        assert dry["targets"][1]["after"] == {"Slope": "0.9 0.9 0.9", "Offset": "0.0 0.0 0.0", "Power": "1.0 1.0 1.0", "Saturation": 1.0}
+        assert dry["unusedIds"] == ["Z999"] and dry["unmatchedCount"] > 0 and len(dry["undo"]) == 2, dry
+        assert "a1-0" not in {u["id"] for u in dry["unmatched"]} and "tr-0" not in {u["id"] for u in dry["unmatched"]}, dry
+
+        res = s.op({"op": "apply_cdl_file", "path": ccc, "target": {"track": "V1"}})
+        assert res["applied"] == 2 and stored_cdl(s) == {"NodeIndex": 1, **FULL}, res
+
+        one = s.op({"op": "apply_cdl_file", "path": ccc, "id": "z999", "target": {"id": "v1-2"}})
+        assert one["targets"][0]["after"]["Saturation"] == 1.2 and one["targets"][0]["cdlId"] == "Z999", one
+
+        cc = s.path("shot.cc")
+        with open(cc, "w", encoding="utf-8") as fh:
+            fh.write('<ColorCorrection id="whatever"><SatNode><Saturation>0.8</Saturation></SatNode></ColorCorrection>')
+        assert s.op({"op": "apply_cdl_file", "path": cc, "target": {"id": "v1-1"}})["applied"] == 1
+        s.fails({"op": "apply_cdl_file", "path": cc}, "TARGET_NOT_FOUND")
+
+        bad = s.path("bad.ccc")
+        with open(bad, "w", encoding="utf-8") as fh:
+            fh.write('<ColorCorrection id="x"><SOPNode><Slope>1 one 1</Slope></SOPNode></ColorCorrection>')
+        s.fails({"op": "apply_cdl_file", "path": bad, "target": "V1:0"}, "INVALID_PARAMS")
+        s.fails({"op": "apply_cdl_file", "path": s.path("missing.ccc"), "target": "V1:0"}, "FILE_NOT_FOUND")
 
 
 def test_grade_reads_nodes_and_color_management():

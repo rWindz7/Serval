@@ -5,6 +5,7 @@ import math
 from functools import partial
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
+import cdl
 import extras
 import fusion_ops
 import item_ops
@@ -224,25 +225,6 @@ def _target_preview(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     return _preview_items(spec["op"], items)
 
 
-def _cdl_preview(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-    items = resolve_target_items(get_timeline(resolve, spec.get("timeline")), spec.get("target"))
-    out = _preview_items(spec["op"], items)
-    (cdl,) = item_ops.cdl_args(spec)
-    node = cdl["NodeIndex"]
-    out["node"] = node
-    out["after"] = {k: cdl[k] for k in item_ops.CDL_KEYS if k in cdl}
-    omitted = [k for k in item_ops.CDL_KEYS if k not in cdl]
-    if omitted:
-        out["omittedKeys"] = omitted
-    for target, item in zip(out["targets"], items):
-        graph = safe(item.GetNodeGraph)
-        count = int(safe(graph.GetNumNodes, 0) or 0) if graph is not None else 0
-        target["nodeExists"] = isinstance(node, int) and 1 <= node <= count
-        raw = safe(lambda: item.GetCDL(node)) if target["nodeExists"] else None
-        target["before"] = {k: raw[k] for k in item_ops.CDL_KEYS if k in raw} if isinstance(raw, dict) else None
-    return out
-
-
 def _comp_preview(single_target: bool = False) -> Callable[..., Dict[str, Any]]:
     def preview(resolve: Any, spec: Dict[str, Any], *, comps_unsettled: bool = False) -> Dict[str, Any]:
         if single_target:
@@ -416,7 +398,19 @@ OPS: Dict[str, Op] = {
         required=_PATH,
         numeric={"node": int},
     ),
-    "set_cdl": _standard(item_ops.items_op("SetCDL", item_ops.cdl_args), aliases=_NODE_ALIASES, repair=_repair_cdl, required=(("cdl", dict),), numeric={"node": int}, preview=_cdl_preview),
+    "set_cdl": _standard(
+        partial(cdl.op_set_cdl, dry_run=False),
+        aliases=_NODE_ALIASES,
+        repair=_repair_cdl,
+        required=(("cdl", dict),),
+        preview=partial(cdl.op_set_cdl, dry_run=True),
+    ),
+    "apply_cdl_file": _standard(
+        partial(cdl.op_apply_cdl_file, dry_run=False),
+        aliases=_NODE_ALIASES + (("cdlPath", "path"),),
+        required=_PATH,
+        preview=partial(cdl.op_apply_cdl_file, dry_run=True),
+    ),
     "apply_drx": _standard(
         item_ops.items_op(
             "ApplyGradeFromDRX",
