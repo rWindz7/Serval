@@ -485,7 +485,12 @@ OPS: Dict[str, Op] = {
     "add_render_job": _standard(lambda r, _s: {"jobId": get_project(r).AddRenderJob()}),
     "start_render": _standard(timeline_ops.op_start_render),
     "stop_render": _standard(timeline_ops.op_stop_render),
-    "export_frame": _standard(read_cmds.cmd_frame, required=(("out", _TEXT),), numeric={"offset": int, "max_dim": int, "quality": int}),
+    "export_frame": _standard(
+        read_cmds.cmd_frame,
+        required=(("out", _TEXT),),
+        preview=partial(read_cmds.cmd_frame, dry_run=True),
+        numeric={"offset": int, "max_dim": int, "quality": int},
+    ),
     "export_thumbnails": _standard(
         read_cmds.cmd_thumbs,
         required=(("out", _TEXT),),

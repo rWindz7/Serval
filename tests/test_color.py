@@ -101,6 +101,32 @@ def test_frame_and_thumbs_share_source_and_out_checks():
                 s.err("INVALID_PARAMS", cmd, "--out", out, *flags)
 
 
+def test_export_frame_preview_fails_like_the_live_run():
+    with Serval() as s:
+        base = {"op": "export_frame", "out": s.path("new/frame.jpg")}
+        for opts, code in (
+            ({"source": "clip", "clip": "Nope"}, "TARGET_NOT_FOUND"),
+            ({"target": "V1:0", "offset": 99999}, "INVALID_PARAMS"),
+            ({"target": "V9:0"}, "TARGET_NOT_FOUND"),
+            ({"tc": "05:00:00:00"}, "INVALID_PARAMS"),
+            ({"timeline": "Nope"}, "TIMELINE_NOT_FOUND"),
+            ({"roi": [0.25, 0.25, 0.5]}, "INVALID_PARAMS"),
+            ({"roi": "0.25,0.25,0.5,0.5"}, "INVALID_PARAMS"),
+            ({"roi": [0.25, 0.25, 0.5, True]}, "INVALID_PARAMS"),
+        ):
+            for flags in (["--dry-run"], []):
+                s.fails({**base, **opts}, code, *flags)
+        item = s.op({**base, "target": "V1:2", "offset": 5}, "--dry-run")
+        assert item["wouldExecute"] and item["wouldAffectCount"] == 1 and item["frameOffset"] == 5, item
+        assert item["targets"] == [{"id": "v1-1", "name": "A002_REV.mov"}] and item["timeline"] == "Main Cut", item
+        whole = s.op({**base, "roi": [0, 0, 0.5, 1]}, "--dry-run")
+        assert whole["frameOffset"] == 48 and "wouldAffectCount" not in whole, whole
+        assert s.op({**base, "source": "photo"}, "--dry-run")["id"] == "photo-1"
+        assert not os.path.exists(s.path("new"))
+        s.op({**base, "roi": [0.25, 0, 0.5, 1]})
+        assert s.read(base["out"]) == "FAKEJPG:48:None:0.25"
+
+
 def test_thumbs_uniform_sampling():
     with Serval() as s:
         out = s.path("sheet.jpg")

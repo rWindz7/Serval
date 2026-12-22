@@ -639,7 +639,7 @@ def _export_source(spec: Dict[str, Any]) -> str:
     return source
 
 
-def _frame_source(resolve: Any, args: Dict[str, Any]) -> Tuple[Callable[[Dict[str, Any]], Any], Dict[str, Any]]:
+def _frame_source(resolve: Any, args: Dict[str, Any]) -> Tuple[Callable[[Dict[str, Any]], Any], Dict[str, Any], Any]:
     source = _export_source(args)
     proj = get_project(resolve)
 
@@ -650,7 +650,7 @@ def _frame_source(resolve: Any, args: Dict[str, Any]) -> Tuple[Callable[[Dict[st
         if photo is None:
             raise ServalError("No current photo album item", code="TARGET_NOT_FOUND")
         export_fn = resolve_method(photo, "ExportFrame")
-        return export_fn, {"source": source, "id": safe(photo.GetUniqueId), "name": safe(photo.GetName)}
+        return export_fn, {"source": source, "id": safe(photo.GetUniqueId), "name": safe(photo.GetName)}, None
 
     if source == "clip":
         _reject_position(args, source, ("tc",))
@@ -660,7 +660,7 @@ def _frame_source(resolve: Any, args: Dict[str, Any]) -> Tuple[Callable[[Dict[st
             raise ServalError(f"--offset must not be negative, got {offset}", code="INVALID_PARAMS")
         export_fn = resolve_method(clip, "ExportFrame")
         info = {"source": source, "frameOffset": offset, "id": safe(clip.GetUniqueId), "name": safe(clip.GetName)}
-        return lambda opts: export_fn(offset, opts), info
+        return lambda opts: export_fn(offset, opts), info, None
 
     tl = get_timeline(resolve, args.get("timeline"), proj=proj)
     if source == "item":
@@ -668,25 +668,40 @@ def _frame_source(resolve: Any, args: Dict[str, Any]) -> Tuple[Callable[[Dict[st
         offset = _item_offset(item, tl, proj, args)
         export_fn = resolve_method(item, "ExportFrame")
         info = {"source": source, "frameOffset": offset, "id": safe(item.GetUniqueId), "name": safe(item.GetName)}
-        return lambda opts: export_fn(offset, opts), info
+        return lambda opts: export_fn(offset, opts), info, tl
 
     offset = _timeline_offset(tl, proj, args)
     export_fn = resolve_method(tl, "ExportFrame")
-    return lambda opts: export_fn(offset, opts), {"source": source, "frameOffset": offset}
+    return lambda opts: export_fn(offset, opts), {"source": source, "frameOffset": offset}, tl
 
 
-def cmd_frame(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
+def _roi_opts(roi: Any) -> Dict[str, float]:
+    if roi is None:
+        return {}
+    if not isinstance(roi, list) or len(roi) != 4 or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in roi):
+        raise ServalError(f"'roi' must be a list of 4 numbers [x, y, width, height], got {roi!r}", code="INVALID_PARAMS")
+    return dict(zip(("roiX", "roiY", "roiWidth", "roiHeight"), map(float, roi)))
+
+
+def _export_preview(op: str, info: Dict[str, Any], tl: Any) -> Dict[str, Any]:
+    preview = {"dryRun": True, "op": op, "wouldExecute": True, **info}
+    if tl is not None:
+        preview["timeline"] = safe(tl.GetName)
+    if info.get("source") == "item":
+        preview["wouldAffectCount"] = 1
+        preview["targets"] = [{"id": info["id"], "name": info["name"]}]
+    return preview
+
+
+def cmd_frame(resolve: Any, args: Dict[str, Any], *, dry_run: bool = False) -> Dict[str, Any]:
     out_path = require(args, "out", non_empty_str=True)
-    export, info = _frame_source(resolve, args)
+    roi = _roi_opts(args.get("roi"))
+    export, info, tl = _frame_source(resolve, args)
+    if dry_run:
+        return _export_preview(args["op"], info, tl)
+
     out_path = _prepare_out_path(out_path)
-
-    opts = _export_opts(out_path, args)
-    roi = args.get("roi")
-    if isinstance(roi, (list, tuple)) and len(roi) == 4:
-        for key, val in zip(("roiX", "roiY", "roiWidth", "roiHeight"), roi):
-            opts[key] = float(val)
-
-    res = _require_export(export(opts), "ExportFrame")
+    res = _require_export(export({**_export_opts(out_path, args), **roi}), "ExportFrame")
     return {
         "path": out_path,
         **info,
@@ -1026,13 +1041,7 @@ def cmd_thumbs(
         export_fn = resolve_method(tl, "ExportThumbnails")
 
     if dry_run:
-        preview = {"dryRun": True, "op": args["op"], "wouldExecute": True, **info, "frames": frames}
-        if source in ("timeline", "item"):
-            preview["timeline"] = safe(tl.GetName)
-        if source == "item":
-            preview["wouldAffectCount"] = 1
-            preview["targets"] = [{"id": info["id"], "name": info["name"]}]
-        return preview
+        return _export_preview(args["op"], {**info, "frames": frames}, tl if source in ("timeline", "item") else None)
 
     out_path = _prepare_out_path(out_path)
     res = _require_export(export_fn(frames, _export_opts(out_path, args)), "ExportThumbnails")
