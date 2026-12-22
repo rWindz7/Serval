@@ -1,17 +1,156 @@
 from __future__ import annotations
 
+import os
+
 from serval_harness import Serval
+
+import ops
 
 _RESET = "vars(resolve).clear()\nresolve.__init__()"
 _V1 = "timeline.GetItemListInTrack('video', 1)[0]"
+_HASH = "import hashlib, pickle\nresult = hashlib.md5(pickle.dumps(resolve)).hexdigest()"
 _FULL_CDL = {"Slope": "1.1 1 1", "Offset": "0 0 0", "Power": "1 1 1", "Saturation": 0.9}
 _TRACK = {"trackType": "video", "trackIndex": 2}
+_READ_ONLY = {"conform_audit", "export_frame", "export_fusion_comp", "export_thumbnails", "read_dctl", "validate_dctl"}
+
+
+def _rows(s):
+    comp_file = s.write("in.comp", "{}")
+    new_media = s.write("new.mov", b"media")
+    s.write("LUT/look.dctl", "DEFINE_DCTL")
+    s.write("LUT/Serval/old.cube", "x")
+    two_comps = f"[{_V1}.AddFusionComp() for _ in range(2)]"
+    comp = {"target": "V3:0"}
+    compound = {"compound": "V2:1"}
+    return {
+        "conform_audit": {},
+        "add_take_conform": {"mappings": [{"target": "V1:0", "newMediaName": "A001_RAW.MOV"}]},
+        "finalize_takes": ({"target": "V1:0"}, f"{_V1}.AddTake(project._mpis['raw'], 0, 120)"),
+        "replace_clip_safe": {"replacements": [{"mediaName": "A002_REV.mov", "newPath": new_media}], "checkFfprobe": False},
+        "batch_append": {"clips": [{"mediaName": "A001_RAW.MOV", "recordFrame": 90000, "startFrame": 0, "endFrame": 24, "mediaType": 1}]},
+        "batch_move_clips": {"moves": [{"clipNames": ["A001_RAW.MOV"], "targetFolder": "Master/RAW"}]},
+        "export_timeline": {"path": s.path("cut.otio"), "format": "otio"},
+        "batch_render_ranges": {"targetDir": s.path("renders"), "jobs": [{"markIn": 0, "markOut": 10}]},
+        "set_color_space_batch": {"items": [{"mediaName": "A001_RAW.MOV", "value": "Rec.709"}]},
+        "rename_bin": ({"path": "Master/RAW", "name": "Raw"}, "mp.AddSubFolder(mp.GetRootFolder(), 'RAW')"),
+        "decompose_compound": {"target": "V2:1"},
+        "open_page": {"page": "color"},
+        "save_project": {},
+        "load_project": {"name": "Conform_Test_Project"},
+        "set_timeline": {"name": "Secondary Cut"},
+        "create_timeline": {"name": "New"},
+        "duplicate_timeline": {"name": "Copy"},
+        "set_timecode": {"tc": "01:00:03:00"},
+        "import_timeline": {"path": s.path("in.otio")},
+        "import_media": {"paths": [new_media]},
+        "create_bin": {"name": "Day1"},
+        "append_clips": {"clips": ["A001_RAW.MOV"]},
+        "add_track": {"trackType": "audio", "subType": "5.1"},
+        "delete_track": _TRACK,
+        "set_track_name": {**_TRACK, "name": "B-roll"},
+        "set_track_enabled": {**_TRACK, "enabled": False},
+        "set_track_locked": {**_TRACK, "locked": True},
+        "compound_rename": {**compound, "name": "Nested"},
+        "compound_set_track_name": {**compound, **_TRACK, "name": "B-roll"},
+        "compound_set_track_enabled": {**compound, **_TRACK, "enabled": False},
+        "compound_set_track_locked": {**compound, **_TRACK, "locked": True},
+        "compound_add_marker": {**compound, "frame": 5},
+        "compound_delete_marker": {**compound, "frame": 10},
+        "compound_delete_clips": {**compound, "target": "V1:0"},
+        "delete_clips": {"target": "V1:0"},
+        "delete_gaps": {},
+        "trim": {"target": "V1:0", "duration": 24},
+        "move": {"target": "V1:0", "startFrame": 90000},
+        "move_items": {"target": {"ids": ["v1-0", "v1-1"]}, "trackIndex": 2},
+        "set_speed": {"target": "V1:0", "percentage": 50},
+        "set_fades": {"target": "V1:0", "fadeIn": 6},
+        "add_transition": {"target": "V1:0"},
+        "add_effect": {"target": "V1:0", "category": "ofx", "id": "Blur"},
+        "set_properties": {"target": "V1:0", "properties": {"ZoomX": 2.0}},
+        "set_enabled": {"target": "V1:0", "enabled": False},
+        "set_clip_color": {"target": "V1:0", "color": "Teal"},
+        "rename": {"target": "V1:0", "name": "Hero"},
+        "add_marker": {"frame": 5},
+        "delete_marker": {"frame": 48},
+        "ripple_silence": {"target": "A1:0"},
+        "normalize_audio": {"target": "A1:0"},
+        "insert_title": {"name": "Text"},
+        "insert_fusion_title": {"name": "Text+"},
+        "insert_generator": {"name": "Solid Color"},
+        "insert_fusion_composition": {},
+        "insert_fusion_generator": {"name": "Noise Gradient"},
+        "create_fusion_clip": {"target": "V1:0"},
+        "add_fusion_comp": {"target": "V1:0"},
+        "import_fusion_comp": {"target": "V1:0", "path": comp_file},
+        "export_fusion_comp": {**comp, "path": s.path("out.comp")},
+        "load_fusion_comp": ({"target": "V1:0", "comp": 2}, two_comps),
+        "rename_fusion_comp": {**comp, "comp": 1, "name": "Lower Third"},
+        "delete_fusion_comp": {**comp, "comp": 1},
+        "fusion_set_inputs": {**comp, "tool": "Template", "inputs": {"Size": 0.2}},
+        "fusion_add_tool": {**comp, "id": "Blur"},
+        "fusion_delete_tool": {**comp, "tool": "Template"},
+        "fusion_connect": {**comp, "from": "TemplateSize", "to": "MediaOut1.Input"},
+        "detect_scene_cuts": {},
+        "create_subtitles": {},
+        "transcribe": {"target": "V1:0"},
+        "clear_transcription": {"target": "V1:0"},
+        "get_transcription": {"target": "V1:0"},
+        "quick_export": {"preset": "H.264"},
+        "set_lut": {"target": "V1:0", "path": "Film/look.cube"},
+        "set_cdl": {"target": "V1:0", "cdl": _FULL_CDL},
+        "apply_cdl_file": {
+            "target": "V1:0",
+            "path": s.write("shot.cc", '<ColorCorrection id="x"><SatNode><Saturation>0.8</Saturation></SatNode></ColorCorrection>'),
+        },
+        "apply_drx": {"target": "V1:0", "path": s.path("still.drx")},
+        "apply_auto_color": {"target": "V1:0"},
+        "set_node_enabled": {"target": "V1:0", "node": 1, "enabled": False},
+        "set_node_label": {"target": "V1:0", "node": 1, "label": "base"},
+        "reset_grades": {"target": "V1:0"},
+        "write_lut_file": {"name": "look.cube", "content": "LUT_3D_SIZE 2\n"},
+        "delete_lut_file": {"name": "old.cube"},
+        "read_dctl": {"path": "look.dctl"},
+        "refresh_luts": {},
+        "install_extras": {"name": "AI Voice Training", "confirmDownload": True},
+        "validate_dctl": {"source": "DEFINE_DCTL"},
+        "load_render_preset": {"name": "H.264 Master"},
+        "set_render_settings": {"settings": {"TargetDir": s.tmp}},
+        "add_render_job": {},
+        "start_render": {},
+        "stop_render": ({}, "project.StartRendering()"),
+        "export_frame": {"out": s.path("frame.jpg")},
+        "export_thumbnails": {"out": s.path("sheet.jpg")},
+        "exec": {"code": "resolve.installs.append('x')"},
+    }
 
 
 def _steps(s, specs):
     res = s.do(specs, "--continue-on-error")
     assert res["ok"], res
     return res["data"]["results"]
+
+
+def test_every_op_previews_without_changes_then_runs():
+    with Serval() as s:
+        s.env["SERVAL_LUT_DIR"] = s.path("LUT")
+        s.exec("import sys, types\nname = type(resolve).__module__\nsys.modules[name] = types.ModuleType(name)\nvars(sys.modules[name]).update(type(resolve).__init__.__globals__)")
+        rows = _rows(s)
+        assert set(rows) == set(ops.OPS), set(rows) ^ set(ops.OPS)
+        for op, row in rows.items():
+            spec, setup = row if isinstance(row, tuple) else (row, "pass")
+            state = {"op": "exec", "code": _HASH}
+            live = {"op": op, **spec}
+            steps = _steps(s, [
+                {"op": "exec", "code": _RESET},
+                {"op": "exec", "code": setup}, state, {**live, "dryRun": True}, state, live, state,
+            ])
+            assert [r["ok"] for r in steps] == [True] * 7, (op, steps)
+            before, dry, after_dry, after_live = steps[2]["result"], steps[3]["result"], steps[4]["result"], steps[6]["result"]
+            assert dry.get("dryRun") is True or op == "conform_audit", (op, dry)
+            assert after_dry["result"] == before["result"], f"{op}: dry run changed Resolve"
+            assert (after_live["result"] == before["result"]) is (op in _READ_ONLY), f"{op}: effect on Resolve"
+        for name in ("cut.otio", "out.comp", "frame.jpg", "sheet.jpg", "LUT/Serval/look.cube"):
+            assert os.path.isfile(s.path(name)), name
 
 
 def _on_fresh_mock(s, patch, spec):
