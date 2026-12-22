@@ -121,14 +121,8 @@ fn read_entry_from_reader<R: Read + Seek>(
         return Err(format!("Encrypted ZIP entry not supported: {entry_name}"));
     }
 
-    let lfh_pos = cd
-        .base_offset
-        .checked_add(entry.local_header_offset as u64)
-        .ok_or_else(|| "ZIP local file header offset overflow".to_string())?;
-    if lfh_pos
-        .checked_add(LFH_HEADER_LEN as u64)
-        .map_or(true, |end| end > file_len)
-    {
+    let lfh_pos = cd.base_offset + entry.local_header_offset as u64;
+    if lfh_pos + LFH_HEADER_LEN as u64 > file_len {
         return Err("Truncated ZIP local file header".into());
     }
 
@@ -140,21 +134,14 @@ fn read_entry_from_reader<R: Read + Seek>(
 
     let lfh_name_len = le_u16(&lfh, 26) as u64;
     let lfh_extra_len = le_u16(&lfh, 28) as u64;
-    let data_pos = lfh_pos
-        .checked_add(LFH_HEADER_LEN as u64)
-        .and_then(|p| p.checked_add(lfh_name_len))
-        .and_then(|p| p.checked_add(lfh_extra_len))
-        .ok_or_else(|| "ZIP entry data offset overflow".to_string())?;
+    let data_pos = lfh_pos + LFH_HEADER_LEN as u64 + lfh_name_len + lfh_extra_len;
 
     let comp_size = entry.comp_size as usize;
     let uncomp_size = entry.uncomp_size as usize;
     if uncomp_size > MAX_ENTRY_BYTES || comp_size > MAX_ENTRY_BYTES {
         return Err(format!("ZIP entry exceeds size limit: {entry_name}"));
     }
-    if data_pos
-        .checked_add(entry.comp_size as u64)
-        .map_or(true, |end| end > file_len)
-    {
+    if data_pos + entry.comp_size as u64 > file_len {
         return Err(format!("Truncated ZIP entry data: {entry_name}"));
     }
 
@@ -238,12 +225,7 @@ fn locate_central_directory<R: Read + Seek>(
         }
 
         let eocd_pos = tail_start + i as u64;
-        let Some(eocd_end) = eocd_pos
-            .checked_add(EOCD_LEN as u64)
-            .and_then(|p| p.checked_add(comment_len))
-        else {
-            continue;
-        };
+        let eocd_end = eocd_pos + EOCD_LEN as u64 + comment_len;
         if eocd_end > file_len {
             continue;
         }
@@ -307,15 +289,8 @@ fn parse_central_directory(cd: &[u8], expected_entries: usize) -> Result<Vec<CdE
         let local_header_offset = le_u32(cd, pos + 42);
 
         let name_start = pos + CD_HEADER_LEN;
-        let Some(name_end) = name_start.checked_add(name_len) else {
-            return Err("ZIP entry name length overflow".into());
-        };
-        let Some(next_pos) = name_end
-            .checked_add(extra_len)
-            .and_then(|p| p.checked_add(comment_len))
-        else {
-            return Err("ZIP central directory entry overflow".into());
-        };
+        let name_end = name_start + name_len;
+        let next_pos = name_end + extra_len + comment_len;
         if next_pos > cd.len() {
             return Err("Truncated ZIP central directory entry".into());
         }
@@ -376,11 +351,6 @@ impl<'a> BitReader<'a> {
     }
 
     fn align_to_byte(&mut self) {
-        let drop = self.bit_len & 7;
-        self.bit_buf >>= drop;
-        self.bit_len -= drop;
-        let whole_bytes = (self.bit_len / 8) as usize;
-        self.byte_pos -= whole_bytes;
         self.bit_buf = 0;
         self.bit_len = 0;
     }
@@ -391,9 +361,7 @@ impl<'a> BitReader<'a> {
     }
 
     fn read_aligned_slice(&mut self, n: usize) -> Result<&'a [u8], String> {
-        let Some(end) = self.byte_pos.checked_add(n) else {
-            return Err("DEFLATE stored block length overflow".into());
-        };
+        let end = self.byte_pos + n;
         if end > self.data.len() {
             return Err("Truncated DEFLATE stored block".into());
         }
@@ -417,9 +385,7 @@ impl HuffmanTable {
                 return Err(format!("Invalid Huffman code length: {l}"));
             }
             if l > 0 {
-                counts[l] = counts[l]
-                    .checked_add(1)
-                    .ok_or_else(|| "Huffman symbol count overflow".to_string())?;
+                counts[l] += 1;
             }
         }
 
@@ -573,13 +539,13 @@ fn decode_huffman_block(
                 let extra_dist = reader.read_bits(DIST_EXTRA[dsym] as u32)? as usize;
                 let dist = DIST_BASE[dsym] as usize + extra_dist;
 
-                if dist == 0 || dist > out.len() {
+                if dist > out.len() {
                     return Err(format!(
                         "DEFLATE back-reference out of bounds: dist={dist}, out_len={}",
                         out.len()
                     ));
                 }
-                if out.len().saturating_add(length) > max_out_size {
+                if out.len() + length > max_out_size {
                     return Err("DEFLATE output exceeds expected size".into());
                 }
 
@@ -611,7 +577,7 @@ fn inflate_raw(input: &[u8], expected_size: usize) -> Result<Vec<u8>, String> {
                     return Err("Invalid DEFLATE stored block length complement".into());
                 }
                 let len = len as usize;
-                if out.len().saturating_add(len) > max_out_size {
+                if out.len() + len > max_out_size {
                     return Err("DEFLATE output exceeds expected size".into());
                 }
                 out.extend_from_slice(reader.read_aligned_slice(len)?);
@@ -773,6 +739,24 @@ mod tests {
         read_entry_from_reader(&mut cur, zip.len() as u64, name)
     }
 
+    fn emit_zeros(bw: &mut BitWriter, mut count: usize) {
+        while count >= 11 {
+            let take = count.min(138);
+            bw.write_huff(0b100, 3);
+            bw.write_bits((take - 11) as u32, 7);
+            count -= take;
+        }
+        while count >= 3 {
+            let take = count.min(10);
+            bw.write_huff(0b011, 3);
+            bw.write_bits((take - 3) as u32, 3);
+            count -= take;
+        }
+        for _ in 0..count {
+            bw.write_huff(0b000, 3);
+        }
+    }
+
     #[test]
     fn reads_stored_entry_and_missing_entry() {
         let payload = b"class UIManager:\n\tdef FindWindow(self) -> None: ...\n";
@@ -851,24 +835,6 @@ mod tests {
             };
             bw.write_bits(len, 3);
         }
-
-        let emit_zeros = |bw: &mut BitWriter, mut count: usize| {
-            while count >= 11 {
-                let take = count.min(138);
-                bw.write_huff(0b100, 3);
-                bw.write_bits((take - 11) as u32, 7);
-                count -= take;
-            }
-            while count >= 3 {
-                let take = count.min(10);
-                bw.write_huff(0b011, 3);
-                bw.write_bits((take - 3) as u32, 3);
-                count -= take;
-            }
-            for _ in 0..count {
-                bw.write_huff(0b000, 3);
-            }
-        };
 
         emit_zeros(&mut bw, 65);
         bw.write_huff(0b010, 3);
@@ -991,23 +957,6 @@ mod tests {
             };
             bw.write_bits(len, 3);
         }
-        let emit_zeros = |bw: &mut BitWriter, mut count: usize| {
-            while count >= 11 {
-                let take = count.min(138);
-                bw.write_huff(0b100, 3);
-                bw.write_bits((take - 11) as u32, 7);
-                count -= take;
-            }
-            while count >= 3 {
-                let take = count.min(10);
-                bw.write_huff(0b011, 3);
-                bw.write_bits((take - 3) as u32, 3);
-                count -= take;
-            }
-            for _ in 0..count {
-                bw.write_huff(0b000, 3);
-            }
-        };
         emit_zeros(&mut bw, 65);
         bw.write_huff(0b001, 3);
         bw.write_huff(0b010, 3);
