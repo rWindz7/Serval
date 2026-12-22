@@ -285,6 +285,7 @@ _TIMELINE_CONTEXT = ("preview_timeline",)
 _PATH = (("path", _TEXT),)
 _NODE_ALIASES = (("nodeIndex", "node"), ("NodeIndex", "node"))
 _FRAME_ALIASES = (("frameId", "frame"),)
+_EXPORT_ALIASES = (("max_dim", "maxDim"),)
 _MOVE_NUMERIC = {"trackIndex": int, "startFrame": float}
 _COMP = (("comp", (int, str)),)
 _FUSION_TIME = {"time": float}
@@ -487,16 +488,18 @@ OPS: Dict[str, Op] = {
     "stop_render": _standard(timeline_ops.op_stop_render),
     "export_frame": _standard(
         read_cmds.cmd_frame,
+        aliases=_EXPORT_ALIASES,
         required=(("out", _TEXT),),
         preview=partial(read_cmds.cmd_frame, dry_run=True),
-        numeric={"offset": int, "max_dim": int, "quality": int},
+        numeric={"offset": int, "maxDim": int, "quality": int},
     ),
     "export_thumbnails": _standard(
         read_cmds.cmd_thumbs,
+        aliases=_EXPORT_ALIASES,
         required=(("out", _TEXT),),
         preview=partial(read_cmds.cmd_thumbs, dry_run=True),
         preview_context=_TIMELINE_CONTEXT,
-        numeric={"max_dim": int, "quality": int},
+        numeric={"maxDim": int, "quality": int},
     ),
     "exec": _standard(cmd_exec, required=(("code", _TEXT),), numeric={"timeout": float}),
 }

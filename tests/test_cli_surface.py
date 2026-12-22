@@ -73,8 +73,9 @@ def test_inspect_track_ops_and_diff():
         assert td["audio"][0]["name"] == "A01_DX"
 
         s.do([{"op": "duplicate_timeline", "name": "Diff_Target_v2"}, {"op": "set_timeline", "name": "Main Cut"}])
-        diff = s.data("diff", "--a", "Main Cut", "--b", "Diff_Target_v2", "--frames", "0,24", "--max-dim", "640")
+        diff = s.data("diff", "--a", "Main Cut", "--b", "Diff_Target_v2", "--frames", "0,24", "--max-dim", "320", "--out-dir", s.path("kept"))
         assert diff["allBitExact"] is True and diff["allIdentical"] is True
+        assert s.read(diff["frames"][0]["pathA"]) == "FAKEJPG:0:320:None"
         assert diff["restoredTimeline"] == "Main Cut"
         assert len(diff["frames"]) == 2
 

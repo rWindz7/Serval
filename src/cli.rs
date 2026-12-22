@@ -56,7 +56,7 @@ struct Flag(&'static [&'static str], Field);
 
 const OUT: Flag = Flag(&["--out", "-o"], Field::Str("out"));
 const TIMELINE: Flag = Flag(&["--timeline"], Field::Str("timeline"));
-const MAX_DIM: Flag = Flag(&["--max-dim"], Field::U32("max_dim"));
+const MAX_DIM: Flag = Flag(&["--max-dim"], Field::U32("maxDim"));
 const QUALITY: Flag = Flag(&["--quality"], Field::U32("quality"));
 const FRAMES: Flag = Flag(&["--frames"], Field::Frames);
 const TARGET: Flag = Flag(&["--target"], Field::Target);

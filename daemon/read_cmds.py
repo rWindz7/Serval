@@ -542,8 +542,8 @@ def _prepare_out_path(raw: Any) -> str:
 
 def _export_opts(out_path: str, args: Dict[str, Any]) -> Dict[str, Any]:
     opts: Dict[str, Any] = {"outputType": "file", "filePath": out_path}
-    if args.get("max_dim"):
-        opts["maxDimension"] = int(args["max_dim"])
+    if args.get("maxDim"):
+        opts["maxDimension"] = int(args["maxDim"])
     if args.get("quality"):
         opts["quality"] = int(args["quality"])
     return opts
@@ -796,7 +796,7 @@ def cmd_diff(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
 
     real_a = safe(tl_a.GetName) or name_a.strip()
     real_b = safe(tl_b.GetName) or (name_b.strip() if isinstance(name_b, str) else "")
-    max_dim = int(args.get("max_dim", 640))
+    max_dim = int(args.get("maxDim", 640))
     quality = int(args.get("quality", 95))
     keep_dir = args.get("out_dir")
     ffmpeg_bin = shutil.which("ffmpeg")

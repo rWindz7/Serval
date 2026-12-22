@@ -127,6 +127,28 @@ def test_export_frame_preview_fails_like_the_live_run():
         assert s.read(base["out"]) == "FAKEJPG:48:None:0.25"
 
 
+def test_max_dim_has_one_documented_spelling():
+    with Serval() as s:
+        out = s.path("dim.jpg")
+        s.data("frame", "--out", out, "--offset", "1", "--max-dim", "320")
+        assert s.read(out) == "FAKEJPG:1:320:None"
+        for op in ("export_frame", "export_thumbnails"):
+            base = {"op": op, "out": out, "target": "V1:0"}
+            s.exec(f"""
+item = timeline.GetItemListInTrack('video', 1)[0]
+item.opts = None
+def export(offsets, opts):
+    item.opts = opts
+    return {{'success': True}}
+item.ExportFrame = item.ExportThumbnails = export
+""")
+            assert "repairedParams" not in s.op({**base, "maxDim": 640})
+            assert s.exec("result = timeline.GetItemListInTrack('video', 1)[0].opts['maxDimension']") == 640
+            assert s.op({**base, "max_dim": 320})["repairedParams"] == ["max_dim->maxDim"]
+            assert s.exec("result = timeline.GetItemListInTrack('video', 1)[0].opts['maxDimension']") == 320
+            s.fails({**base, "maxDim": "wide"}, "INVALID_PARAMS")
+
+
 def test_thumbs_uniform_sampling():
     with Serval() as s:
         out = s.path("sheet.jpg")
