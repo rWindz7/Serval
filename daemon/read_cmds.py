@@ -28,9 +28,9 @@ from resolve_core import (
     resolve_method,
     resolve_target_items,
     safe,
-    tc_to_frames,
     tc_to_frames_or_none,
     timeline_fps,
+    timeline_tc_to_frame,
     timeline_tc_to_offset,
     track_count,
     track_items,
@@ -269,23 +269,23 @@ def _parse_tracks(raw: Any, tl: Any) -> Optional[Set[Tuple[str, int]]]:
     return wanted
 
 
-def _parse_frame_or_tc(raw: str, fps: float, default: float) -> float:
+def _parse_frame_or_tc(raw: str, tl: Any, proj: Any, fps: float, default: float) -> float:
     raw = raw.strip()
     if not raw:
         return default
     if raw.lstrip("-").isdigit():
         return float(int(raw))
-    return float(tc_to_frames(raw, fps))
+    return float(timeline_tc_to_frame(tl, raw, fps, proj))
 
 
-def _parse_range(raw: Any, fps: float) -> Optional[Tuple[float, float]]:
+def _parse_range(raw: Any, tl: Any, proj: Any, fps: float) -> Optional[Tuple[float, float]]:
     if raw is None:
         return None
     lo_raw, sep, hi_raw = str(raw).partition("..")
     if not sep:
         raise ServalError(f"Invalid --range {raw!r}", code="INVALID_PARAMS", fix="Use a..b with frames or timecodes, e.g. 86400..86520 or 01:00:00:00..01:00:05:00.")
-    lo = _parse_frame_or_tc(lo_raw, fps, float("-inf"))
-    hi = _parse_frame_or_tc(hi_raw, fps, float("inf"))
+    lo = _parse_frame_or_tc(lo_raw, tl, proj, fps, float("-inf"))
+    hi = _parse_frame_or_tc(hi_raw, tl, proj, fps, float("inf"))
     if lo > hi:
         raise ServalError(f"--range start {lo_raw.strip()} is after end {hi_raw.strip()}", code="INVALID_PARAMS")
     return lo, hi
@@ -353,11 +353,11 @@ def _inspect_timeline(
 ) -> Dict[str, Any]:
     fps = timeline_fps(tl, proj)
     wanted = _parse_tracks(tracks, tl)
-    span = _parse_range(frame_range, fps)
+    span = _parse_range(frame_range, tl, proj, fps)
     tc = safe(tl.GetCurrentTimecode)
     start_f = safe(tl.GetStartFrame)
     end_f = safe(tl.GetEndFrame)
-    playhead_f = tc_to_frames_or_none(tc, fps)
+    playhead_f = safe(lambda: timeline_tc_to_frame(tl, tc, fps, proj))
 
     tracks_info: Dict[str, int] = {}
     track_details: Dict[str, List[Dict[str, Any]]] = {}
@@ -557,7 +557,7 @@ def _require_export(res: Any, method: str, where: str = "", *, file_path: Option
 
 def _record_frame(tl: Any, proj: Any, args: Dict[str, Any]) -> Optional[int]:
     tc = args.get("tc") or safe(tl.GetCurrentTimecode)
-    return tc_to_frames(str(tc), timeline_fps(tl, proj)) if tc else None
+    return timeline_tc_to_frame(tl, str(tc), timeline_fps(tl, proj), proj) if tc else None
 
 
 def _timeline_offset(tl: Any, proj: Any, args: Dict[str, Any]) -> int:

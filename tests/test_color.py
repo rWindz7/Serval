@@ -22,6 +22,40 @@ def test_frame_target_converts_timeline_position_to_item_offset():
         s.err("INVALID_PARAMS", "frame", "--out", out, "--target", "V1:2", "--offset", "120")
 
 
+def test_timecodes_select_the_same_frame_in_every_command():
+    with Serval() as s:
+        out = s.path("tc.jpg")
+        for start_tc, start_frame, fps, drop, tc in (
+            ("01:00:50;00", 109392, "29.97", "1", "01:01:05:00"),
+            ("10:00:00:00", 0, "24", "0", "10:00:18:16"),
+        ):
+            s.exec(f"""
+shift = {start_frame} - timeline.GetStartFrame()
+for tracks in timeline._tracks.values():
+    for clips in tracks.values():
+        for it in clips:
+            it._start += shift
+            it._end += shift
+timeline.GetStartFrame = lambda: {start_frame}
+timeline.GetEndFrame = lambda: {start_frame + 600}
+timeline.GetSettings = lambda: {{'timelineFrameRate': '{fps}', 'timelineDropFrameTimecode': '{drop}'}}
+timeline._start_tc = '{start_tc}'
+timeline._tc = '{tc}'
+""")
+            got = {
+                "frame": s.data("frame", "--out", out, "--tc", tc)["frameOffset"],
+                "playhead": s.data("frame", "--out", out)["frameOffset"],
+                "item": s.data("frame", "--out", out, "--target", "V2:1", "--tc", tc)["frameOffset"] + 400,
+                "thumbs": s.data("thumbs", "--out", out, "--count", "1", "--start", tc)["frames"][0],
+                "playheadFrame": s.data("inspect")["timeline"]["playheadFrame"] - start_frame,
+            }
+            assert set(got.values()) == {448}, (start_tc, got)
+            ranged = s.data("inspect", "--tracks", "V2", "--range", f"{tc}..{tc}")["timeline"]["clips"]
+            assert [c["id"] for c in ranged] == [s.data("grade", "--tc", tc)["id"]] == ["v2-comp"], (start_tc, ranged)
+        s.exec("timeline._tc = 'bad'")
+        assert s.data("inspect")["timeline"]["playheadFrame"] is None
+
+
 def test_frame_clip_and_photo_sources():
     with Serval() as s:
         out = s.path("ref.jpg")
