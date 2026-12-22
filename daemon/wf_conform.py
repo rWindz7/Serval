@@ -15,6 +15,7 @@ from media_pool import (
 )
 from resolve_core import (
     ServalError,
+    flag,
     get_project,
     get_timeline,
     items_by_id,
@@ -225,7 +226,8 @@ def _mapping_target(entry: Dict[str, Any]) -> Any:
     return None
 
 
-def _check_take_frames(index: int, entry: Dict[str, Any]) -> None:
+def _check_take_entry(index: int, entry: Dict[str, Any]) -> None:
+    flag(entry, "useLeftOffset", False)
     for key in ("startFrame", "endFrame"):
         val = entry.get(key)
         if val is not None and type(val) is not int and not (isinstance(val, float) and val.is_integer()):
@@ -463,18 +465,18 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
     tl = get_timeline(resolve, spec.get("timeline"), proj=proj)
     tl_fps = timeline_fps(tl, proj)
     mappings = require_list(spec, "mappings", "add_take_conform")
-    skip_if_matched = bool(spec.get("skipIfMatched", True))
+    skip_if_matched = flag(spec, "skipIfMatched", True)
     options = _TakeOptions(
-        unlink_audio=bool(spec.get("unlinkAudio", True)),
-        select_new=bool(spec.get("selectNewTake", True)),
-        allow_tail_fallback=bool(spec.get("allowTailFallback", False)),
-        restore_still_range=bool(spec.get("restoreStillRange", True)),
+        unlink_audio=flag(spec, "unlinkAudio", True),
+        select_new=flag(spec, "selectNewTake", True),
+        allow_tail_fallback=flag(spec, "allowTailFallback", False),
+        restore_still_range=flag(spec, "restoreStillRange", True),
         color_after=spec.get("colorAfter"),
     )
     limit = spec.get("limit")
     for m_idx, entry in enumerate(mappings):
         if isinstance(entry, dict):
-            _check_take_frames(m_idx, entry)
+            _check_take_entry(m_idx, entry)
 
     mp_index = MediaPoolIndex(mp)
     transitions_before = _count_transitions(tl)

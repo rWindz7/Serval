@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from typing import Any, Dict, List, Set
 
-from resolve_core import ServalError, abs_path, as_current_timeline, get_project, get_timeline, obj_key, require, require_object, safe
+from resolve_core import ServalError, abs_path, as_current_timeline, flag, get_project, get_timeline, obj_key, require, require_object, safe
 
 
 EXPORT_FORMAT_MAP = {
@@ -81,7 +81,7 @@ def _base_render_settings(spec: Dict[str, Any], target_dir: str, warnings: List[
     _strip_replace_in_place(settings, warnings, "")
     for key, api_key, kind in _RENDER_SETTING_FIELDS:
         if spec.get(key) is not None:
-            settings[api_key] = kind(spec[key])
+            settings[api_key] = require(spec, key, bool) if kind is bool else kind(spec[key])
     settings["TargetDir"] = target_dir
     return settings
 
@@ -155,7 +155,7 @@ def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool)
     if not isinstance(jobs, list):
         raise ServalError("'jobs' must be a list of render job objects", code="INVALID_PARAMS")
 
-    start_render = bool(spec.get("startRender", False))
+    start_render = flag(spec, "startRender", False)
     normalized_jobs = [_render_job_settings(idx, j, base_settings, tl, warnings) for idx, j in enumerate(jobs)]
     preset_loads = _preset_loads(normalized_jobs, preset)
 

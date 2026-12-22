@@ -8,6 +8,7 @@ from resolve_core import (
     ServalError,
     as_current_timeline,
     find_folder_by_path,
+    flag,
     get_project,
     get_timeline,
     iter_tracks,
@@ -122,9 +123,9 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
     tl_fps = timeline_fps(tl, proj)
     entries = require_list(spec, "clips", "batch_append")
 
-    check_collisions = bool(spec.get("checkCollisions", True))
-    chain_from_end = bool(spec.get("chainFromEnd", False))
-    skip_existing_starts = bool(spec.get("skipExistingStarts", False))
+    check_collisions = flag(spec, "checkCollisions", True)
+    chain_from_end = flag(spec, "chainFromEnd", False)
+    skip_existing_starts = flag(spec, "skipExistingStarts", False)
     chunk_size = max(1, min(int(spec.get("chunkSize", 200)), 250))
 
     mp_index = MediaPoolIndex(mp)
@@ -256,7 +257,7 @@ def op_batch_move_clips(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
     for idx, m in enumerate(moves):
         require_object(m, f"Move entry #{idx}")
         target_path = require(m, "targetFolder", non_empty_str=True)
-        create_folder = bool(m.get("createFolder", True))
+        create_folder = flag(m, "createFolder", True)
         clip_objs = []
         for cid in m.get("clipIds") or []:
             clip_objs.append(mp_index.find(media_id=str(cid)))
@@ -398,7 +399,7 @@ def op_rename_bin(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[
 def op_decompose_compound(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
     tl = get_timeline(resolve, spec.get("timeline"))
     raw_items = resolve_target_items(tl, spec.get("target"))
-    decompose_linked = bool(spec.get("decomposeLinked", False))
+    decompose_linked = flag(spec, "decomposeLinked", False)
 
     compounds: List[Tuple[Any, Any, Any]] = []
     linked_uids: Set[Any] = set()

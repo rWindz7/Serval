@@ -5,7 +5,7 @@ from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from media_pool import MediaPoolIndex, clip_prop, clip_props
 from media_probe import ffprobe_info, mpi_probe_info, probe_mismatches
-from resolve_core import ServalError, abs_path, get_project, get_timeline, iter_tracks, require, require_list, require_object, safe, track_label
+from resolve_core import ServalError, abs_path, flag, get_project, get_timeline, iter_tracks, require, require_list, require_object, safe, track_label
 
 
 def _video_track_snapshot(tl: Any) -> Dict[str, Dict[str, Any]]:
@@ -96,8 +96,8 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
 
     replacements = require_list(spec, "replacements", "replace_clip_safe")
 
-    check_ffprobe = bool(spec.get("checkFfprobe", True))
-    allow_mismatch = bool(spec.get("allowMismatch", False))
+    check_ffprobe = flag(spec, "checkFfprobe", True)
+    allow_mismatch = flag(spec, "allowMismatch", False)
     mp_index = MediaPoolIndex(mp)
 
     usage_by_mpi_id, reversed_by_mpi_id = _media_usage(cur_tl)
@@ -119,7 +119,7 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
         mid = str(safe(mpi.GetUniqueId) or "")
         props = clip_props(mpi)
         old_path = props.get("File Path") or ""
-        preserve = bool(r.get("preserveSubClip", True))
+        preserve = flag(r, "preserveSubClip", True)
 
         warnings: List[str] = []
         mismatches: List[str] = []

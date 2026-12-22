@@ -501,6 +501,36 @@ def test_finalize_takes_reports_link_groups_it_could_not_restore():
         assert fin["failed"][0]["linkGroup"] == ["v1-0", "gone"] and fin["failed"][0]["error"], fin
 
 
+def test_workflow_flags_must_be_booleans():
+    with Serval() as s:
+        append = _append_op({"mediaName": "A001_RAW.MOV", "recordFrame": 90000})
+        take = _take_op(newMediaName="A001_RAW.MOV")
+        decompose = {"op": "decompose_compound", "target": "V2:1"}
+        render = {"op": "batch_render_ranges", "targetDir": s.path("r")}
+        swap = {"mediaName": "A001_RAW.MOV", "newPath": s.path("A002_REV.mov")}
+        replace = {"op": "replace_clip_safe", "replacements": [swap]}
+
+        def specs(val):
+            for op, keys in (
+                (append, ("checkCollisions", "chainFromEnd", "skipExistingStarts")),
+                (take, ("skipIfMatched", "unlinkAudio", "selectNewTake", "allowTailFallback", "restoreStillRange")),
+                (decompose, ("decomposeLinked",)),
+                (render, ("startRender", "renderAtSourceResolution", "disableSizingAndBlanking")),
+                (replace, ("checkFfprobe", "allowMismatch")),
+            ):
+                yield from ({**op, key: val} for key in keys)
+            yield _take_op(newMediaName="A001_RAW.MOV", useLeftOffset=val)
+            yield {**replace, "replacements": [{**swap, "preserveSubClip": val}]}
+            yield {"op": "batch_move_clips", "moves": [{"clipNames": ["A001_RAW.MOV"], "targetFolder": "Master/X", "createFolder": val}]}
+
+        for bad in ("false", 1):
+            for flags in (["--dry-run"], []):
+                res = s.do(list(specs(bad)), "--continue-on-error", *flags)["data"]["results"]
+                assert [r.get("errorDetail", {}).get("code") for r in res] == ["INVALID_PARAMS"] * 17, res
+        res = s.do(list(specs(None)), "--dry-run")["data"]
+        assert res["executed"] == 17 and res["failed"] == 0, res
+
+
 def test_bins_render_and_timeline_roundtrip():
     with Serval() as s:
         s.fails({
