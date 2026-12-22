@@ -729,7 +729,7 @@ def _compare_frame_files(path_a: str, path_b: str, ffmpeg_bin: Optional[str]) ->
         return {
             "bitExact": True,
             "identical": True,
-            "method": "sha256",
+            "method": "byte_compare",
             "psnrAvg": "inf",
             "psnrY": "inf",
             "psnrU": "inf",
@@ -740,7 +740,8 @@ def _compare_frame_files(path_a: str, path_b: str, ffmpeg_bin: Optional[str]) ->
             proc = subprocess.run(
                 [ffmpeg_bin, "-hide_banner", "-i", path_a, "-i", path_b, "-lavfi", "psnr", "-f", "null", "-"],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
             )
             m = re.search(
@@ -764,7 +765,7 @@ def _compare_frame_files(path_a: str, path_b: str, ffmpeg_bin: Optional[str]) ->
     return {
         "bitExact": False,
         "identical": False,
-        "method": "sha256",
+        "method": "byte_compare",
         "sha256A": hashlib.sha256(bytes_a).hexdigest()[:16],
         "sha256B": hashlib.sha256(bytes_b).hexdigest()[:16],
     }

@@ -76,8 +76,32 @@ def test_inspect_track_ops_and_diff():
         diff = s.data("diff", "--a", "Main Cut", "--b", "Diff_Target_v2", "--frames", "0,24", "--max-dim", "320", "--out-dir", s.path("kept"))
         assert diff["allBitExact"] is True and diff["allIdentical"] is True
         assert s.read(diff["frames"][0]["pathA"]) == "FAKEJPG:0:320:None"
+        assert {f["method"] for f in diff["frames"]} == {"byte_compare"}
         assert diff["restoredTimeline"] == "Main Cut"
         assert len(diff["frames"]) == 2
+
+
+def test_diff_reads_ffmpeg_output_with_undecodable_bytes():
+    with Serval() as s:
+        script = """import sys
+sys.stderr.buffer.write(b"Input 'caf\\x81.jpg'\\nPSNR y:40.1 u:41.2 v:42.3 average:40.5 min:1 max:9\\n")
+"""
+        if sys.platform == "win32":
+            s.write("bin/fake_ffmpeg.py", script)
+            s.write("bin/ffmpeg.cmd", f'@"{sys.executable}" "%~dp0fake_ffmpeg.py"\r\n')
+        else:
+            os.chmod(s.write("bin/ffmpeg", f"#!{sys.executable}\n{script}"), 0o700)
+        s.env["PATH"] = s.path("bin") + os.pathsep + s.env["PATH"]
+        s.exec("""
+def export(offset, opts):
+    with open(opts['filePath'], 'wb') as fh:
+        fh.write(b'other')
+    return {'success': True}
+project.GetTimelineByIndex(2).ExportFrame = export
+""")
+        diff = s.data("diff", "--a", "Main Cut", "--b", "Secondary Cut", "--frames", "0")
+        assert diff["frames"][0]["method"] == "ffmpeg_psnr" and diff["minPsnrDb"] == 40.5, diff
+        assert diff["allBitExact"] is False and diff["restoredTimeline"] == "Main Cut", diff
 
 
 def test_frame_thumbs_and_exec_timeout_recycle():
