@@ -394,6 +394,7 @@ result = {'cdl': v10._cdl, 'fades': v10.GetFades(), 'page': resolve.GetCurrentPa
 
 def test_missing_resolve_method_reports_unsupported_api():
     with Serval() as s:
+        s.exec("timeline.InsertTitleIntoTimeline = None")
         ins = s.fails({"op": "insert_title", "name": "Text+"}, "UNSUPPORTED_API")
         assert ins["errorDetail"]["details"] == {"class": "MockTimeline", "method": "InsertTitleIntoTimeline"}, ins
         assert "serval api InsertTitleIntoTimeline" in ins["errorDetail"]["fix"], ins

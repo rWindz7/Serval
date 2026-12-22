@@ -280,6 +280,8 @@ class MockItem(MockFusionHost):
         self._selected_take = 0
         self._invalidated = False
         self._decomposed = None
+        self.position_calls = []
+        self.silence_calls = []
 
     def _check_valid(self):
         if self._invalidated:
@@ -356,6 +358,7 @@ class MockItem(MockFusionHost):
                 lk._invalidated = True
         return True
     def SetPosition(self, pos, lk=True, sf=False):
+        self.position_calls.append((dict(pos), lk, sf))
         if "startFrame" in pos:
             d = self._end - self._start
             self._start = int(pos["startFrame"])
@@ -426,6 +429,7 @@ class MockItem(MockFusionHost):
         self._auto_color_page = _INSTANCE.GetCurrentPage()
         return self._auto_color_page == "color"
     def RippleDeleteSilence(self, opts=None):
+        self.silence_calls.append(opts)
         return self._tt != "transition"
     def GetLinkedItems(self): return list(self._linked)
     def AddTake(self, mpi, start_frame=None, end_frame=None):
@@ -525,6 +529,8 @@ class MockTimeline:
         self.link_calls = []
         self.exports = []
         self.deleted_clips = []
+        self.ripple_deletes = []
+        self.normalized = []
         self.graph = MockGraph()
 
     def GetUniqueId(self): return self._uid
@@ -569,6 +575,18 @@ class MockTimeline:
         return it
     def InsertFusionCompositionIntoTimeline(self): return self._insert_fusion("Fusion Composition")
     def InsertFusionGeneratorIntoTimeline(self, name): return self._insert_fusion(name) if name == "Noise Gradient" else None
+    def InsertFusionTitleIntoTimeline(self, name): return self._insert_fusion(name) if name == "Text+" else None
+    def _insert_plain(self, name, known):
+        if name != known:
+            return None
+        track = self._tracks["video"].setdefault(1, [])
+        track.append(MockItem(f"gen-{len(track)}", name, self.GetEndFrame(), self.GetEndFrame() + 72, "generator", 1))
+        return track[-1]
+    def InsertTitleIntoTimeline(self, name): return self._insert_plain(name, "Text")
+    def InsertGeneratorIntoTimeline(self, name): return self._insert_plain(name, "Solid Color")
+    def NormalizeAudioLevel(self, items, opts=None):
+        self.normalized.append(([it.GetUniqueId() for it in items], opts))
+        return True
     def CreateFusionClip(self, items):
         if not items:
             return None
@@ -582,6 +600,10 @@ class MockTimeline:
     def DeleteGaps(self): self.gaps_deleted += 1; return True
     def DeleteClips(self, items, ripple=False):
         self.deleted_clips.extend([it.GetUniqueId() for it in items])
+        self.ripple_deletes.append(ripple)
+        for track in self._tracks.values():
+            for idx, clips in track.items():
+                track[idx] = [c for c in clips if c not in items]
         return True
     def MoveItems(self, items, pos, lk=True, sf=False):
         self.moved_groups.append(([it.GetUniqueId() for it in items], dict(pos), bool(lk), bool(sf)))
@@ -605,6 +627,11 @@ class MockTimeline:
         if tt == "audio":
             self._track_subtypes[new_idx] = sub or "stereo"
         return True
+    def DeleteTrack(self, tt, idx):
+        kept = [clips for i, clips in self._tracks[tt].items() if i != idx]
+        found = len(kept) < len(self._tracks[tt])
+        self._tracks[tt] = dict(enumerate(kept, 1))
+        return found
     def DuplicateTimeline(self, name):
         if self._proj is not None and any(t.GetName() == name for t in self._proj._timelines):
             return None  # Real Resolve rejects duplicate timeline names!
@@ -682,12 +709,7 @@ class MockCompoundClip(MockTimeline):
     def SetCurrentTimecode(self, tc): return self._is_open() and MockTimeline.SetCurrentTimecode(self, tc)
     def DeleteGaps(self): return self._is_open() and MockTimeline.DeleteGaps(self)
     def DeleteClips(self, items, ripple=False):
-        if not self._is_open():
-            return False
-        for track in self._tracks.values():
-            for idx, clips in track.items():
-                track[idx] = [c for c in clips if c not in items]
-        return MockTimeline.DeleteClips(self, items, ripple)
+        return self._is_open() and MockTimeline.DeleteClips(self, items, ripple)
     def AddMarker(self, frame, color, name, note, dur, custom=None):
         if frame in self._markers:
             return False
@@ -814,6 +836,8 @@ class MockMediaPool:
                 _append("audio", "a")
         return out
     def CreateEmptyTimeline(self, name, tc=None):
+        if any(t.GetName() == name for t in self._proj._timelines):
+            return None
         tl = MockTimeline(name, proj=self._proj, empty=True)
         self._proj._timelines.append(tl)
         self._proj._current = tl
@@ -961,6 +985,7 @@ class MockProject:
         return jid
     def StartRendering(self, ids=None):
         self.start_render_calls += 1
+        self.started_job_ids = ids
         self.start_render_timelines.append(self._current.GetName())
         self._rendering = True
         return True
@@ -970,9 +995,13 @@ class MockPM:
     def __init__(self, proj):
         self._proj = proj
         self.save_calls = 0
+        self.load_calls = []
     def GetCurrentProject(self): return self._proj
     def GetCurrentProjectLibrary(self): return {"ProjectLibraryType": "PostgreSQL", "ProjectLibraryName": "Studio_Shared_Lib", "IpAddress": "192.0.2.10"}
     def SaveProject(self): self.save_calls += 1; return True
+    def LoadProject(self, name):
+        self.load_calls.append(name)
+        return self._proj if name == self._proj.GetName() else None
 
 class MockMediaStorage:
     def GetCloneStatus(self): return {"JobStatus": "Complete", "CompletionPercentage": 100.0}
