@@ -6,13 +6,23 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 
-from resolve_core import ServalError, get_project, get_timeline, obj_key, require_object, safe
+from resolve_core import (
+    ServalError,
+    StaleHandleError,
+    get_project,
+    get_timeline,
+    obj_key,
+    require_object,
+    safe,
+    stopped_answering,
+)
 from audit_log import append_audit_log
 from jobs import UNKNOWN_TIMELINE
 from lut_files import lut_dir_context
 from ops import run_op
 
 
+_ABORT_CODES = ("TIMEOUT", "CONNECTION_LOST")
 _SNAPSHOT_COUNTER = itertools.count(1)
 _SNAPSHOT_LOCK = threading.Lock()
 
@@ -168,48 +178,33 @@ def _run_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     comps_unsettled = False
     for idx, spec in enumerate(ops):
         t0 = time.perf_counter()
+        op = spec.get("op") if isinstance(spec, dict) else None
         try:
             obj_spec = require_object(spec, f"Operation #{idx}")
             context = {"preview_timeline": preview_tl, "comps_unsettled": comps_unsettled} if dry_run else {}
             res = run_op(resolve, obj_spec, dry_run=dry_run, **context)
             step_ok = not (isinstance(res, dict) and res.get("ok") is False)
-            if not step_ok:
-                failed += 1
-            elif dry_run:
+            if step_ok and dry_run:
                 next_tl = _next_preview_timeline(preview_tl, obj_spec)
                 comps_unsettled = comps_unsettled or next_tl is not preview_tl or _changes_comps(obj_spec)
                 preview_tl = next_tl
-            results.append({
-                "index": idx,
-                "op": spec.get("op"),
-                "ok": step_ok,
-                "ms": round((time.perf_counter() - t0) * 1000, 2),
-                "result": res,
-            })
-            if not step_ok and stop_on_error:
-                break
+            outcome: Dict[str, Any] = {"result": res}
         except Exception as exc:
-            code = exc.code if isinstance(exc, ServalError) else None
-            if code in ("TIMEOUT", "CONNECTION_LOST"):
-                exc.details = {**(exc.details or {}), "failedOpIndex": idx, "partialResults": results}
-                audit_error = _audit_batch([r.get("op") for r in results] + [spec.get("op")], code)
+            step_ok = False
+            error = exc if isinstance(exc, ServalError) else ServalError(f"{type(exc).__name__}: {exc}")
+            if error.code not in _ABORT_CODES and stopped_answering(resolve):
+                error = StaleHandleError(f"DaVinci Resolve stopped answering during op #{idx}: {error}")
+            if error.code in _ABORT_CODES:
+                error.details = {**(error.details or {}), "failedOpIndex": idx, "partialResults": results}
+                audit_error = _audit_batch([r["op"] for r in results] + [op], error.code)
                 if audit_error:
-                    exc.details["auditError"] = audit_error
-                raise
+                    error.details["auditError"] = audit_error
+                raise error
+            outcome = {"error": str(exc), "errorDetail": error.to_dict()}
+        ms = round((time.perf_counter() - t0) * 1000, 2)
+        results.append({"index": idx, "op": op, "ok": step_ok, "ms": ms, **outcome})
+        if not step_ok:
             failed += 1
-            err_entry: Dict[str, Any] = {
-                "index": idx,
-                "op": spec.get("op") if isinstance(spec, dict) else None,
-                "ok": False,
-                "ms": round((time.perf_counter() - t0) * 1000, 2),
-                "error": str(exc),
-                "errorDetail": exc.to_dict() if isinstance(exc, ServalError) else {
-                    "code": "OP_ERROR",
-                    "message": f"{type(exc).__name__}: {exc}",
-                    "retryable": False,
-                },
-            }
-            results.append(err_entry)
             if stop_on_error:
                 break
 
@@ -225,7 +220,7 @@ def _run_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         if len(snapshot_names) > 1:
             out["snapshots"] = snapshot_names if not dry_run else [f"(dry-run: would create {n})" for n in snapshot_names]
 
-    audit_error = _audit_batch([r.get("op") for r in results], None)
+    audit_error = _audit_batch([r["op"] for r in results], None)
     if audit_error:
         out["auditError"] = audit_error
     return out

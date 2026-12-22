@@ -76,6 +76,24 @@ def test_wedged_and_stale_handles():
         assert s.data("status")["library"]["ProjectLibraryName"] == "FreshLib"
 
 
+def test_do_reconnects_after_resolve_dies():
+    page = {"op": "open_page", "page": "edit"}
+    for ops, flags in (
+        ([{"op": "save_project"}], ()),
+        ([page], ()),
+        ([page, page], ("--continue-on-error",)),
+    ):
+        with Serval("mock_stale.py", SERVAL_AUDIT_LOG="off") as s:
+            s.exec("resolve.stale = True")
+            detail = s.do_err("CONNECTION_LOST", ops, *flags)["errorDetail"]
+            assert detail["retryable"] is False and detail["details"]["failedOpIndex"] == 0, detail
+            assert s.op(page) == {"changed": True}
+
+    with Serval("mock_stale.py", SERVAL_AUDIT_LOG="off") as s:
+        s.exec("resolve.stale = True")
+        s.fails({"op": "set_clip_color", "target": "V1:0", "color": "Blue"}, "NO_PROJECT", "--dry-run")
+
+
 def test_crash_after_a_command_names_that_command():
     with Serval("mock_crash.py", SERVAL_AUDIT_LOG="off", SERVAL_HANDSHAKE_TIMEOUT="2") as s:
         os.makedirs(s.path("resolve-logs"), exist_ok=True)

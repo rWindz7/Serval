@@ -7,6 +7,8 @@ import os
 import sys
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
+from timed_call import call_with_timeout
+
 ALL_TRACK_TYPES = ("video", "audio", "subtitle")
 
 
@@ -67,6 +69,11 @@ def resolve_answers(handle: Any) -> bool:
         if res is not None:
             return True
     return False
+
+
+def stopped_answering(resolve: Any) -> bool:
+    probe = call_with_timeout(lambda: resolve_answers(resolve), 2.0)
+    return probe.done() and (probe.exception() is not None or not probe.result())
 
 
 def _resolve_log_dir() -> Optional[str]:
@@ -221,7 +228,7 @@ def obj_key(obj: Any) -> Any:
 
 
 def get_project_manager(resolve: Any) -> Any:
-    pm = resolve.GetProjectManager()
+    pm = live(lambda: resolve.GetProjectManager(), "Resolve.GetProjectManager")
     if pm is None:
         raise StaleHandleError("ProjectManager unavailable (Resolve handle may be stale or disconnected)")
     return pm

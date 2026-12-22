@@ -9,7 +9,7 @@ import time
 import traceback
 from typing import Any, Dict, Optional, Tuple
 
-from resolve_core import ServalError, StaleHandleError, expose_ordered_dict_to_bridge, get_project_manager, resolve_answers, safe
+from resolve_core import ServalError, StaleHandleError, expose_ordered_dict_to_bridge, get_project_manager, safe, stopped_answering
 from audit_log import append_audit_log
 from timed_call import call_with_timeout
 
@@ -141,8 +141,7 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     if error is not None:
         audit_error = audit(False, False)
         parts = [p for p in (output, err_output, error) if p]
-        probe = call_with_timeout(lambda: resolve_answers(resolve), 2.0)
-        if probe.done() and (probe.exception() is not None or not probe.result()):
+        if stopped_answering(resolve):
             raise StaleHandleError(
                 "DaVinci Resolve stopped answering during the script, so this error may come from a crash, "
                 "not from the script. Resolve writes a crash dump at the end of logs/ResolveDebug.txt in its "
