@@ -211,7 +211,6 @@ pub fn run_doctor(no_probe: bool) -> Output {
     let prefs = read_scripting_prefs();
     let (pref_issues, warnings) = prefs.issues_and_warnings();
     let audit_path = audit_log_path();
-    let mock_dvr_active = env_nonempty("SERVAL_MOCK_DVR").is_some();
 
     let mut issues: Vec<String> = Vec::new();
     if !daemon_exists {
@@ -225,17 +224,16 @@ pub fn run_doctor(no_probe: bool) -> Output {
     if api_stub.is_none() {
         issues.push("DaVinciResolveScript.pyi not found (`serval api` needs Resolve Developer stubs or SERVAL_API_DIR).".into());
     }
-    if !resolve_running && !mock_dvr_active {
-        issues.push("DaVinci Resolve process does not appear to be running.".into());
-    }
     issues.extend(pref_issues);
 
+    let mut probe_ok = false;
     let probe_json = if no_probe {
         Obj::default().raw("skipped", true).build()
     } else {
         let tp = Instant::now();
         match rpc("status", "{}", 10) {
             Ok(Reply { body, ok }) => {
+                probe_ok = ok;
                 let ms = tp.elapsed().as_secs_f64() * 1000.0;
                 if !ok {
                     issues.push(
@@ -254,6 +252,10 @@ pub fn run_doctor(no_probe: bool) -> Output {
             }
         }
     };
+
+    if !resolve_running && !probe_ok {
+        issues.push("DaVinci Resolve process does not appear to be running.".into());
+    }
 
     let sock = socket_path();
     let sock_exists = sock.exists();

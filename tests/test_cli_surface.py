@@ -211,6 +211,17 @@ def test_version_matches_manifests():
         assert p.returncode == 0 and p.stdout == f"serval {cargo_version}\n", (p.returncode, p.stdout)
 
 
+def test_doctor_trusts_the_live_probe_over_the_process_check():
+    if sys.platform != "win32":
+        with Serval() as s:
+            os.chmod(s.write("pgrep", "#!/bin/sh\nexit 1\n"), 0o700)
+            s.env["PATH"] = s.tmp + os.pathsep + os.environ["PATH"]
+            for flags, reported in (([], 0), (["--no-probe"], 1)):
+                doc = s.data("doctor", *flags)
+                assert doc["resolveProcessRunning"] is False, doc
+                assert sum("does not appear to be running" in issue for issue in doc["issues"]) == reported, doc
+
+
 def test_doctor_auto_actions_without_mode_and_launch_timeout():
     if sys.platform != "win32":
         with Serval() as s:
