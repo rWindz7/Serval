@@ -25,6 +25,7 @@ from resolve_core import (
     obj_key,
     parse_fps,
     parse_track_label,
+    require,
     resolve_method,
     resolve_target_items,
     safe,
@@ -618,18 +619,28 @@ def _reject_position(args: Dict[str, Any], source: str, keys: Tuple[str, ...]) -
         raise ServalError(f"--source {source} does not take --{', --'.join(given)}", code="INVALID_PARAMS")
 
 
-_FRAME_SOURCES = ("timeline", "item", "clip", "photo")
+_EXPORT_SOURCES = ("timeline", "item", "clip", "photo")
+
+
+def _export_source(spec: Dict[str, Any]) -> str:
+    source, target, clip = spec.get("source"), spec.get("target"), spec.get("clip")
+    if source is None:
+        source = "item" if target is not None else "clip" if clip is not None else "timeline"
+    if source not in _EXPORT_SOURCES:
+        raise ServalError(f"Unknown source {source!r}", code="INVALID_PARAMS", fix=f"Use one of {', '.join(_EXPORT_SOURCES)}.")
+    if source != "item" and target is not None:
+        raise ServalError(f"'target' only applies to source 'item', not {source!r}", code="INVALID_PARAMS")
+    if source != "clip" and clip is not None:
+        raise ServalError(f"'clip' only applies to source 'clip', not {source!r}", code="INVALID_PARAMS")
+    if source == "clip" and (not isinstance(clip, str) or not clip.strip()):
+        raise ServalError("source 'clip' requires a non-empty 'clip' name or id", code="INVALID_PARAMS")
+    if source in ("clip", "photo") and spec.get("timeline") is not None:
+        raise ServalError(f"'timeline' cannot be used with source {source!r}", code="INVALID_PARAMS")
+    return source
 
 
 def _frame_source(resolve: Any, args: Dict[str, Any]) -> Tuple[Callable[[Dict[str, Any]], Any], Dict[str, Any]]:
-    target = args.get("target")
-    source = args.get("source") or ("item" if target is not None else "timeline")
-    if source not in _FRAME_SOURCES:
-        raise ServalError(f"Unknown frame source {source!r}", code="INVALID_PARAMS", fix=f"Use one of {', '.join(_FRAME_SOURCES)}.")
-    if source != "item" and target is not None:
-        raise ServalError(f"--target selects a timeline item; it cannot be used with --source {source}", code="INVALID_PARAMS")
-    if source != "clip" and args.get("clip") is not None:
-        raise ServalError("--clip needs --source clip", code="INVALID_PARAMS")
+    source = _export_source(args)
     proj = get_project(resolve)
 
     if source == "photo":
@@ -643,10 +654,7 @@ def _frame_source(resolve: Any, args: Dict[str, Any]) -> Tuple[Callable[[Dict[st
 
     if source == "clip":
         _reject_position(args, source, ("tc",))
-        ref = args.get("clip")
-        if not isinstance(ref, str) or not ref.strip():
-            raise ServalError("--source clip needs --clip <name|id>", code="INVALID_PARAMS")
-        clip = _find_clip(proj, ref.strip())
+        clip = _find_clip(proj, args["clip"].strip())
         offset = int(args.get("offset") or 0)
         if offset < 0:
             raise ServalError(f"--offset must not be negative, got {offset}", code="INVALID_PARAMS")
@@ -656,7 +664,7 @@ def _frame_source(resolve: Any, args: Dict[str, Any]) -> Tuple[Callable[[Dict[st
 
     tl = get_timeline(resolve, args.get("timeline"), proj=proj)
     if source == "item":
-        item = resolve_target_items(tl, target)[0]
+        item = resolve_target_items(tl, args.get("target"))[0]
         offset = _item_offset(item, tl, proj, args)
         export_fn = resolve_method(item, "ExportFrame")
         info = {"source": source, "frameOffset": offset, "id": safe(item.GetUniqueId), "name": safe(item.GetName)}
@@ -668,9 +676,7 @@ def _frame_source(resolve: Any, args: Dict[str, Any]) -> Tuple[Callable[[Dict[st
 
 
 def cmd_frame(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
-    out_path = args.get("out")
-    if not out_path:
-        raise ServalError("Missing required 'out' file path")
+    out_path = require(args, "out", non_empty_str=True)
     export, info = _frame_source(resolve, args)
     out_path = _prepare_out_path(out_path)
 
@@ -851,38 +857,6 @@ def _int_arg(args: Dict[str, Any], key: str, default: int) -> int:
     return val
 
 
-def _resolve_thumbs_source(spec: Dict[str, Any]) -> str:
-    raw_source = spec.get("source")
-    target = spec.get("target")
-    clip = spec.get("clip")
-    if raw_source is None:
-        if target is not None and clip is not None:
-            raise ServalError("Cannot combine 'target' and 'clip'", code="INVALID_PARAMS")
-        if target is not None:
-            source = "item"
-        elif clip is not None:
-            source = "clip"
-        else:
-            source = "timeline"
-    else:
-        if not isinstance(raw_source, str) or raw_source not in _FRAME_SOURCES:
-            raise ServalError(
-                f"Unknown thumbnail source {raw_source!r}",
-                code="INVALID_PARAMS",
-                fix=f"Use one of {', '.join(_FRAME_SOURCES)}.",
-            )
-        source = raw_source
-    if source != "item" and target is not None:
-        raise ServalError(f"'target' only applies to source 'item', not {source!r}", code="INVALID_PARAMS")
-    if source != "clip" and clip is not None:
-        raise ServalError(f"'clip' only applies to source 'clip', not {source!r}", code="INVALID_PARAMS")
-    if source == "clip" and (not isinstance(clip, str) or not clip.strip()):
-        raise ServalError("source 'clip' requires a non-empty 'clip' name or id", code="INVALID_PARAMS")
-    if source in ("clip", "photo") and spec.get("timeline") is not None:
-        raise ServalError(f"'timeline' cannot be used with source {source!r}", code="INVALID_PARAMS")
-    return source
-
-
 def _validate_thumb_bound(val: Any, key: str, source: str, min_bound: int) -> Optional[int]:
     if val is None:
         return None
@@ -983,10 +957,8 @@ def _resolve_span_frames(
 def cmd_thumbs(
     resolve: Any, args: Dict[str, Any], *, dry_run: bool = False, preview_timeline: Any = None,
 ) -> Dict[str, Any]:
-    out_path = args.get("out")
-    if not out_path:
-        raise ServalError("Missing required 'out' file path")
-    source = _resolve_thumbs_source(args)
+    out_path = require(args, "out", non_empty_str=True)
+    source = _export_source(args)
     _check_thumbs(args, source)
     frames = args.get("frames")
     proj = get_project(resolve)

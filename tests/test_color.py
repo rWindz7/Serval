@@ -77,6 +77,7 @@ def test_frame_clip_and_photo_sources():
         s.err("TARGET_NOT_FOUND", "frame", "--out", out, "--source", "clip", "--clip", "nope")
         s.err("INVALID_PARAMS", "frame", "--out", out, "--source", "clip")
         s.err("INVALID_PARAMS", "frame", "--out", out, "--source", "clip", "--clip", "A001_RAW.MOV", "--target", "V1:0")
+        assert s.data("frame", "--out", out, "--clip", "A001_RAW.MOV")["source"] == "clip"
 
         photo = s.data("frame", "--out", out, "--source", "photo")
         assert photo["source"] == "photo" and photo["width"] == 4000 and s.read(out) == "FAKEJPG_PHOTO"
@@ -84,6 +85,20 @@ def test_frame_clip_and_photo_sources():
         s.exec("project.photo_album = None")
         s.err("TARGET_NOT_FOUND", "frame", "--out", out, "--source", "photo")
         s.err("INVALID_PARAMS", "frame", "--out", out, "--source", "bogus")
+
+
+def test_frame_and_thumbs_share_source_and_out_checks():
+    with Serval() as s:
+        out = s.path("x.jpg")
+        for cmd in ("frame", "thumbs"):
+            s.err("INVALID_PARAMS", cmd)
+            for flags in (
+                ("--source", "clip", "--clip", "A001_RAW.MOV", "--timeline", "Main Cut"),
+                ("--source", "photo", "--timeline", "Main Cut"),
+                ("--source", "timeline", "--clip", "A001_RAW.MOV"),
+                ("--target", "V1:0", "--clip", "A001_RAW.MOV"),
+            ):
+                s.err("INVALID_PARAMS", cmd, "--out", out, *flags)
 
 
 def test_thumbs_uniform_sampling():
