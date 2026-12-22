@@ -105,13 +105,26 @@ def test_set_cdl_targets_node_by_label_and_blocks_missing_nodes():
 
         for node, reason in (("Missing", "node_label_not_found"), (5, "node_not_found")):
             spec = {"op": "set_cdl", "target": "V1:0", "node": node, "cdl": {**FULL, "Saturation": 0.5}}
-            dry = s.op(spec, "--dry-run")
+            dry = s.op(spec, "--dry-run", expect_ok=False)
             assert dry["wouldExecute"] is False and dry["targets"][0]["error"] == reason and dry["undo"] == [], dry
             s.fails(spec, "TARGET_NOT_FOUND")
         assert stored_cdl(s)["Saturation"] == 0.9
 
         s.op({"op": "set_node_label", "target": "V1:0", "node": 1, "label": "CDL"})
-        assert s.op({"op": "set_cdl", "target": "V1:0", "node": "CDL", "cdl": FULL}, "--dry-run")["targets"][0]["error"] == "node_label_ambiguous"
+        dry = s.op({"op": "set_cdl", "target": "V1:0", "node": "CDL", "cdl": FULL}, "--dry-run", expect_ok=False)
+        assert dry["targets"][0]["error"] == "node_label_ambiguous"
+
+
+def test_set_cdl_skips_transitions_and_generators_among_several_items():
+    with Serval() as s:
+        spec = {"op": "set_cdl", "target": {"track": "V1"}, "cdl": FULL}
+        for extra in (["--dry-run"], []):
+            res = s.op(spec, *extra)
+            assert [t["id"] for t in res["targets"]] == ["v1-0", "v1-1", "v1-2"], res
+            assert res["skippedCount"] == 2 and {i["id"]: i["reason"] for i in res["skipped"]} == {"tr-0": "no_node_graph", "v1-gen": "no_node_graph"}, res
+        assert stored_cdl(s) == {"NodeIndex": 1, **FULL}
+        s.fails({**spec, "target": {"ids": ["tr-0", "v1-gen"]}}, "TARGET_NOT_FOUND")
+        assert s.op({**spec, "target": "V1:1"}, "--dry-run", expect_ok=False)["targets"][0]["error"] == "no_node_graph"
 
 
 def test_set_cdl_returns_undo_ops_that_restore_the_node():

@@ -131,7 +131,7 @@ def test_do_reconnects_after_resolve_dies():
             s.exec("resolve.stale = True")
             detail = s.do_err("CONNECTION_LOST", ops, *flags)["errorDetail"]
             assert detail["retryable"] is False and detail["details"]["failedOpIndex"] == 0, detail
-            assert s.op(page) == {"changed": True}
+            assert s.op(page) == {"ok": True, "changed": True}
 
     with Serval("mock_stale.py", SERVAL_AUDIT_LOG="off") as s:
         s.exec("resolve.stale = True")

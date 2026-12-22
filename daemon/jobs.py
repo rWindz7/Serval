@@ -58,7 +58,7 @@ def op_detect_scene_cuts(resolve: Any, spec: Dict[str, Any]) -> Any:
     proj = get_project(resolve)
     tl = get_timeline(resolve, spec.get("timeline"), proj=proj)
     started = bool(resolve_method(tl, "DetectSceneCuts")())
-    return {"started": started, "status": job_status(proj, "sceneCuts")}
+    return {"ok": started, "started": started, "status": job_status(proj, "sceneCuts")}
 
 
 def op_create_subtitles(resolve: Any, spec: Dict[str, Any]) -> Any:
@@ -67,7 +67,7 @@ def op_create_subtitles(resolve: Any, spec: Dict[str, Any]) -> Any:
     opts = spec.get("options")
     fn = resolve_method(tl, "CreateSubtitlesFromAudio")
     started = bool(fn(opts) if opts else fn())
-    return {"started": started, "status": job_status(proj, "subtitles")}
+    return {"ok": started, "started": started, "status": job_status(proj, "subtitles")}
 
 
 def check_media_target(op: str, spec: Dict[str, Any]) -> None:
@@ -100,6 +100,15 @@ def check_transcribe(op: str, spec: Dict[str, Any]) -> None:
         require(spec, "speakerDetection", bool, fix="Pass JSON true or false for 'speakerDetection'.")
 
 
+def check_quick_export(op: str, spec: Dict[str, Any]) -> None:
+    if spec.get("timeline") is not None:
+        raise ServalError(
+            f"{op} renders the current timeline and does not take 'timeline'",
+            code="INVALID_PARAMS",
+            fix='Run {"op": "set_timeline", "name": "..."} before it in the same batch.',
+        )
+
+
 def op_transcribe(resolve: Any, spec: Dict[str, Any]) -> Any:
     args = (spec["speakerDetection"],) if "speakerDetection" in spec else ()
     res = apply_to_items(media_items(resolve, spec), lambda mpi: resolve_method(mpi, "TranscribeAudio")(*args))
@@ -111,32 +120,11 @@ def op_clear_transcription(resolve: Any, spec: Dict[str, Any]) -> Any:
     return apply_to_items(media_items(resolve, spec), lambda mpi: resolve_method(mpi, "ClearTranscription")())
 
 
-def check_get_transcription(op: str, spec: Dict[str, Any]) -> None:
-    check_media_target(op, spec)
-    if spec.get("useNestedClipTranscription") is not None:
-        require(
-            spec,
-            "useNestedClipTranscription",
-            bool,
-            fix="Pass JSON true or false for 'useNestedClipTranscription'.",
-        )
-
-
 def op_get_transcription(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-    use_nested = (
-        require(
-            spec,
-            "useNestedClipTranscription",
-            bool,
-            fix="Pass JSON true or false for 'useNestedClipTranscription'.",
-        )
-        if spec.get("useNestedClipTranscription") is not None
-        else False
-    )
     items: List[Dict[str, Any]] = []
     for mpi in media_items(resolve, spec):
         fn = resolve_method(mpi, "GetTranscription")
-        data = fn(True) if use_nested else fn()
+        data = fn(True) if spec.get("useNestedClipTranscription") else fn()
         items.append({"id": safe(mpi.GetUniqueId), "name": safe(mpi.GetName), "transcription": data})
     return {"items": items}
 

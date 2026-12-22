@@ -3,7 +3,7 @@ from __future__ import annotations
 import contextlib
 import itertools
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from resolve_core import (
     UNKNOWN_TIMELINE,
@@ -202,17 +202,19 @@ def _run_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
 
     state = PreviewState()
     comps_unsettled = False
+    earlier_ops: Set[str] = set()
     for idx, spec in enumerate(ops):
         t0 = time.perf_counter()
         op = spec.get("op") if isinstance(spec, dict) else None
         try:
             obj_spec = require_object(spec, f"Operation #{idx}")
             with preview_state(state):
-                res = run_op(resolve, obj_spec, dry_run=dry_run, comps_unsettled=comps_unsettled)
+                res = run_op(resolve, obj_spec, dry_run=dry_run, comps_unsettled=comps_unsettled, earlier_ops=earlier_ops)
             step_ok = not (isinstance(res, dict) and res.get("ok") is False)
             if step_ok and dry_run and not obj_spec.get("dryRun", obj_spec.get("dry_run", False)):
                 state = _next_preview_state(state, obj_spec)
                 comps_unsettled = comps_unsettled or op in _COMP_CHANGING_OPS
+                earlier_ops.add(op)
             outcome: Dict[str, Any] = {"result": res}
         except Exception as exc:
             step_ok = False

@@ -18,13 +18,17 @@ def pending(op, timeline):
 
 def test_previews_use_the_timeline_the_batch_switches_to():
     with Serval(SERVAL_AUDIT_LOG="off") as s:
-        s.exec("tl = project.GetTimelineByIndex(2)\ntl._tracks['video'] = {1: [type(timeline.GetItemListInTrack('video', 1)[0])('sec-0', 'Other.mov', 86400, 86448, 'video', 1)]}")
+        s.exec(
+            "clip = timeline.GetItemListInTrack('video', 1)[0]\n"
+            "other = type(clip)('sec-0', 'Other.mov', 86400, 86448, 'video', 1, mpi=clip.GetMediaPoolItem())\n"
+            "project.GetTimelineByIndex(2)._tracks['video'] = {1: [other]}"
+        )
         color = {"op": "set_clip_color", "target": "V1:0", "color": "Blue"}
         for switch in (SWITCH, {"op": "detect_scene_cuts", "timeline": "Secondary Cut"}):
             for step in ({"op": "delete_clips", "target": "V1:0"}, color, {"op": "add_fusion_comp", "target": "V1:0"}):
                 assert previews(s, switch, step)[1]["targets"] == [{"id": "sec-0", "name": "Other.mov"}], (switch, step)
             graded = previews(s, switch, {"op": "set_cdl", "target": "V1:0", "cdl": CDL})[1]
-            assert [t["id"] for t in graded["targets"]] == ["sec-0"] and all("timeline" not in u for u in graded["undo"]), graded
+            assert [t["id"] for t in graded["targets"]] == ["sec-0"] and graded["undo"] and all("timeline" not in u for u in graded["undo"]), graded
             named = previews(s, switch, {**color, "timeline": "Main Cut"}, color)
             assert [r["targets"][0]["id"] for r in named[1:]] == ["v1-0", "sec-0"], named
         assert s.data("status")["timeline"] == "Main Cut"
@@ -110,8 +114,10 @@ def test_previews_name_the_playhead_item_an_op_falls_back_to():
             assert moved[1] == {"dryRun": True, "op": spec["op"], "wouldExecute": True, "targetDependsOnEarlierOp": True}, moved
             assert moved[2]["targets"][0]["id"] == "v1-0", moved
 
-        for spec in ({"op": "add_marker", "frame": 1}, {"op": "set_clip_color", "mapping": {"v1-1": "Blue"}}, {"op": "delete_gaps"}):
+        for spec in ({"op": "add_marker", "frame": 1}, {"op": "delete_gaps"}):
             assert "targets" not in previews(s, spec)[0], spec
+        mapped = previews(s, {"op": "set_clip_color", "mapping": {"v1-1": "Blue"}})[0]
+        assert [t["id"] for t in mapped["targets"]] == ["v1-1"], mapped
 
 
 def test_previews_expect_comps_from_inserted_fusion_clips():

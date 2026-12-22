@@ -394,6 +394,7 @@ result = {'cdl': v10._cdl, 'fades': v10.GetFades(), 'page': resolve.GetCurrentPa
 
 def test_missing_resolve_method_reports_unsupported_api():
     with Serval() as s:
+        s.exec("timeline.InsertTitleIntoTimeline = None")
         ins = s.fails({"op": "insert_title", "name": "Text+"}, "UNSUPPORTED_API")
         assert ins["errorDetail"]["details"] == {"class": "MockTimeline", "method": "InsertTitleIntoTimeline"}, ins
         assert "serval api InsertTitleIntoTimeline" in ins["errorDetail"]["fix"], ins
@@ -433,7 +434,7 @@ def test_async_jobs_report_status():
         assert set(idle) == {"sceneCuts", "subtitles", "transcription", "quickExport", "smartReframe", "slateAnalysis", "clone", "render"}, idle
         assert idle["sceneCuts"] == {"JobStatus": "Inactive"} and idle["clone"]["JobStatus"] == "Complete" and idle["render"] == {}
 
-        assert s.op({"op": "detect_scene_cuts"}) == {"started": True, "status": {"JobStatus": "Analyzing", "CompletionPercentage": 5}}
+        assert s.op({"op": "detect_scene_cuts"}) == {"ok": True, "started": True, "status": {"JobStatus": "Analyzing", "CompletionPercentage": 5}}
         assert s.op({"op": "create_subtitles"})["status"] == {"JobStatus": "Initializing"}
 
         dr = s.op({"op": "transcribe", "target": {"ids": ["v1-0", "a1-0", "v1-gen"]}}, "--dry-run")

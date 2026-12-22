@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List
+import os
+from typing import Any, Callable, Dict, List, Tuple
 
+from item_ops import optional
 from media_pool import MediaPoolIndex, append_info
 from resolve_core import (
     ServalError,
@@ -12,27 +14,38 @@ from resolve_core import (
     get_project_manager,
     get_timeline,
     iter_values,
+    obj_key,
     resolve_method,
     safe,
+    track_count,
 )
 
 
-def tl_ok(fn: Callable[[Any, Dict[str, Any]], Any]) -> Callable[[Any, Dict[str, Any]], Dict[str, Any]]:
-    return lambda resolve, spec: {"ok": bool(fn(get_timeline(resolve, spec.get("timeline")), spec))}
+CallArgs = Callable[[Dict[str, Any]], Tuple[Any, ...]]
 
 
-def proj_ok(fn: Callable[[Any, Dict[str, Any]], Any]) -> Callable[[Any, Dict[str, Any]], Dict[str, Any]]:
-    return lambda resolve, spec: {"ok": bool(fn(get_project(resolve), spec))}
+def tl_ok(method: str, args: CallArgs = lambda spec: ()) -> Callable[[Any, Dict[str, Any]], Dict[str, Any]]:
+    return lambda resolve, spec: {"ok": bool(resolve_method(get_timeline(resolve, spec.get("timeline")), method)(*args(spec)))}
+
+
+def proj_ok(method: str, args: CallArgs) -> Callable[[Any, Dict[str, Any]], Dict[str, Any]]:
+    return lambda resolve, spec: {"ok": bool(resolve_method(get_project(resolve), method)(*args(spec)))}
+
+
+def op_open_page(resolve: Any, spec: Dict[str, Any]) -> Any:
+    changed = bool(resolve_method(resolve, "OpenPage")(spec["page"]))
+    return {"ok": changed, "changed": changed}
 
 
 def op_save_project(resolve: Any, spec: Dict[str, Any]) -> Any:
-    return {"saved": bool(get_project_manager(resolve).SaveProject())}
+    saved = bool(resolve_method(get_project_manager(resolve), "SaveProject")())
+    return {"ok": saved, "saved": saved}
 
 
 def op_load_project(resolve: Any, spec: Dict[str, Any]) -> Any:
     pm = get_project_manager(resolve)
     name = spec["name"]
-    p = pm.LoadProject(name)
+    p = resolve_method(pm, "LoadProject")(name)
     if p is None:
         raise ServalError(f"Failed to load project {name!r}", code="PROJECT_NOT_FOUND")
     return {"project": safe(p.GetName)}
@@ -41,7 +54,7 @@ def op_load_project(resolve: Any, spec: Dict[str, Any]) -> Any:
 def op_set_timeline(resolve: Any, spec: Dict[str, Any]) -> Any:
     proj = get_project(resolve)
     tl = get_timeline(resolve, spec["name"], proj=proj)
-    return {"ok": bool(proj.SetCurrentTimeline(tl)), "timeline": safe(tl.GetName)}
+    return {"ok": bool(resolve_method(proj, "SetCurrentTimeline")(tl)), "timeline": safe(tl.GetName)}
 
 
 def op_create_timeline(resolve: Any, spec: Dict[str, Any]) -> Any:
@@ -49,7 +62,7 @@ def op_create_timeline(resolve: Any, spec: Dict[str, Any]) -> Any:
     mp = proj.GetMediaPool()
     name = spec["name"]
     tc = spec.get("timecode")
-    tl = mp.CreateEmptyTimeline(name, tc) if tc else mp.CreateEmptyTimeline(name)
+    tl = resolve_method(mp, "CreateEmptyTimeline")(name, *([tc] if tc else []))
     if tl is None:
         raise ServalError(f"CreateEmptyTimeline({name!r}) failed (name may already exist)")
     return {"timeline": safe(tl.GetName)}
@@ -58,7 +71,7 @@ def op_create_timeline(resolve: Any, spec: Dict[str, Any]) -> Any:
 def op_duplicate_timeline(resolve: Any, spec: Dict[str, Any]) -> Any:
     tl = get_timeline(resolve, spec.get("timeline"))
     new_name = spec["name"]
-    dup = tl.DuplicateTimeline(new_name)
+    dup = resolve_method(tl, "DuplicateTimeline")(new_name)
     if dup is None:
         raise ServalError(f"DuplicateTimeline({new_name!r}) failed")
     return {"timeline": safe(dup.GetName)}
@@ -72,48 +85,73 @@ def op_import_timeline(resolve: Any, spec: Dict[str, Any]) -> Any:
     for k in ("timelineName", "importSourceClips", "sourceClipsPath", "interlaceProcessing", "setProjectSettings"):
         if spec.get(k) is not None:
             opts[k] = spec[k]
-    if isinstance(spec.get("sourceClipsFolders"), list):
+    folders = spec.get("sourceClipsFolders")
+    if folders is not None:
         opts["sourceClipsFolders"] = [
             find_folder_by_path(mp, str(fp), create=False)
-            for fp in spec["sourceClipsFolders"]
+            for fp in ([folders] if isinstance(folders, str) else folders)
         ]
-    tl = mp.ImportTimelineFromFile(file_path, opts) if opts else mp.ImportTimelineFromFile(file_path)
+    tl = resolve_method(mp, "ImportTimelineFromFile")(file_path, *([opts] if opts else []))
     if tl is None:
         raise ServalError(f"ImportTimelineFromFile({file_path!r}) failed")
     return {"timeline": safe(tl.GetName)}
 
 
 def op_import_media(resolve: Any, spec: Dict[str, Any]) -> Any:
-    proj = get_project(resolve)
-    mp = proj.GetMediaPool()
-    paths = spec.get("paths")
-    if isinstance(paths, str):
-        paths = [paths]
-    # Regular files must be passed as string paths (Resolve 21.2.1 silently returns [] for
-    # dict entries like {"FilePath": p} without StartIndex/EndIndex sequence keys).
-    if all(isinstance(p, dict) for p in paths):
-        payload: List[Any] = [
-            {**p, "FilePath": abs_path(p["FilePath"])}
-            if "FilePath" in p else dict(p)
-            for p in paths
-        ]
-    else:
-        payload = [abs_path(p) for p in paths]
-    items = iter_values(mp.ImportMedia(payload))
-    return {"imported": len(items), "names": [safe(x.GetName) for x in items]}
+    mp = get_project(resolve).GetMediaPool()
+    paths = spec["paths"]
+    # Resolve 21.2.1 silently returns [] for {"FilePath": p} without StartIndex/EndIndex,
+    # so regular files go in as string paths, and each sequence gets a call of its own.
+    files: List[Any] = []
+    sequences: List[Any] = []
+    for entry in [paths] if isinstance(paths, str) else paths:
+        if isinstance(entry, str):
+            files.append(abs_path(entry))
+        elif "StartIndex" in entry or "EndIndex" in entry:
+            sequences.append([{**entry, "FilePath": abs_path(entry["FilePath"])}])
+        else:
+            files.append(abs_path(entry["FilePath"]))
+    items: List[Any] = []
+    short: List[str] = []
+    for payload in filter(None, [files, *sequences]):
+        got = iter_values(resolve_method(mp, "ImportMedia")(payload))
+        items += got
+        if len(got) < len(payload):
+            short += [p if isinstance(p, str) else p["FilePath"] for p in payload]
+    failed: List[Dict[str, Any]] = []
+    already: List[str] = []
+    if short:
+        index = MediaPoolIndex(mp)
+        imported = {obj_key(x) for x in items}
+        for path in short:
+            clip = index.by_path.get(path) or index.by_path.get(os.path.realpath(path))
+            if clip is None:
+                failed.append({"path": path, "error": "not imported"})
+            elif obj_key(clip) not in imported:
+                already.append(path)
+    return {
+        "ok": not failed,
+        "imported": len(items),
+        "names": [safe(x.GetName) for x in items],
+        "alreadyInPool": already,
+        "failedCount": len(failed),
+        "failed": failed[:50],
+    }
+
+
+def bin_parent(mp: Any, spec: Dict[str, Any]) -> Any:
+    under = spec.get("under")
+    return mp.GetCurrentFolder() if under == "current" else find_folder_by_path(mp, str(under or ""), create=False)
 
 
 def op_create_bin(resolve: Any, spec: Dict[str, Any]) -> Any:
-    proj = get_project(resolve)
-    mp = proj.GetMediaPool()
+    mp = get_project(resolve).GetMediaPool()
     name = spec["name"]
-    parent = mp.GetCurrentFolder() if spec.get("under") == "current" else mp.GetRootFolder()
-    folder = mp.AddSubFolder(parent, name)
+    folder = resolve_method(mp, "AddSubFolder")(bin_parent(mp, spec), name)
     if folder is None:
         raise ServalError(f"AddSubFolder({name!r}) failed")
-    if spec.get("select", True):
-        mp.SetCurrentFolder(folder)
-    return {"folder": safe(folder.GetName)}
+    selected = not optional(spec, "select", True) or bool(resolve_method(mp, "SetCurrentFolder")(folder))
+    return {"ok": selected, "folder": safe(folder.GetName)}
 
 
 def op_append_clips(resolve: Any, spec: Dict[str, Any]) -> Any:
@@ -130,11 +168,12 @@ def op_append_clips(resolve: Any, spec: Dict[str, Any]) -> Any:
     if target_tl_name:
         target_tl = get_timeline(resolve, str(target_tl_name), proj=proj)
         with as_current_timeline(proj, target_tl):
-            added = iter_values(mp.AppendToTimeline(clip_infos))
+            added = iter_values(resolve_method(mp, "AppendToTimeline")(clip_infos))
     else:
         target_tl = safe(proj.GetCurrentTimeline)
-        added = iter_values(mp.AppendToTimeline(clip_infos))
+        added = iter_values(resolve_method(mp, "AppendToTimeline")(clip_infos))
     return {
+        "ok": len(added) >= len(clip_infos),
         "timeline": safe(target_tl.GetName) if target_tl is not None else None,
         "appended": len(added),
         "ids": [safe(x.GetUniqueId) for x in added],
@@ -143,9 +182,9 @@ def op_append_clips(resolve: Any, spec: Dict[str, Any]) -> Any:
 
 def op_add_track(resolve: Any, spec: Dict[str, Any]) -> Any:
     tl = get_timeline(resolve, spec.get("timeline"))
-    tt = str(spec.get("trackType", "video"))
+    tt = str(optional(spec, "trackType", "video"))
     sub = spec.get("subType")
-    return {"ok": bool(tl.AddTrack(tt, sub) if sub else tl.AddTrack(tt))}
+    return {"ok": bool(resolve_method(tl, "AddTrack")(tt, *([sub] if sub else [])))}
 
 
 TrackApply = Callable[[Any, str, int, Dict[str, Any]], Any]
@@ -175,16 +214,24 @@ def track_op(apply: TrackApply) -> Callable[[Any, Dict[str, Any]], Any]:
     return lambda resolve, spec: apply_tracks(get_timeline(resolve, spec.get("timeline")), spec, apply)
 
 
+def missing_tracks(container: Any, spec: Dict[str, Any]) -> List[Dict[str, Any]]:
+    return [
+        {"trackType": entry["trackType"], "trackIndex": entry["trackIndex"], "error": "track not found"}
+        for entry in spec.get("tracks") or [spec]
+        if not 1 <= entry["trackIndex"] <= track_count(container, entry["trackType"])
+    ]
+
+
 def set_track_name(container: Any, tt: str, ti: int, entry: Dict[str, Any]) -> Any:
-    return container.SetTrackName(tt, ti, str(entry["name"]))
+    return resolve_method(container, "SetTrackName")(tt, ti, str(entry["name"]))
 
 
 def set_track_enabled(container: Any, tt: str, ti: int, entry: Dict[str, Any]) -> Any:
-    return container.SetTrackEnable(tt, ti, bool(entry["enabled"]))
+    return resolve_method(container, "SetTrackEnable")(tt, ti, bool(entry["enabled"]))
 
 
 def set_track_locked(container: Any, tt: str, ti: int, entry: Dict[str, Any]) -> Any:
-    return container.SetTrackLock(tt, ti, bool(entry["locked"]))
+    return resolve_method(container, "SetTrackLock")(tt, ti, bool(entry["locked"]))
 
 
 def insert_op(method: str, takes_name: bool = True) -> Callable[[Any, Dict[str, Any]], Any]:
@@ -206,10 +253,15 @@ def op_start_render(resolve: Any, spec: Dict[str, Any]) -> Any:
     jids = spec.get("jobIds")
     if isinstance(jids, str):
         jids = [jids]
-    ok = bool(proj.StartRendering(jids)) if jids else bool(proj.StartRendering())
-    return {"started": ok}
+    started = bool(resolve_method(proj, "StartRendering")(*([] if jids is None else [jids])))
+    return {"ok": started, "started": started}
+
+
+def op_add_render_job(resolve: Any, spec: Dict[str, Any]) -> Any:
+    job_id = resolve_method(get_project(resolve), "AddRenderJob")()
+    return {"ok": bool(job_id), "jobId": job_id}
 
 
 def op_stop_render(resolve: Any, spec: Dict[str, Any]) -> Any:
-    get_project(resolve).StopRendering()
+    resolve_method(get_project(resolve), "StopRendering")()
     return {"stopped": True}
