@@ -28,7 +28,7 @@ class MockGraph:
     def ResetAllGrades(self): self.reset_count += 1; return True
 
 class MockMediaPoolItem:
-    def __init__(self, uid, name, file_path, clip_type="Video", fps="24", res="1920x1080",
+    def __init__(self, uid, name, file_path, clip_type="Video + Audio", fps="24", res="1920x1080",
                  start_tc="01:00:00:00", frames="240", usage="1", online_status=None, transcription=None):
         self._uid = uid
         self._name = name
@@ -37,7 +37,10 @@ class MockMediaPoolItem:
             "Type": clip_type,
             "FPS": fps,
             "Frames": frames,
-            "Resolution": res,
+            "Resolution": "" if clip_type == "Audio" else res,
+            "Video Codec": "" if clip_type == "Audio" or clip_type in _COMPOUND_TYPES else "ProRes",
+            "Audio Codec": "" if clip_type == "Video" or clip_type in _STILL_TYPES else "Linear PCM",
+            "Audio Ch": "0" if clip_type == "Video" or clip_type in _STILL_TYPES else "2",
             "Start TC": start_tc,
             "Duration": "00:00:10:00",
             "Usage": usage,
@@ -804,9 +807,9 @@ class MockMediaPool:
                 track.append(it)
                 return it
             mtype = info.get("mediaType")
-            if mtype == 2:
+            if mtype == 2 or mpi.GetClipProperty("Resolution") == "":
                 out.append(_append("audio", "a"))
-            elif mtype == 1:
+            elif mtype == 1 or mpi.GetClipProperty("Audio Ch") == "0":
                 out.append(_append("video", "v"))
             else:
                 # Unset mediaType appends BOTH video and audio!
@@ -876,16 +879,16 @@ class MockProject:
             ],
         }
         self._mpis = {
-            "proxy": MockMediaPoolItem("mpi-proxy-0001", "A001_PROXY.mov", "/nonexistent/offline/A001_PROXY.mov", "Video", "24", "1280x720", "01:00:00:00", frames="240", transcription=proxy_transcription),
-            "raw": MockMediaPoolItem("mpi-raw-0002", "A001_RAW.MOV", raw_file, "Video", "24", "3840x2160", "01:00:00:00", frames="240"),
-            "rev": MockMediaPoolItem("mpi-rev-0003", "A002_REV.mov", rev_file, "Video", "24", "1920x1080", "01:00:00:00", frames="240", usage="3"),
+            "proxy": MockMediaPoolItem("mpi-proxy-0001", "A001_PROXY.mov", "/nonexistent/offline/A001_PROXY.mov", "Video + Audio", "24", "1280x720", "01:00:00:00", frames="240", transcription=proxy_transcription),
+            "raw": MockMediaPoolItem("mpi-raw-0002", "A001_RAW.MOV", raw_file, "Video + Audio", "24", "3840x2160", "01:00:00:00", frames="240"),
+            "rev": MockMediaPoolItem("mpi-rev-0003", "A002_REV.mov", rev_file, "Video + Audio", "24", "1920x1080", "01:00:00:00", frames="240", usage="3"),
             "still_old": MockMediaPoolItem("mpi-still-0004", "Title_Old.png", still_old_file, "Still", "24", "1920x1080", frames="1"),
             "still_new": MockMediaPoolItem("mpi-still-0005", "Title_v2.png", still_new_file, "静帧", "24", "1920x1080", frames="1"),
-            "vfx_seq": MockMediaPoolItem("mpi-seq-0006", "VFX: Shot 01", seq_pattern, "Video", "24", "1920x1080", "01:00:00:00", frames="50"),
+            "vfx_seq": MockMediaPoolItem("mpi-seq-0006", "VFX: Shot 01", seq_pattern, "Video + Audio", "24", "1920x1080", "01:00:00:00", frames="50"),
             "compound": MockMediaPoolItem("mpi-comp-0007", "Compound_01", "", "Compound", "24", "1920x1080", "01:00:00:00", frames="100"),
-            "proxy_50p": MockMediaPoolItem("mpi-50p-p-0008", "A003_50P_PROXY.mov", proxy_50p_file, "Video", "48", "1920x1080", "01:00:00:00", frames="480"),
-            "raw_50p": MockMediaPoolItem("mpi-50p-r-0009", "A003_50P_RAW.MOV", raw_50p_file, "Video", "48", "3840x2160", "01:00:00:00", frames="480"),
-            "late_raw": MockMediaPoolItem("mpi-late-0010", "A004_LATE_RAW.MOV", late_raw_file, "Video", "24", "3840x2160", "02:00:00:00", frames="240"),
+            "proxy_50p": MockMediaPoolItem("mpi-50p-p-0008", "A003_50P_PROXY.mov", proxy_50p_file, "Video + Audio", "48", "1920x1080", "01:00:00:00", frames="480"),
+            "raw_50p": MockMediaPoolItem("mpi-50p-r-0009", "A003_50P_RAW.MOV", raw_50p_file, "Video + Audio", "48", "3840x2160", "01:00:00:00", frames="480"),
+            "late_raw": MockMediaPoolItem("mpi-late-0010", "A004_LATE_RAW.MOV", late_raw_file, "Video + Audio", "24", "3840x2160", "02:00:00:00", frames="240"),
         }
         self._current = MockTimeline("Main Cut", self._mpis, proj=self)
         self._secondary = MockTimeline("Secondary Cut", self._mpis, proj=self, empty=True)

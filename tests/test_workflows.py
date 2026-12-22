@@ -195,6 +195,95 @@ result = {'cur': project.GetCurrentTimeline().GetName(), 'secV1': len(sec.GetIte
         assert ga["skippedCount"] == 1 and ga["appended"] == 2 and ga["items"][1]["start"] == ga["items"][0]["end"] == 87148
 
 
+def _append_op(*clips, **options):
+    return {"op": "batch_append", "clips": [{"trackIndex": 1, **c} for c in clips], **options}
+
+
+def test_batch_append_checks_only_the_tracks_a_clip_uses():
+    with Serval() as s:
+        s.exec("""
+kind = type(project._mpis['raw'])
+clips = mp.GetRootFolder()._clips
+clips.append(kind('mpi-snd', 'Score.wav', '/media/Score.wav', '音频'))
+clips[-1]._props.update({'Resolution': '', 'Video Codec': '', 'Audio Ch': '2'})
+clips.append(kind('mpi-mute', 'Silent.mov', '/media/Silent.mov', '视频'))
+clips[-1]._props.update({'Audio Codec': '', 'Audio Ch': '0'})
+clips.append(kind('mpi-old', 'Legacy.wav', '/media/Legacy.wav', 'Audio'))
+for key in ('Resolution', 'Video Codec', 'Audio Ch'):
+    del clips[-1]._props[key]
+""")
+        placed = {"startFrame": 0, "endFrame": 24}
+        for name, free_at, busy_at, track in (
+            ("Score.wav", 86600, 86400, "A1"),
+            ("Legacy.wav", 86600, 86400, "A1"),
+            ("Silent.mov", 86810, 86410, "V1"),
+        ):
+            row = s.op(_append_op({"mediaName": name, "recordFrame": free_at, **placed}), "--dry-run")
+            assert row["collisions"] == [] and row["plan"][0]["track"] == track, (name, row)
+            row = s.op(_append_op({"mediaName": name, "recordFrame": busy_at, **placed}), "--dry-run")
+            assert [c["track"] for c in row["collisions"]] == [track], (name, row)
+
+
+def test_batch_append_treats_a_still_without_range_as_unknown_length():
+    still = {"mediaName": "Title_v2.png", "trackIndex": 2}
+    with Serval() as s:
+        before_clip = _append_op({**still, "recordFrame": 86380})
+        dry = s.op(before_clip, "--dry-run")
+        assert dry["collisions"][0]["estimatedEnd"] is None and dry["plan"][0]["estimatedDuration"] is None, dry
+        err = s.fails(before_clip, "TRACK_COLLISION")
+        assert "startFrame" in err["errorDetail"]["fix"] and "endFrame" in err["errorDetail"]["fix"], err
+        assert s.op(_append_op({**still, "recordFrame": 86380, "startFrame": 0, "endFrame": 20}), "--dry-run")["collisions"] == []
+
+        followed = _append_op({**still, "recordFrame": 87000}, {**still, "recordFrame": 87100, "startFrame": 0, "endFrame": 24})
+        assert s.op(followed, "--dry-run")["collisions"][0]["conflictsWith"] == [87000, None]
+        s.fails(followed, "TRACK_COLLISION")
+
+        chained = _append_op(still, {"mediaName": "A001_RAW.MOV", "trackIndex": 2, "startFrame": 0, "endFrame": 24}, chainFromEnd=True)
+        dry = s.op(chained, "--dry-run")
+        assert dry["collisions"] == [] and [p["recordFrame"] for p in dry["plan"]] == [87000, None], dry
+        beside = {"mediaName": "A001_RAW.MOV", "trackIndex": 1, "startFrame": 0, "endFrame": 24}
+        mixed = _append_op({**still, "trackIndex": 1}, beside, {**beside, "mediaType": 2, "recordFrame": 87100}, chainFromEnd=True)
+        assert [c["track"] for c in s.op(mixed, "--dry-run")["collisions"]] == ["A1"]
+        live = s.op(chained)["items"]
+        assert live[1]["start"] == live[0]["end"], live
+        assert s.op(_append_op({**still, "recordFrame": 90000}))["appended"] == 1
+
+
+def test_batch_append_range_with_one_end():
+    raw = {"mediaName": "A001_RAW.MOV", "trackIndex": 3, "recordFrame": 86350, "mediaType": 1}
+    with Serval() as s:
+        dry = s.op(_append_op({**raw, "startFrame": 200}, {**raw, "endFrame": 30, "recordFrame": 88000}), "--dry-run")
+        assert dry["collisions"] == [] and [p["estimatedDuration"] for p in dry["plan"]] == [40, 30], dry
+        assert s.op(_append_op({**raw, "startFrame": 100}), "--dry-run")["collisions"][0]["estimatedEnd"] == 86490
+
+
+def test_batch_append_chain_moves_past_linked_audio():
+    clip = {"mediaName": "A001_RAW.MOV", "startFrame": 0, "endFrame": 48}
+    with Serval() as s:
+        chain = _append_op(clip, {**clip, "mediaType": 2}, {**clip, "endFrame": 12}, chainFromEnd=True)
+        dry = s.op(chain, "--dry-run")
+        assert dry["collisions"] == [] and [p["recordFrame"] for p in dry["plan"]] == [87000, 87048, 87096], dry
+        assert [i["start"] for i in s.op(chain)["items"]] == [87000, 87048, 87096]
+    with Serval() as s:
+        chain = _append_op({**clip, "mediaType": 2, "recordFrame": 86600}, clip, chainFromEnd=True)
+        assert [p["recordFrame"] for p in s.op(chain, "--dry-run")["plan"]] == [86600, 87000]
+        assert [i["start"] for i in s.op(chain)["items"]] == [86600, 87000]
+
+
+def test_batch_append_fails_when_resolve_places_fewer_clips():
+    clip = {"mediaName": "A001_RAW.MOV", "startFrame": 0, "endFrame": 24, "mediaType": 1}
+    clips = [{**clip, "recordFrame": f} for f in (90000, 90100, 90200)]
+    with Serval() as s:
+        s.exec("mp.real_append = mp.AppendToTimeline")
+        for refused, options in (("[]", {"chunkSize": 1}), ("[None]", {"chunkSize": 1}), ("[]", {"chainFromEnd": True})):
+            s.exec(f"mp.AppendToTimeline = lambda infos: mp.real_append(infos) if infos[0]['recordFrame'] == 90000 else {refused}")
+            res = s.do([_append_op(*clips, checkCollisions=False, **options), {"op": "save_project"}])["data"]
+            assert res["executed"] == 1 and res["results"][0]["errorDetail"]["code"] == "WORKFLOW_ERROR", res
+            details = res["results"][0]["errorDetail"]["details"]
+            assert details["requested"] == 3 and [i["start"] for i in details["items"]] == [90000], details
+        assert s.op(_append_op({**clip, "recordFrame": 86400}, skipExistingStarts=True))["appended"] == 0
+
+
 def test_bins_render_and_timeline_roundtrip():
     with Serval() as s:
         s.fails({
@@ -434,9 +523,9 @@ type(mp.GetRootFolder().GetClipList()[0]).GetClipProperty = whole_only
         data = s.data("inspect", "--rich", "--media", "--all-clips")
         assert data["timeline"]["fps"] == 24.0, data["timeline"]["fps"]
         v10 = data["timeline"]["clips"][0]
-        assert v10["mpiType"] == "Video" and v10["opacity"] == 100.0, v10
+        assert v10["mpiType"] == "Video + Audio" and v10["opacity"] == 100.0, v10
         raw = next(c for c in data["mediaPool"][0]["clips"] if c["name"] == "A001_RAW.MOV")
-        assert raw == {"name": "A001_RAW.MOV", "id": "mpi-raw-0002", "type": "Video", "duration": "00:00:10:00", "fps": "24"}, raw
+        assert raw == {"name": "A001_RAW.MOV", "id": "mpi-raw-0002", "type": "Video + Audio", "duration": "00:00:10:00", "fps": "24"}, raw
         assert s.data("audit")["summary"]["offline"] == 2
 
 

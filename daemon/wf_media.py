@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
 from media_pool import MediaPoolIndex, append_info, clip_frame_count, clip_prop, clip_props, compound_of, is_compound_clip, is_still_clip
@@ -22,14 +23,24 @@ from resolve_core import (
 )
 
 
+_UNKNOWN_LENGTH_FIX = "Set startFrame and endFrame on stills: Resolve picks their length otherwise, so the overlap cannot be ruled out."
+
+
 def _estimate_append_duration_tl(entry: Dict[str, Any], props: Dict[str, Any], tl_fps: float) -> float:
+    """Timeline frames the clip will take, or infinity when only Resolve knows."""
+    start, end = entry.get("startFrame"), entry.get("endFrame")
+    if (start is None or end is None) and is_still_clip(props):
+        return math.inf
     clip_fps = parse_fps(props.get("FPS"), tl_fps)
-    scale = (tl_fps / clip_fps) if clip_fps > 0 else 1.0
-    if entry.get("startFrame") is not None and entry.get("endFrame") is not None:
-        src_dur = max(1.0, float(entry["endFrame"]) - float(entry["startFrame"]))
-        return max(1.0, src_dur * scale)
-    frames = clip_frame_count(props, clip_fps)
-    return max(1.0, float(frames) * scale) if frames else 1.0
+    if end is None:
+        end = clip_frame_count(props, clip_fps)
+    if end is None:
+        return math.inf
+    return max(1.0, (float(end) - float(start or 0)) * (tl_fps / clip_fps))
+
+
+def _known(frame: float) -> Optional[float]:
+    return frame if math.isfinite(frame) else None
 
 
 def _track_occupancy(tl: Any) -> Tuple[Dict[Tuple[str, int], List[Tuple[float, float]]], Dict[Tuple[str, int], Set[int]]]:
@@ -49,16 +60,22 @@ def _track_occupancy(tl: Any) -> Tuple[Dict[Tuple[str, int], List[Tuple[float, f
     return occupied, existing_starts
 
 
-def _append_tracks(media_type: Any, props: Dict[str, Any], ti: int) -> Tuple[str, List[Tuple[str, int]]]:
+def _is_audio_only(props: Dict[str, Any]) -> bool:
+    # Type is localized, so read it only when the language-independent properties are missing.
+    if "Resolution" in props and "Video Codec" in props:
+        return not props["Resolution"] and not props["Video Codec"]
+    return str(props.get("Type") or "").strip().lower() == "audio"
+
+
+def _append_tracks(media_type: Any, props: Dict[str, Any], ti: int) -> List[Tuple[str, int]]:
     if media_type is not None:
-        tt = "audio" if int(media_type) == 2 else "video"
-        return tt, [(tt, ti)]
-    if str(props.get("Type") or "").strip().lower() == "audio":
-        return "audio", [("audio", ti)]
-    if is_still_clip(props):
-        return "video", [("video", ti)]
+        return [("audio" if int(media_type) == 2 else "video", ti)]
+    if _is_audio_only(props):
+        return [("audio", ti)]
+    if is_still_clip(props) or str(props.get("Audio Ch")).strip() == "0":
+        return [("video", ti)]
     # Resolve appends both video and audio when mediaType is unset.
-    return "video", [("video", ti), ("audio", ti)]
+    return [("video", ti), ("audio", ti)]
 
 
 def _appended_row(it: Any) -> Dict[str, Any]:
@@ -71,19 +88,29 @@ def _appended_row(it: Any) -> Dict[str, Any]:
     }
 
 
-def _append_chained(mp: Any, resolved_infos: List[Tuple[Dict[str, Any], Tuple[str, int]]]) -> List[Dict[str, Any]]:
+def _append(mp: Any, infos: List[Dict[str, Any]], requested: int, done: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    rows = [_appended_row(it) for it in iter_values(mp.AppendToTimeline(infos)) if it is not None]
+    if len(rows) < len(infos):
+        done = done + rows
+        raise ServalError(
+            f"AppendToTimeline placed {len(rows)} of {len(infos)} clip(s)",
+            code="WORKFLOW_ERROR",
+            fix="The clips in details.items are already on the timeline; leave them out when you retry.",
+            details={"requested": requested, "appended": len(done), "items": done[:100]},
+        )
+    return rows
+
+
+def _append_chained(mp: Any, resolved_infos: List[Tuple[Dict[str, Any], List[Tuple[str, int]]]], tl_end: float) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
     live_cursors: Dict[Tuple[str, int], float] = {}
-    for info, track_key in resolved_infos:
+    for info, tracks in resolved_infos:
         cur_info = dict(info)
-        if cur_info.get("recordFrame") is None and track_key in live_cursors:
-            cur_info["recordFrame"] = live_cursors[track_key]
-        added = iter_values(mp.AppendToTimeline([cur_info]))
-        if not added:
-            raise ServalError("AppendToTimeline returned empty while chaining", code="WORKFLOW_ERROR")
-        row = _appended_row(added[0])
+        if cur_info.get("recordFrame") is None and any(key in live_cursors for key in tracks):
+            cur_info["recordFrame"] = max(live_cursors.get(key, tl_end) for key in tracks)
+        row = _append(mp, [cur_info], len(resolved_infos), rows)[0]
         if row["end"] is not None:
-            live_cursors[track_key] = float(row["end"])
+            live_cursors.update(dict.fromkeys(tracks, float(row["end"])))
         rows.append(row)
     return rows
 
@@ -110,7 +137,7 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
     plan: List[Dict[str, Any]] = []
     collisions: List[Dict[str, Any]] = []
     skipped: List[Dict[str, Any]] = []
-    resolved_infos: List[Tuple[Dict[str, Any], Tuple[str, int]]] = []
+    resolved_infos: List[Tuple[Dict[str, Any], List[Tuple[str, int]]]] = []
 
     for idx, entry in enumerate(entries):
         if isinstance(entry, str):
@@ -120,49 +147,50 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
         mpi = mp_index.find_entry(entry)
         props = clip_props(mpi)
         ti = int(entry.get("trackIndex", 1))
-        tt, check_tracks = _append_tracks(entry.get("mediaType"), props, ti)
-        track_key = (tt, ti)
+        tracks = _append_tracks(entry.get("mediaType"), props, ti)
+        track = track_label(*tracks[0])
         rec = entry.get("recordFrame")
-        if rec is None and chain_from_end:
-            eff_rec: Optional[float] = plan_cursors.get(track_key, tl_end_default)
-        elif rec is not None:
+        eff_rec: Optional[float] = None
+        if rec is not None:
             eff_rec = float(rec)
-        else:
-            eff_rec = None
+        elif chain_from_end:
+            eff_rec = max(plan_cursors.get(key, tl_end_default) for key in tracks)
+        start = int(round(eff_rec)) if eff_rec is not None and math.isfinite(eff_rec) else None
 
-        if skip_existing_starts and eff_rec is not None and int(round(eff_rec)) in existing_starts.get(track_key, set()):
-            skipped.append({"index": idx, "track": track_label(tt, ti), "recordFrame": eff_rec, "reason": "start_already_present"})
+        if skip_existing_starts and start in existing_starts.get(tracks[0], set()):
+            skipped.append({"index": idx, "track": track, "recordFrame": eff_rec, "reason": "start_already_present"})
             continue
 
         est_dur = _estimate_append_duration_tl(entry, props, tl_fps)
         if eff_rec is not None:
-            rec_f = float(eff_rec)
-            rec_end = rec_f + est_dur
-            if check_collisions:
-                for chk_tt, chk_ti in check_tracks:
-                    for os_, oe_ in occupied.get((chk_tt, chk_ti), []):
-                        if rec_f < oe_ and rec_end > os_:
-                            collisions.append({
-                                "index": idx,
-                                "mediaName": safe(mpi.GetName),
-                                "track": track_label(chk_tt, chk_ti),
-                                "recordFrame": rec_f,
-                                "estimatedEnd": rec_end,
-                                "conflictsWith": [os_, oe_],
-                            })
-                            break
-            for chk_tt, chk_ti in check_tracks:
-                occupied.setdefault((chk_tt, chk_ti), []).append((rec_f, rec_end))
-                existing_starts.setdefault((chk_tt, chk_ti), set()).add(int(round(rec_f)))
-            plan_cursors[track_key] = rec_end
+            rec_end = eff_rec + est_dur
+            for key in tracks:
+                conflict = next((iv for iv in occupied.get(key, []) if eff_rec < iv[1] and rec_end > iv[0]), None)
+                if check_collisions and conflict:
+                    collision = {
+                        "index": idx,
+                        "mediaName": safe(mpi.GetName),
+                        "track": track_label(*key),
+                        "recordFrame": eff_rec,
+                        "estimatedEnd": _known(rec_end),
+                        "conflictsWith": [conflict[0], _known(conflict[1])],
+                    }
+                    if math.inf in (rec_end, conflict[1]):
+                        collision["fix"] = _UNKNOWN_LENGTH_FIX
+                    collisions.append(collision)
+            for key in tracks:
+                occupied.setdefault(key, []).append((eff_rec if start is not None else tl_end_default, rec_end))
+                if start is not None:
+                    existing_starts.setdefault(key, set()).add(start)
+                plan_cursors[key] = rec_end
 
-        resolved_infos.append((append_info(mpi, entry), track_key))
+        resolved_infos.append((append_info(mpi, entry), tracks))
         plan.append({
             "index": idx,
             "mediaName": safe(mpi.GetName),
-            "track": track_label(tt, ti),
-            "recordFrame": eff_rec if chain_from_end else rec,
-            "estimatedDuration": round(est_dur, 2),
+            "track": track,
+            "recordFrame": _known(eff_rec) if chain_from_end else rec,
+            "estimatedDuration": _known(round(est_dur, 2)),
             "startFrame": entry.get("startFrame"),
             "endFrame": entry.get("endFrame"),
             "mediaType": entry.get("mediaType"),
@@ -184,19 +212,18 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
             f"Aborted batch_append: {len(collisions)} target-track collision(s) detected "
             f"(first: {collisions[0]}). Pass checkCollisions=false to override.",
             code="TRACK_COLLISION",
+            fix=next((c["fix"] for c in collisions if "fix" in c), None),
             details={"collisions": collisions[:25]},
         )
 
     with as_current_timeline(proj, tl):
         if chain_from_end:
-            appended_report = _append_chained(mp, resolved_infos)
+            appended_report = _append_chained(mp, resolved_infos, tl_end_default)
         else:
             raw_infos = [info for info, _ in resolved_infos]
-            appended_report = [
-                _appended_row(it)
-                for i in range(0, len(raw_infos), chunk_size)
-                for it in iter_values(mp.AppendToTimeline(raw_infos[i : i + chunk_size]))
-            ]
+            appended_report = []
+            for i in range(0, len(raw_infos), chunk_size):
+                appended_report += _append(mp, raw_infos[i : i + chunk_size], len(raw_infos), appended_report)
 
     return {
         "dryRun": False,
