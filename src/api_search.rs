@@ -340,8 +340,7 @@ fn search_lines(
     limit: Option<usize>,
     stubs: &[StubText],
 ) -> String {
-    let mut def_hits: Vec<String> = Vec::new();
-    let mut other_hits: Vec<String> = Vec::new();
+    let mut hits: Vec<(u8, String)> = Vec::new();
 
     for (stub, text) in stubs {
         let lines: Vec<&str> = text.lines().collect();
@@ -420,28 +419,32 @@ fn search_lines(
                 hit.push_str("\n  keys: ");
                 hit.push_str(&typed_dict_keys(&lines, anchor).join(", "));
             }
-            if anchor_line.starts_with("def ") || parse_toplevel_type(lines[anchor]).is_some() {
-                def_hits.push(hit);
-            } else {
-                other_hits.push(hit);
-            }
+            let rank = match declared_name(lines[anchor]) {
+                Some(name) if tokens.contains(&name.to_lowercase()) => 0,
+                Some(_) => 1,
+                None => 2,
+            };
+            hits.push((rank, hit));
         }
     }
 
-    let total = def_hits.len() + other_hits.len();
+    let total = hits.len();
     if total == 0 {
         return format!("No matches for \"{query}\".");
     }
 
-    let mut hits = def_hits;
-    hits.extend(other_hits);
+    hits.sort_by_key(|&(rank, _)| rank);
     hits.truncate(limit.unwrap_or(30));
 
     if hits.is_empty() {
         return format!("... ({total} matches; pass --limit N to view)");
     }
 
-    let mut out = hits.join("\n");
+    let mut out = hits
+        .iter()
+        .map(|(_, hit)| hit.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     if total > hits.len() {
         out.push_str(&format!(
             "\n... ({} more matches; pass --limit or --class to narrow)",
@@ -467,6 +470,13 @@ fn typed_dict_keys<'a>(lines: &[&'a str], start: usize) -> Vec<&'a str> {
         }
     }
     keys
+}
+
+fn declared_name(line: &str) -> Option<&str> {
+    match line.trim_start().strip_prefix("def ") {
+        Some(rest) => rest.split('(').next(),
+        None => parse_toplevel_type(line).map(|(name, _)| name),
+    }
 }
 
 fn parse_toplevel_type(line: &str) -> Option<(&str, bool)> {
@@ -973,6 +983,31 @@ class TimelineItem:
         );
         assert_eq!(hits("blur adds"), "[fusion:Blur:2] - **Glow**: adds glow");
         assert!(hits("TimelineItem slope position").contains("No matches"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exact_definitions_come_before_other_hits() {
+        let pyi = "\
+class ProjectSettings(TypedDict):
+\tname: str
+
+class Resolve:
+\tdef GetProject(self) -> Project: ...
+
+class Project:
+\tdef GetName(self) -> str: ...
+";
+        let dir = make_temp_stub_dir(pyi, None);
+        let first = |query| run(&dir, query, None, None, Some(1)).unwrap();
+
+        assert!(
+            first("project").contains("class Project:"),
+            "{}",
+            first("project")
+        );
+        assert!(first("project getname").contains("def GetName"));
 
         let _ = fs::remove_dir_all(&dir);
     }
