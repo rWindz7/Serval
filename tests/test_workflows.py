@@ -508,7 +508,7 @@ def test_quick_export_preview_tracks_batch_timeline_switches():
             ({"op": "import_timeline", "path": s.path("in.otio"), "options": {"timelineName": "Opt Cut"}}, "Opt Cut"),
         ):
             r1 = s.do([switch_op, {"op": "quick_export", "preset": "H.264"}], "--dry-run")["data"]["results"][1]["result"]
-            assert r1["timeline"] == expected and "timelineDependsOnEarlierOp" not in r1, (switch_op, r1)
+            assert r1["timeline"] == expected and r1["timelineDependsOnEarlierOp"] is True, (switch_op, r1)
 
         for uncertain_op in (
             {"op": "exec", "code": "result = 1"},

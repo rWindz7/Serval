@@ -1,3 +1,4 @@
+use std::env;
 #[cfg(windows)]
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -83,17 +84,22 @@ pub fn call(
     let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout_secs)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
-    let token_field = match token {
-        Some(t) => format!(",\"token\":{}", json::escape(&t)),
-        None => String::new(),
-    };
-    let line = format!(
-        "{{\"id\":1,\"cmd\":{},\"args\":{}{}}}\n",
-        json::escape(cmd),
-        args_json,
-        token_field
-    );
-    exchange(stream, &line)
+    let cwd = env::current_dir().ok();
+    let cwd = cwd.as_deref().and_then(Path::to_str);
+    exchange(stream, &request_line(cmd, args_json, cwd, token.as_deref()))
+}
+
+fn request_line(cmd: &str, args_json: &str, cwd: Option<&str>, token: Option<&str>) -> String {
+    let mut request = json::Obj::default()
+        .raw("id", 1)
+        .str("cmd", cmd)
+        .raw("args", args_json);
+    for (key, value) in [("cwd", cwd), ("token", token)] {
+        if let Some(value) = value {
+            request = request.str(key, value);
+        }
+    }
+    request.build() + "\n"
 }
 
 fn exchange<S: Read + Write>(mut stream: S, line: &str) -> Result<Reply, CliError> {
@@ -197,8 +203,17 @@ mod tests {
         );
     }
 
-    fn request_line() -> String {
-        "{\"id\":1,\"cmd\":\"do\",\"args\":{}}\n".to_string()
+    fn sample_request() -> String {
+        request_line("do", "{}", None, None)
+    }
+
+    #[test]
+    fn request_line_carries_cwd_and_token_only_when_known() {
+        assert_eq!(sample_request(), "{\"id\":1,\"cmd\":\"do\",\"args\":{}}\n");
+        assert_eq!(
+            request_line("ping", "{}", Some(r"C:\a b"), Some("abc")),
+            r#"{"id":1,"cmd":"ping","args":{},"cwd":"C:\\a b","token":"abc"}"#.to_owned() + "\n"
+        );
     }
 
     fn assert_error(err: &CliError, code: &str, retryable: bool, fix: bool) {
@@ -244,7 +259,7 @@ mod tests {
         client
             .set_read_timeout(Some(std::time::Duration::from_millis(100)))
             .unwrap();
-        let err = exchange(client, &request_line()).unwrap_err();
+        let err = exchange(client, &sample_request()).unwrap_err();
         assert_error(&err, "DAEMON_TIMEOUT", false, true);
     }
 
@@ -257,7 +272,7 @@ mod tests {
                 .read_line(&mut line)
                 .unwrap();
         });
-        let err = exchange(client, &request_line()).unwrap_err();
+        let err = exchange(client, &sample_request()).unwrap_err();
         peer.join().unwrap();
         assert_error(&err, "DAEMON_DISCONNECTED", false, true);
     }
@@ -269,7 +284,7 @@ mod tests {
         let reply = "{\"id\":null,\"ok\":false,\"error\":\"too big\",\"errorDetail\":{\"code\":\"PAYLOAD_TOO_LARGE\",\"message\":\"too big\",\"retryable\":false}}\n";
         server.write_all(reply.as_bytes()).unwrap();
         drop(server);
-        let reply_out = exchange(client, &request_line())
+        let reply_out = exchange(client, &sample_request())
             .map_err(|e| e.message)
             .unwrap();
         assert_eq!(reply_out.body, reply.trim_end());
@@ -281,7 +296,7 @@ mod tests {
     fn write_failure_without_reply_is_connection_failed() {
         let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
         drop(server);
-        let err = exchange(client, &request_line()).unwrap_err();
+        let err = exchange(client, &sample_request()).unwrap_err();
         assert_error(&err, "DAEMON_CONNECTION_FAILED", false, false);
     }
 }

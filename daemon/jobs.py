@@ -28,7 +28,6 @@ PROJECT_JOB_GETTERS = {
 }
 
 _QUICK_EXPORT_FAILED = {"Render Failed", "Render Cancelled", "Upload Failed", "Upload Cancelled", "Unexpected"}
-UNKNOWN_TIMELINE: Any = object()
 
 
 def _status(owner: Any, getter: str, *args: Any) -> Any:
@@ -142,7 +141,7 @@ def op_get_transcription(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     return {"items": items}
 
 
-def _quick_export_request(resolve: Any, spec: Dict[str, Any], *, resolve_timeline: bool = True) -> Dict[str, Any]:
+def _quick_export_request(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     proj = get_project(resolve)
     preset = spec["preset"]
     presets = [str(p) for p in iter_values(resolve_method(proj, "GetQuickExportRenderPresets")())]
@@ -164,25 +163,20 @@ def _quick_export_request(resolve: Any, spec: Dict[str, Any], *, resolve_timelin
             settings[api_key] = require(spec, key, kind)
     if "enableUpload" in spec:
         settings["EnableUpload"] = require(spec, "enableUpload", bool, fix="Pass JSON true or false for 'enableUpload'.")
-    timeline_name = safe(get_timeline(resolve, proj=proj).GetName) if resolve_timeline else None
+    timeline_name = safe(get_timeline(resolve, proj=proj).GetName)
     return {"project": proj, "preset": preset, "settings": settings, "timeline": timeline_name}
 
 
-def preview_quick_export(resolve: Any, spec: Dict[str, Any], *, preview_timeline: Any = None) -> Dict[str, Any]:
-    req = _quick_export_request(resolve, spec, resolve_timeline=(preview_timeline is None))
-    uncertain = preview_timeline is UNKNOWN_TIMELINE
-    timeline = None if uncertain else (preview_timeline if preview_timeline is not None else req["timeline"])
-    out: Dict[str, Any] = {
+def preview_quick_export(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
+    req = _quick_export_request(resolve, spec)
+    return {
         "dryRun": True,
         "op": spec["op"],
         "wouldExecute": True,
         "preset": req["preset"],
         "settings": req["settings"],
-        "timeline": timeline,
+        "timeline": req["timeline"],
     }
-    if uncertain:
-        out["timelineDependsOnEarlierOp"] = True
-    return out
 
 
 def op_quick_export(resolve: Any, spec: Dict[str, Any]) -> Any:

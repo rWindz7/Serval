@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import collections
 import contextlib
+from contextvars import ContextVar
 import math
 import os
 import sys
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
+
+from timed_call import call_with_timeout
 
 ALL_TRACK_TYPES = ("video", "audio", "subtitle")
 
@@ -49,6 +52,14 @@ class StaleHandleError(ServalError):
         )
 
 
+class DependsOnEarlierOp(ServalError):
+    """What a previewed op needs exists only after an earlier op of the batch has run."""
+
+    def __init__(self, message: str, *, code: str, **preview: Any) -> None:
+        super().__init__(message, code=code)
+        self.preview = preview
+
+
 def resolve_answers(handle: Any) -> bool:
     """Invoke actual Resolve RPCs (never rely on `hasattr` on PyRemoteObject)."""
     pm = handle.GetProjectManager()
@@ -67,6 +78,11 @@ def resolve_answers(handle: Any) -> bool:
         if res is not None:
             return True
     return False
+
+
+def stopped_answering(resolve: Any) -> bool:
+    probe = call_with_timeout(lambda: resolve_answers(resolve), 2.0)
+    return probe.done() and (probe.exception() is not None or not probe.result())
 
 
 def _resolve_log_dir() -> Optional[str]:
@@ -221,7 +237,7 @@ def obj_key(obj: Any) -> Any:
 
 
 def get_project_manager(resolve: Any) -> Any:
-    pm = resolve.GetProjectManager()
+    pm = live(lambda: resolve.GetProjectManager(), "Resolve.GetProjectManager")
     if pm is None:
         raise StaleHandleError("ProjectManager unavailable (Resolve handle may be stale or disconnected)")
     return pm
@@ -234,7 +250,45 @@ def get_project(resolve: Any) -> Any:
     return proj
 
 
+UNKNOWN_TIMELINE: Any = object()
+
+
+class PreviewState(NamedTuple):
+    """What the ops previewed so far in a dry run would have changed."""
+
+    current: Any = None
+    created: Tuple[Any, ...] = ()
+    other_project: bool = False
+    playhead_moved: bool = False
+
+
+_PREVIEW_STATE: ContextVar[PreviewState] = ContextVar("serval_preview_state", default=PreviewState())
+
+
+@contextlib.contextmanager
+def preview_state(state: PreviewState) -> Iterator[None]:
+    token = _PREVIEW_STATE.set(state)
+    try:
+        yield
+    finally:
+        _PREVIEW_STATE.reset(token)
+
+
+def _pending_timeline(name: Any) -> DependsOnEarlierOp:
+    name = None if name is UNKNOWN_TIMELINE else name
+    return DependsOnEarlierOp(
+        f"Timeline {name!r} depends on an earlier operation",
+        code="TIMELINE_NOT_FOUND",
+        timeline=name,
+        timelineDependsOnEarlierOp=True,
+    )
+
+
 def get_timeline(resolve: Any, name: Optional[str] = None, *, proj: Any = None) -> Any:
+    preview = _PREVIEW_STATE.get()
+    name = name or preview.current
+    if preview.other_project or name is UNKNOWN_TIMELINE:
+        raise _pending_timeline(name)
     proj = get_project(resolve) if proj is None else proj
     if name:
         count = int(proj.GetTimelineCount() or 0)
@@ -242,6 +296,8 @@ def get_timeline(resolve: Any, name: Optional[str] = None, *, proj: Any = None) 
             tl = proj.GetTimelineByIndex(i)
             if tl is not None and safe(tl.GetName) == name:
                 return tl
+        if name in preview.created or UNKNOWN_TIMELINE in preview.created:
+            raise _pending_timeline(name)
         raise ServalError(f"Timeline not found: {name!r}", code="TIMELINE_NOT_FOUND")
     tl = proj.GetCurrentTimeline()
     if tl is None:
@@ -299,9 +355,9 @@ def tc_to_frames(tc: str, fps: float, *, drop_frame: Optional[bool] = None) -> i
         raise ServalError(f"Invalid timecode {tc!r}; expected HH:MM:SS:FF", code="INVALID_PARAMS")
     h, m, s, f = (int(p) for p in parts)
     nominal = int(round(fps)) if fps > 0 else 24
-    if f >= nominal:
+    if m > 59 or s > 59 or f >= nominal:
         raise ServalError(
-            f"Timecode frame field {f} is out of range for {nominal} fps in {tc!r}",
+            f"Timecode {tc!r} is out of range: minutes and seconds go up to 59, and frames up to {nominal - 1} at {nominal} fps",
             code="INVALID_PARAMS",
         )
     total_frames = ((h * 3600 + m * 60 + s) * nominal) + f
@@ -458,7 +514,10 @@ def _parse_string_selector(selector: str) -> Any:
 
 
 def _pick_index(items: List[Any], index: Any, out_of_range: str) -> List[Any]:
-    idx = int(index)
+    try:
+        idx = int(index)
+    except (TypeError, ValueError, OverflowError):
+        raise ServalError(f"Target 'index' must be an integer, got {index!r}", code="INVALID_PARAMS") from None
     if idx < 0:
         idx += len(items)
     if idx < 0 or idx >= len(items):
@@ -468,6 +527,12 @@ def _pick_index(items: List[Any], index: Any, out_of_range: str) -> List[Any]:
 
 def resolve_target_items(tl: Any, target: Any) -> List[Any]:
     if target is None or target == "playhead":
+        if _PREVIEW_STATE.get().playhead_moved:
+            raise DependsOnEarlierOp(
+                "The playhead position depends on an earlier operation",
+                code="TARGET_NOT_FOUND",
+                targetDependsOnEarlierOp=True,
+            )
         cur = live(tl.GetCurrentVideoItem, "Timeline.GetCurrentVideoItem")
         if cur is None:
             raise ServalError("No video item at playhead", code="TARGET_NOT_FOUND")
@@ -505,7 +570,7 @@ def resolve_target_items(tl: Any, target: Any) -> List[Any]:
     if track_index is not None:
         try:
             track_index = int(track_index)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             track_index = 0
         if not 0 < track_index < 2**31:
             raise ServalError(f"Invalid trackIndex {target.get('trackIndex', track_spec)!r}", code="INVALID_PARAMS", fix="Use a 1-based track number.")
@@ -533,6 +598,12 @@ def resolve_target_items(tl: Any, target: Any) -> List[Any]:
         return matched
 
     if "ids" in target:
+        if not isinstance(target["ids"], list):
+            raise ServalError(
+                f"Target 'ids' must be a list, got {target['ids']!r}",
+                code="INVALID_PARAMS",
+                fix='Pass a list, e.g. {"ids": ["v1-0"]}.',
+            )
         wants = {str(x) for x in target["ids"]}
         matched = [it for it in items if safe(it.GetUniqueId) in wants]
         missing = wants - {safe(it.GetUniqueId) for it in matched}
@@ -542,6 +613,8 @@ def resolve_target_items(tl: Any, target: Any) -> List[Any]:
 
     if "name" in target:
         needle = str(target["name"])
+        if not needle.strip():
+            raise ServalError("Target name must not be blank", code="INVALID_PARAMS", fix='Pass a clip name, e.g. {"name": "A001"}.')
         exact = [it for it in items if safe(it.GetName) == needle]
         matched = exact or [it for it in items if needle.lower() in str(safe(it.GetName, "")).lower()]
         if not matched:

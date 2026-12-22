@@ -3,7 +3,7 @@ use std::io::{self, Read};
 
 use crate::api_docs;
 use crate::api_search;
-use crate::audit::read_audit_history;
+use crate::audit::{audit_log_path, read_audit_history};
 use crate::config::env_nonempty;
 use crate::daemon::{log_path, restart_daemon, rpc, rpc_no_spawn, stop_daemon};
 use crate::doctor::run_doctor;
@@ -269,7 +269,11 @@ fn read_source<'a>(
     source.map_or_else(|| read_stdin_all().map_err(CliError::from), Ok)
 }
 
-fn do_payload_with(args: &[String], lut_dir: Option<String>) -> Result<String, CliError> {
+fn do_payload(
+    args: &[String],
+    lut_dir: Option<String>,
+    audit_log: Option<String>,
+) -> Result<String, CliError> {
     let (mut dry_run, mut snapshot, mut stop_on_error) = (false, false, true);
     let ops_json = read_source("do", args, &["--ops"], |arg, _| {
         match arg {
@@ -293,24 +297,16 @@ fn do_payload_with(args: &[String], lut_dir: Option<String>) -> Result<String, C
         .raw("snapshot", snapshot)
         .raw("stop_on_error", stop_on_error)
         .opt_str("lutDir", lut_dir)
+        .opt_str("auditLog", audit_log)
         .build())
 }
 
-fn lut_dir() -> Result<Option<String>, CliError> {
-    let Some(raw) = env_nonempty("SERVAL_LUT_DIR") else {
-        return Ok(None);
-    };
-    if raw.starts_with('~') || std::path::Path::new(&raw).is_absolute() {
-        return Ok(Some(raw));
-    }
-    let path =
-        std::path::absolute(raw).map_err(|e| format!("Cannot resolve SERVAL_LUT_DIR: {e}"))?;
-    let path = path.to_str().ok_or("LUT directory is not valid UTF-8")?;
-    Ok(Some(path.to_owned()))
+fn lut_dir() -> Option<String> {
+    env_nonempty("SERVAL_LUT_DIR")
 }
 
-fn do_payload(args: &[String]) -> Result<String, CliError> {
-    do_payload_with(args, lut_dir()?)
+fn audit_log() -> Option<String> {
+    audit_log_path().map(|p| p.display().to_string())
 }
 
 fn diff_payload(args: &[String]) -> Result<String, CliError> {
@@ -324,7 +320,7 @@ fn diff_payload(args: &[String]) -> Result<String, CliError> {
     Ok(fields.build())
 }
 
-fn exec_payload(args: &[String]) -> Result<(String, u64), CliError> {
+fn exec_payload(args: &[String], audit_log: Option<String>) -> Result<(String, u64), CliError> {
     let mut timeout: u64 = 30;
     let src = read_source("exec", args, &["--code", "-c"], |arg, i| {
         if arg != "--timeout" {
@@ -333,7 +329,11 @@ fn exec_payload(args: &[String]) -> Result<(String, u64), CliError> {
         timeout = parse_int(next_val(args, i, "--timeout")?, "--timeout")?;
         Ok(true)
     })?;
-    let payload = format!("{{\"code\":{},\"timeout\":{timeout}}}", json::escape(&src));
+    let payload = json::Obj::default()
+        .str("code", &src)
+        .raw("timeout", timeout)
+        .opt_str("auditLog", audit_log)
+        .build();
     Ok((payload, timeout.saturating_add(10)))
 }
 
@@ -443,21 +443,21 @@ pub fn run(sub: &str, args: &[String]) -> Result<Output, CliError> {
             }
             (fields.build(), 60)
         }
-        "do" => (do_payload(args)?, 300),
+        "do" => (do_payload(args, lut_dir(), audit_log())?, 300),
         "frame" => (parse_flags("frame", args, FRAME)?.build(), 120),
         "thumbs" => (parse_flags("thumbs", args, THUMBS)?.build(), 120),
         "diff" => (diff_payload(args)?, 180),
         "grade" => (parse_flags("grade", args, GRADE)?.build(), 60),
         "luts" => (
             parse_flags("luts", args, LUTS)?
-                .opt_str("lutDir", lut_dir()?)
+                .opt_str("lutDir", lut_dir())
                 .build(),
             30,
         ),
         "extras" => (parse_flags("extras", args, &[])?.build(), 30),
         "fusion" => (parse_flags("fusion", args, FUSION)?.build(), 60),
         "jobs" => (parse_flags("jobs", args, &[])?.build(), 30),
-        "exec" => exec_payload(args)?,
+        "exec" => exec_payload(args, audit_log())?,
         "api" => return cmd_api(args),
         "daemon" => return cmd_daemon(args),
         other => return Err(format!("Unknown command: {other} (run `serval --help`)").into()),
@@ -631,16 +631,28 @@ mod tests {
             "Unknown status flag: x"
         );
         assert_eq!(
-            do_payload_with(&args(&["--ops", r#"[{"op":"save_project"}]"#]), None).unwrap(),
-            r#"{"ops":[{"op":"save_project"}],"dry_run":false,"snapshot":false,"stop_on_error":true,"lutDir":null}"#
+            do_payload(&args(&["--ops", r#"[{"op":"save_project"}]"#]), None, None).unwrap(),
+            r#"{"ops":[{"op":"save_project"}],"dry_run":false,"snapshot":false,"stop_on_error":true,"lutDir":null,"auditLog":null}"#
         );
         assert_eq!(
-            do_payload_with(
+            do_payload(
                 &args(&["--ops", r#"[{"op":"save_project"}]"#]),
-                Some("/tmp/luts".into())
+                Some("/tmp/luts".into()),
+                Some("/tmp/audit.jsonl".into())
             )
             .unwrap(),
-            r#"{"ops":[{"op":"save_project"}],"dry_run":false,"snapshot":false,"stop_on_error":true,"lutDir":"/tmp/luts"}"#
+            r#"{"ops":[{"op":"save_project"}],"dry_run":false,"snapshot":false,"stop_on_error":true,"lutDir":"/tmp/luts","auditLog":"/tmp/audit.jsonl"}"#
+        );
+        assert_eq!(
+            exec_payload(
+                &args(&["--timeout", "5", "a = \"1\""]),
+                Some("/tmp/audit.jsonl".into())
+            )
+            .unwrap(),
+            (
+                r#"{"code":"a = \"1\"","timeout":5,"auditLog":"/tmp/audit.jsonl"}"#.to_string(),
+                15
+            )
         );
     }
 

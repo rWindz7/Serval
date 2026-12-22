@@ -2,11 +2,22 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from serval_harness import ROOT, Serval
+from serval_harness import BIN, ROOT, Serval
+from test_wire import raw_request
+
+
+def call_from(s, folder, *args):
+    out = subprocess.run([BIN, *args], cwd=folder, env=s.env, capture_output=True, encoding="utf-8", timeout=15).stdout
+    res = json.loads(out)
+    assert res["ok"], res
+    return res["data"]
 
 
 def test_skill_sync_and_tc_math():
@@ -25,6 +36,39 @@ def test_skill_sync_and_tc_math():
     assert core.tc_to_frames_or_none("00:10:00;00", 29.97) == 17982
     assert core.tc_to_frames_or_none("01:00:00;00", 59.94) == 215784
     assert core.tc_to_frames("01:00:00:00", 29.97) == 108000
+    assert core.tc_to_frames("01:59:59:23", 24) == 172799
+    assert [core.tc_to_frames_or_none(tc, 24) for tc in ("01:00:00:24", "01:00:60:00", "01:60:00:00")] == [None] * 3
+
+
+def test_drop_frame_timelines_count_dropped_frames():
+    import resolve_core as core
+
+    def offset(settings, project_settings=None):
+        tl = SimpleNamespace(GetStartFrame=lambda: 107892, GetStartTimecode=lambda: "01:00:00:00", GetSettings=lambda: settings)
+        proj = SimpleNamespace(GetSettings=lambda: project_settings or {}, GetSetting=(project_settings or {}).get)
+        tl.GetSetting = settings.get
+        return core.timeline_tc_to_offset(tl, "01:01:00:02", 29.97, proj)
+
+    assert offset({"timelineDropFrameTimecode": "1"}) == 1800
+    assert offset({"timelineDropFrameTimecode": "0"}) == 1802
+    assert offset({}, {"timelineDropFrameTimecode": "1"}) == 1800
+
+
+def test_resolve_bridge_finds_ordered_dict_in_main():
+    main = "import collections, sys\nmain = vars(sys.modules['__main__'])\n"
+    with Serval(SERVAL_AUDIT_LOG="off") as s:
+        assert s.exec(main + "result = main.get('OrderedDict') is collections.OrderedDict") is True
+        s.exec(main + """
+cls = type(timeline.GetItemListInTrack('video', 3)[0].GetFusionCompByIndex(1))
+real = cls.CopySettings
+def copy_settings(self, what=None):
+    main['OrderedDict']
+    return real(self, what)
+cls.CopySettings = copy_settings
+del main['OrderedDict']
+""")
+        tool = s.data("fusion", "--target", "V3:0")["items"][0]["comps"][0]["tools"][0]
+        assert tool["inputs"], tool
 
 
 def test_daemon_stdlib_only():
@@ -76,6 +120,24 @@ def test_wedged_and_stale_handles():
         assert s.data("status")["library"]["ProjectLibraryName"] == "FreshLib"
 
 
+def test_do_reconnects_after_resolve_dies():
+    page = {"op": "open_page", "page": "edit"}
+    for ops, flags in (
+        ([{"op": "save_project"}], ()),
+        ([page], ()),
+        ([page, page], ("--continue-on-error",)),
+    ):
+        with Serval("mock_stale.py", SERVAL_AUDIT_LOG="off") as s:
+            s.exec("resolve.stale = True")
+            detail = s.do_err("CONNECTION_LOST", ops, *flags)["errorDetail"]
+            assert detail["retryable"] is False and detail["details"]["failedOpIndex"] == 0, detail
+            assert s.op(page) == {"changed": True}
+
+    with Serval("mock_stale.py", SERVAL_AUDIT_LOG="off") as s:
+        s.exec("resolve.stale = True")
+        s.fails({"op": "set_clip_color", "target": "V1:0", "color": "Blue"}, "NO_PROJECT", "--dry-run")
+
+
 def test_crash_after_a_command_names_that_command():
     with Serval("mock_crash.py", SERVAL_AUDIT_LOG="off", SERVAL_HANDSHAKE_TIMEOUT="2") as s:
         os.makedirs(s.path("resolve-logs"), exist_ok=True)
@@ -86,11 +148,56 @@ def test_crash_after_a_command_names_that_command():
             assert detail["details"]["afterCommand"]["cmd"] == "exec", (cmd, detail)
 
 
+def test_relative_paths_resolve_against_the_callers_directory():
+    with Serval(SERVAL_AUDIT_LOG="off") as s:
+        folders = [os.path.dirname(s.write(f"{name}/note.txt", name)) for name in ("first", "second")]
+        for folder in folders:
+            call_from(s, folder, "frame", "--out", "frame.jpg")
+            call_from(s, folder, "do", "--ops", '[{"op": "export_timeline", "path": "cut.otio"}]')
+            script = "import os\nresult = [open('note.txt').read(), os.getcwd()]"
+            note, cwd = call_from(s, folder, "exec", "--code", script)["result"]
+            assert note == os.path.basename(folder) and os.path.samefile(cwd, folder), (note, cwd)
+            assert sorted(os.listdir(folder)) == ["cut.otio", "frame.jpg", "note.txt"], os.listdir(folder)
+        assert s.data("daemon", "status")["requests"] == 7
+
+        cwd_req = {"id": 1, "cmd": "exec", "args": {"code": "import os\nresult = os.getcwd()"}}
+        neutral = raw_request(s, cwd_req)["data"]["result"]
+        assert neutral == os.path.dirname(neutral), neutral
+        for bad in (s.path("gone"), "first", s.path("first/note.txt"), 5):
+            detail = raw_request(s, {**cwd_req, "cwd": bad})["errorDetail"]
+            assert detail["code"] == "INVALID_PARAMS" and repr(bad) in detail["message"], detail
+        assert raw_request(s, {**cwd_req, "cwd": folders[0]})["ok"] is True
+
+
+def test_relative_socket_and_pid_paths_belong_to_the_starting_directory():
+    with Serval(SERVAL_AUDIT_LOG="off") as s:
+        absolute = dict(s.env)
+        s.env.update(SERVAL_SOCKET="rel.sock", SERVAL_PID="rel.pid", SERVAL_MOCK_DVR="mock_dvr.py")
+        try:
+            call_from(s, s.tmp, "status")
+            assert os.path.isfile(s.path("rel.pid"))
+            call_from(s, s.tmp, "daemon", "stop")
+            assert not os.path.exists(s.path("rel.pid")) and not os.path.exists(s.path("rel.sock"))
+        finally:
+            s.env.update({**absolute, "SERVAL_SOCKET": s.path("rel.sock"), "SERVAL_PID": s.path("rel.pid")})
+
+
 def test_missing_param_fix_is_uniform():
     with Serval(SERVAL_AUDIT_LOG="off") as s:
         standard = s.fails({"op": "set_timeline"}, "INVALID_PARAMS")["errorDetail"]["fix"]
         workflow = s.fails({"op": "rename_bin", "path": "Master"}, "INVALID_PARAMS")["errorDetail"]["fix"]
         assert standard == workflow == "Provide parameter 'name'.", (standard, workflow)
+
+
+def test_missing_scripting_module_points_to_doctor():
+    import serval_daemon
+
+    with patch.dict(sys.modules, {"DaVinciResolveScript": None}), patch.dict(os.environ), patch.object(sys, "path", list(sys.path)):
+        try:
+            serval_daemon.ResolveSession()._load_dvr()
+            raise AssertionError("expected a ServalError")
+        except serval_daemon.ServalError as exc:
+            assert exc.code == "SCRIPTING_MODULE_MISSING" and "serval doctor" in exc.fix, exc.to_dict()
 
 
 def test_append_clips_rejects_ambiguous_media_name():
@@ -190,6 +297,57 @@ def test_exec_base_exceptions_and_streams():
         assert crashed["details"]["crashLog"] == os.path.join(s.path("resolve-logs"), "ResolveDebug.txt"), crashed
 
 
+def test_exec_captures_output_from_threads_and_before_a_timeout():
+    with Serval() as s:
+        out = s.data("exec", "--code", "import threading\nt = threading.Thread(target=print, args=('from thread',))\nt.start()\nt.join()\nprint('main')")
+        assert out["output"] == "from thread\nmain\n", out
+
+        noisy = "import sys, time\nprint('x' * 70000)\nprint('step 1 done')\nprint('careful', file=sys.stderr)\ntime.sleep(3)"
+        details = s.err("TIMEOUT", "exec", "--timeout", "1", "--code", noisy)["errorDetail"]["details"]
+        assert details["output"].endswith("x\nstep 1 done\n") and len(details["output"]) == 65536, details["output"][-40:]
+        assert details["stderr"] == "careful\n", details
+
+        details = s.do_err("TIMEOUT", [{"op": "exec", "code": "print('in do', flush=True)\nimport time\ntime.sleep(3)", "timeout": 0.5}])["errorDetail"]["details"]
+        assert details["output"] == "in do\n" and details["failedOpIndex"] == 0, details
+
+
+def test_exec_timeout_works_while_resolve_hangs():
+    hang = "import time\ndef hang(self):\n    time.sleep(6)\n    return 'late'\ntype(timeline).GetName = type(project).GetName = hang\ntimeline.GetName()"
+    with Serval() as s:
+        res, ms = s.timed("exec", "--timeout", "1", "--code", hang)
+        assert res["errorDetail"]["code"] == "TIMEOUT" and ms < 4000, (ms, res)
+        last = s.audited("exec")[-1]
+        assert last["timedOut"] is True and (last["project"], last["timeline"]) == ("Conform_Test_Project", "Main Cut"), last
+        assert s.exec("result = timeline.GetName()") == "Main Cut"
+
+        t0 = time.perf_counter()
+        s.do_err("TIMEOUT", [{"op": "exec", "code": hang, "timeout": 1}])
+        assert time.perf_counter() - t0 < 4, "the batch audit entry must not wait for Resolve"
+        last = s.audited("do")[-1]
+        assert (last["aborted"], last["project"], last["timeline"]) == ("TIMEOUT", "Conform_Test_Project", "Main Cut"), last
+
+
+def test_exec_timeout_range():
+    with Serval(SERVAL_AUDIT_LOG="off") as s:
+        for bad in ("0", "301"):
+            assert "0.5 to 300" in s.err("INVALID_PARAMS", "exec", "--timeout", bad, "--code", "result = 1")["error"]
+        for bad in (0.4, 900, "30", True, [30]):
+            for flags in ((), ("--dry-run",)):
+                assert "0.5 to 300" in s.fails({"op": "exec", "code": "result = 1", "timeout": bad}, "INVALID_PARAMS", *flags)["error"]
+        for good in (0.5, 300, None):
+            assert s.op({"op": "exec", "code": "result = 1", "timeout": good}) == {"result": 1}
+
+
+def test_exec_results_nested_too_deeply_fall_back_to_repr():
+    nest = "v = 1\nfor _ in range(%d):\n    v = [v]\nresult = v"
+    with Serval(SERVAL_AUDIT_LOG="off") as s:
+        assert s.exec(nest % 90) == json.loads("[" * 90 + "1" + "]" * 90)
+        assert s.exec(nest % 130) == "[" * 130 + "1" + "]" * 130
+        assert s.op({"op": "exec", "code": nest % 130}) == {"result": "[" * 130 + "1" + "]" * 130}
+        assert s.exec(nest % 200000) == "<unprintable list>"
+        assert s.exec("result = {(1, 2): 3}") == "{(1, 2): 3}"
+
+
 def test_snapshot_and_audit_integrity():
     with Serval() as s:
         res = s.do([
@@ -257,6 +415,61 @@ def test_snapshot_and_audit_integrity():
         assert last["snapshot"].startswith("Main Cut_serval_snap_"), last
 
 
+def test_aborted_batches_name_their_snapshots():
+    both = [{"op": "set_timeline", "name": "Main Cut"}, {"op": "set_timeline", "name": "Secondary Cut"}]
+    second_fails = "cls = type(timeline)\nreal = cls.DuplicateTimeline\ncalls = []\ndef dup(self, name):\n    calls.append(name)\n    return real(self, name) if len(calls) == 1 else %s\ncls.DuplicateTimeline = dup"
+    for outcome, code in (("None", "SNAPSHOT_FAILED"), ("1 / 0", "CONNECTION_LOST")):
+        with Serval() as s:
+            s.exec(second_fails % outcome)
+            names = s.do_err(code, both, "--snapshot")["errorDetail"]["details"]["snapshots"]
+            assert len(names) == 1 and names[0].startswith("Main Cut_serval_snap_"), names
+            assert s.exec("result = timeline.GetName()") == "Main Cut"
+            assert s.audited("do")[-1]["snapshots"] == names
+
+    with Serval() as s:
+        batch = [*both, {"op": "exec", "code": "import time\ntime.sleep(3)", "timeout": 0.5}]
+        names = s.do_err("TIMEOUT", batch, "--snapshot")["errorDetail"]["details"]["snapshots"]
+        assert [n.split("_serval_snap_")[0] for n in names] == ["Main Cut", "Secondary Cut"], names
+        last = s.audited("do")[-1]
+        assert last["snapshots"] == names and last["snapshot"] == names[0], last
+
+
+def test_snapshot_accepts_timelines_the_batch_creates():
+    marker = {"op": "add_marker", "timeline": "Copy A", "frame": 5}
+    for create in (
+        {"op": "duplicate_timeline", "name": "Copy A"},
+        {"op": "create_timeline", "name": "Copy A"},
+        {"op": "exec", "code": "timeline.DuplicateTimeline('Copy A')"},
+    ):
+        with Serval(SERVAL_AUDIT_LOG="off") as s:
+            res = s.do([create, marker], "--snapshot")
+            assert res["ok"] and res["data"]["failed"] == 0, (create, res)
+            assert res["data"]["snapshot"].startswith("Main Cut_serval_snap_"), res
+            s.do_err("TIMELINE_NOT_FOUND", [{"op": "duplicate_timeline", "name": "Copy B"}, {**marker, "timeline": "Copy C"}], "--snapshot")
+
+
+def test_audit_log_path_applies_to_each_call():
+    with Serval() as s:
+        blue = {"op": "set_clip_color", "target": "V1:0", "color": "Blue"}
+        s.op(blue)
+        first = s.audited("do")
+        s.env["SERVAL_AUDIT_LOG"] = s.path("other.jsonl")
+        s.op({"op": "exec", "code": "result = 1"})
+        s.exec("result = 1")
+        assert len(s.audited("do")) == 1 and len(s.audited("exec")) == 2
+        other = s.read(s.path("other.jsonl"))
+        s.env["SERVAL_AUDIT_LOG"] = "off"
+        s.op(blue)
+        s.exec("result = 1")
+        assert raw_request(s, {"id": 1, "cmd": "do", "args": {"ops": [blue]}})["ok"] is True
+        assert s.read(s.path("other.jsonl")) == other
+        s.env["SERVAL_AUDIT_LOG"] = s.path("audit.jsonl")
+        assert s.audited("do") == first and s.audited("exec") == []
+        for bad in (5, "", "audit.jsonl"):
+            bad_path = raw_request(s, {"id": 1, "cmd": "do", "args": {"ops": [blue], "auditLog": bad}})
+            assert bad_path["errorDetail"]["code"] == "INVALID_PARAMS" and "auditLog" in bad_path["error"], bad_path
+
+
 def test_audit_rotation():
     import audit_log
 
@@ -293,7 +506,7 @@ def test_audit_rotation():
                     out[n] = fh.readline().strip()
             return out
 
-        with patch.dict(os.environ, {"SERVAL_AUDIT_LOG": rot_path}), patch("os.replace", side_effect=flaky_replace):
+        with audit_log.audit_log_context(rot_path), patch("os.replace", side_effect=flaky_replace):
             for i in range(3):
                 err = audit_log.append_audit_log({"cmd": "do", "i": i})
                 assert err and "in use" in err, err
@@ -334,6 +547,7 @@ def test_inspect_edit_tracks_and_range():
             (("--tracks", "V9"), "TARGET_NOT_FOUND"),
             (("--tracks", "X1"), "INVALID_PARAMS"),
             (("--range", "86520"), "INVALID_PARAMS"),
+            (("--range", "01:00:99:00..01:02:00:00"), "INVALID_PARAMS"),
             (("--range", "86600..86500"), "INVALID_PARAMS"),
         ):
             s.err(code, "inspect", *args)

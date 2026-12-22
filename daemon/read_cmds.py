@@ -974,9 +974,7 @@ def _resolve_span_frames(
     return _sample_span(first, last, count)
 
 
-def cmd_thumbs(
-    resolve: Any, args: Dict[str, Any], *, dry_run: bool = False, preview_timeline: Any = None,
-) -> Dict[str, Any]:
+def cmd_thumbs(resolve: Any, args: Dict[str, Any], *, dry_run: bool = False) -> Dict[str, Any]:
     out_path = args.get("out")
     if not out_path:
         raise ServalError("Missing required 'out' file path")
@@ -986,16 +984,7 @@ def cmd_thumbs(
     proj = get_project(resolve)
     info: Dict[str, Any] = {}
     if source in ("timeline", "item"):
-        inherited = dry_run and not args.get("timeline") and preview_timeline is not None
-        name = preview_timeline if inherited else args.get("timeline")
-        if inherited and not isinstance(name, str):
-            return {"dryRun": True, "op": args["op"], "timelineDependsOnEarlierOp": True}
-        try:
-            tl = get_timeline(resolve, name, proj=proj)
-        except ServalError as exc:
-            if inherited and exc.code == "TIMELINE_NOT_FOUND":
-                return {"dryRun": True, "op": args["op"], "timeline": name, "timelineDependsOnEarlierOp": True}
-            raise
+        tl = get_timeline(resolve, args.get("timeline"), proj=proj)
 
     if source == "photo":
         album = resolve_method(proj, "GetCurrentPhotoAlbum")()

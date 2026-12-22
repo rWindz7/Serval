@@ -3,22 +3,24 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import hmac
 import json
 import os
+import pathlib
 import re
 import secrets
 import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
 
 _DAEMON_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DAEMON_DIR not in sys.path:
     sys.path.insert(0, _DAEMON_DIR)
+_NEUTRAL_DIR = pathlib.Path(_DAEMON_DIR).anchor
 
 import do_cmd  # noqa: E402
 import exec_sandbox  # noqa: E402
@@ -29,6 +31,7 @@ import fusion_ops  # noqa: E402
 import jobs  # noqa: E402
 import read_cmds  # noqa: E402
 import wf_conform  # noqa: E402
+from audit_log import audit_log_context  # noqa: E402
 from file_lock import acquire_lock, release_lock  # noqa: E402
 from resolve_core import ServalError, resolve_answers, resolve_crash  # noqa: E402
 from timed_call import call_with_timeout  # noqa: E402
@@ -172,7 +175,14 @@ class ResolveSession:
                     sys.path.append(mod_dir)
                 if os.path.isfile(lib_path):
                     os.environ.setdefault("RESOLVE_SCRIPT_LIB", lib_path)
-            import DaVinciResolveScript as dvr  # type: ignore
+            try:
+                import DaVinciResolveScript as dvr  # type: ignore
+            except ImportError as exc:
+                raise ServalError(
+                    f"Cannot load Resolve's scripting module: {exc}",
+                    code="SCRIPTING_MODULE_MISSING",
+                    fix="Run `serval doctor` to check the Resolve paths, and set RESOLVE_SCRIPT_LIB if Resolve is installed elsewhere.",
+                ) from exc
         self._dvr = dvr
         return self._dvr
 
@@ -307,14 +317,13 @@ def _ms_since(t0: float) -> float:
 
 
 def _error_envelope(req_id: Any, exc: BaseException, ms: float) -> Dict[str, Any]:
-    payload: Dict[str, Any] = {"id": req_id, "ok": False, "ms": ms, "error": str(exc)}
-    if isinstance(exc, ServalError):
-        payload["errorDetail"] = exc.to_dict()
-    return payload
+    if not isinstance(exc, ServalError):
+        exc = ServalError(f"{type(exc).__name__}: {exc}", code="INTERNAL_ERROR")
+    return {"id": req_id, "ok": False, "ms": ms, "error": str(exc), "errorDetail": exc.to_dict()}
 
 
 def _encode(resp: Dict[str, Any]) -> bytes:
-    return (json.dumps(resp, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+    return (json.dumps(resp, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8", "replace")
 
 
 def _read_line(conn: socket.socket, conn_timeout: float) -> bytes:
@@ -391,6 +400,25 @@ def _name_crash_trigger(exc: ServalError, previous: Optional[Tuple[str, float, f
     )
 
 
+@contextlib.contextmanager
+def _working_dir(path: Any) -> Iterator[None]:
+    if path is not None:
+        try:
+            if not isinstance(path, str) or not os.path.isabs(path):
+                raise ValueError("not an absolute path")
+            os.chdir(path)
+        except (OSError, ValueError) as exc:
+            raise ServalError(
+                f"Cannot enter the caller's working directory {path!r}: {exc}",
+                code="INVALID_PARAMS",
+                fix="Run serval from a directory that exists and that the daemon can enter.",
+            ) from exc
+    try:
+        yield
+    finally:
+        os.chdir(_NEUTRAL_DIR)
+
+
 class ServalDaemon:
     def __init__(self, socket_path: str, pid_path: str, mock_module: Optional[str] = None) -> None:
         self.socket_path = socket_path
@@ -427,7 +455,8 @@ class ServalDaemon:
                 self.should_stop = True
                 data = {"stopping": True, "pid": os.getpid()}
             else:
-                data = self._dispatch_resolve(cmd, args)
+                with _working_dir(req.get("cwd")), audit_log_context(args.get("auditLog")):
+                    data = self._dispatch_resolve(cmd, args)
         except Exception as exc:
             if isinstance(exc, ServalError) and exc.code == "TIMEOUT":
                 self.should_stop = True
@@ -643,7 +672,7 @@ class ServalDaemon:
             resp = self._respond(line)
             try:
                 wire = _encode(resp)
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, RecursionError) as exc:
                 failed = ServalError(f"Response serialization failed: {exc}", code="SERIALIZATION_ERROR")
                 wire = _encode(_error_envelope(resp.get("id"), failed, resp.get("ms", 0.0)))
             _send(conn, wire)
@@ -660,29 +689,22 @@ class ServalDaemon:
                     return _error_envelope(req.get("id"), unauthorized, 0.0)
         except Exception as exc:
             return _error_envelope(None, ServalError(f"Invalid JSON request: {exc}", code="INVALID_JSON"), 0.0)
-        try:
-            return self.handle_request(req)
-        except Exception as exc:
-            internal = ServalError(f"Internal error: {type(exc).__name__}: {exc}", code="INTERNAL_ERROR")
-            return _error_envelope(req.get("id"), internal, 0.0)
+        return self.handle_request(req)
 
 
 def main() -> int:
-    if sys.platform == "win32":
-        state_dir = os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "serval")
-        default_sock = os.path.join(state_dir, "serval.endpoint")
-        default_pid = os.path.join(state_dir, "serval.pid")
-    else:
-        uid = os.getuid()
-        default_sock = f"/tmp/serval-{uid}.sock"
-        default_pid = f"/tmp/serval-{uid}.pid"
     parser = argparse.ArgumentParser(prog="serval-daemon")
-    parser.add_argument("--socket", default=os.environ.get("SERVAL_SOCKET", default_sock))
-    parser.add_argument("--pid-file", default=os.environ.get("SERVAL_PID", default_pid))
+    parser.add_argument("--socket", required=True)
+    parser.add_argument("--pid-file", required=True)
     parser.add_argument("--mock", default=os.environ.get("SERVAL_MOCK_DVR"))
     args = parser.parse_args()
 
-    daemon = ServalDaemon(args.socket, args.pid_file, mock_module=args.mock)
+    daemon = ServalDaemon(
+        os.path.abspath(args.socket),
+        os.path.abspath(args.pid_file),
+        mock_module=os.path.abspath(args.mock) if args.mock else None,
+    )
+    os.chdir(_NEUTRAL_DIR)
     daemon.serve()
     return 0
 
