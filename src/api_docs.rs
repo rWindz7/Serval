@@ -3,6 +3,8 @@ use std::fs;
 
 use crate::api_search::find_developer_file;
 
+const MAX_LISTED_MATCHES: usize = 10;
+
 #[derive(Clone, Copy)]
 pub enum Doc {
     Readme,
@@ -108,6 +110,14 @@ fn section_body(lines: &[&str], hs: &[Heading<'_>], idx: usize) -> String {
     lines[hs[idx].line..end].join("\n").trim_end().to_string()
 }
 
+fn title_with_parent(hs: &[Heading<'_>], idx: usize) -> String {
+    let title = hs[idx].title;
+    match hs[..idx].iter().rfind(|h| h.level < hs[idx].level) {
+        Some(parent) => format!("{} > {title}", parent.title),
+        None => title.to_string(),
+    }
+}
+
 pub fn read_doc(doc: Doc, section: Option<&str>) -> Result<String, String> {
     let (subdir, file) = doc.rel_path();
     render_doc(&read_dev_file(subdir, file)?, doc.format(), section)
@@ -124,28 +134,32 @@ fn render_doc(text: &str, format: Format, section: Option<&str>) -> Result<Strin
             .collect::<Vec<_>>()
             .join("\n"));
     };
-    let idx = match hs.iter().position(|h| h.title == want) {
-        Some(i) => i,
-        None => {
-            let lower = want.to_lowercase();
-            let found: Vec<usize> = (0..hs.len())
-                .filter(|&i| hs[i].title.to_lowercase().contains(&lower))
+    let mut found: Vec<usize> = (0..hs.len()).filter(|&i| hs[i].title == want).collect();
+    if found.is_empty() {
+        let lower = want.to_lowercase();
+        found = (0..hs.len())
+            .filter(|&i| hs[i].title.to_lowercase().contains(&lower))
+            .collect();
+    }
+    match found.as_slice() {
+        [] => Err(format!("Section not found: {want}")),
+        [i] => Ok(section_body(&lines, &hs, *i)),
+        many => {
+            let mut listed: Vec<String> = many
+                .iter()
+                .take(MAX_LISTED_MATCHES)
+                .map(|&i| title_with_parent(&hs, i))
                 .collect();
-            match found.as_slice() {
-                [] => return Err(format!("Section not found: {want}")),
-                [i] => *i,
-                many => {
-                    let names: Vec<&str> = many.iter().map(|&i| hs[i].title).collect();
-                    return Err(format!(
-                        "Section \"{want}\" matches {} headings: {}",
-                        names.len(),
-                        names.join(" | ")
-                    ));
-                }
+            if many.len() > listed.len() {
+                listed.push(format!("... ({} more)", many.len() - listed.len()));
             }
+            Err(format!(
+                "Section \"{want}\" matches {} headings: {}. Pass one full heading; if the title repeats, read its parent section.",
+                many.len(),
+                listed.join(" | ")
+            ))
         }
-    };
-    Ok(section_body(&lines, &hs, idx))
+    }
 }
 
 fn parse_version(s: &str) -> Option<Vec<u32>> {
@@ -255,7 +269,7 @@ Second body.
         assert_eq!(paths, "### Paths\nPaths body.");
 
         let err = render_doc(MD, Format::Markdown, Some("usa")).unwrap_err();
-        assert!(err.contains("Usage | Usage notes"), "{err}");
+        assert!(err.contains("Guide > Usage | Guide > Usage notes"), "{err}");
         assert!(render_doc(MD, Format::Markdown, Some("nope")).is_err());
     }
 
@@ -267,6 +281,28 @@ Second body.
         );
         let first = render_doc(TXT, Format::Underlined, Some("first")).unwrap();
         assert_eq!(first, "A) First part:\n--------------\nFirst body.");
+    }
+
+    #[test]
+    fn repeated_section_title_is_ambiguous_and_names_its_parents() {
+        let md: String = (1..=12)
+            .map(|n| format!("## Tool {n}\n### Tips\nTip {n}.\n"))
+            .collect();
+        let read = |section| render_doc(&md, Format::Markdown, Some(section));
+
+        for section in ["Tips", "tips"] {
+            let err = read(section).unwrap_err();
+            assert!(
+                err.contains("matches 12 headings: Tool 1 > Tips | Tool 2 > Tips |"),
+                "{err}"
+            );
+            assert!(
+                err.contains("Tool 10 > Tips") && !err.contains("Tool 11"),
+                "{err}"
+            );
+            assert!(err.contains("2 more") && err.contains("parent"), "{err}");
+        }
+        assert!(read("Tool 12").unwrap().ends_with("### Tips\nTip 12."));
     }
 
     #[test]
