@@ -15,9 +15,6 @@ pub enum Stub {
 
 const STUBS: [Stub; 4] = [Stub::Resolve, Stub::FusionApi, Stub::Ui, Stub::Fusion];
 
-const NO_STUBS_ERR: &str =
-    "No DaVinci Resolve API stub files found (checked Developer stubs, SERVAL_API_DIR, and ResolveMCP).";
-
 type StubText = (Stub, String);
 
 impl Stub {
@@ -152,15 +149,41 @@ fn read_stub(
         .map_err(|e| format!("Invalid UTF-8 in {}:{entry_name}: {e}", zip_path.display()))
 }
 
+fn searched_places(
+    api_dir: Option<&Path>,
+    mcp_override: Option<&Path>,
+    filter: Option<Stub>,
+) -> String {
+    let mut places = vec![match api_dir {
+        Some(dir) => format!("SERVAL_API_DIR {}", dir.display()),
+        None => "the Resolve Developer folder".into(),
+    }];
+    if STUBS
+        .iter()
+        .any(|stub| stub.matches(filter) && stub.mcp_entry().is_some())
+    {
+        match (mcp_override, api_dir) {
+            (Some(path), _) => places.push(format!("SERVAL_RESOLVE_MCP {}", path.display())),
+            (None, None) => places.push("ResolveMCP".into()),
+            (None, Some(_)) => {}
+        }
+    }
+    places.join(" and ")
+}
+
 fn load(
-    wanted: impl Iterator<Item = Stub>,
+    filter: Option<Stub>,
+    python_only: bool,
     api_dir: Option<&Path>,
     mcp_override: Option<&Path>,
 ) -> Result<(Vec<StubText>, Vec<String>), String> {
     let mcp_path = resolve_mcp_path(api_dir, mcp_override);
     let mut stubs = Vec::new();
     let mut skipped = Vec::new();
-    for stub in wanted {
+    for stub in STUBS {
+        if !stub.matches(filter) || (python_only && !stub.is_python_stub()) {
+            continue;
+        }
         match read_stub(stub, api_dir, mcp_path.as_deref()) {
             Ok(Some(text)) => stubs.push((stub, text)),
             Ok(None) => {}
@@ -170,7 +193,10 @@ fn load(
     match (stubs.is_empty(), skipped.is_empty()) {
         (false, _) => Ok((stubs, skipped)),
         (true, false) => Err(skipped.join("; ")),
-        (true, true) => Err(NO_STUBS_ERR.into()),
+        (true, true) => Err(format!(
+            "No DaVinci Resolve API stub files found (searched {}).",
+            searched_places(api_dir, mcp_override, filter)
+        )),
     }
 }
 
@@ -201,11 +227,8 @@ fn search(
     mcp_override: Option<&Path>,
 ) -> Result<String, String> {
     let tokens: Vec<String> = query.split_whitespace().map(|t| t.to_lowercase()).collect();
-    let lists_sections = class_filter.is_none() && filter == Some(Stub::Fusion);
-    let wanted = STUBS.into_iter().filter(|stub| {
-        stub.matches(filter) && (!tokens.is_empty() || lists_sections || stub.is_python_stub())
-    });
-    let (stubs, skipped) = load(wanted, api_dir, mcp_override)?;
+    let python_only = tokens.is_empty() && (class_filter.is_some() || filter != Some(Stub::Fusion));
+    let (stubs, skipped) = load(filter, python_only, api_dir, mcp_override)?;
 
     let result = match class_filter {
         _ if !tokens.is_empty() => {
@@ -866,6 +889,41 @@ class UIManager:
         assert_eq!(only_bad, format!("ui: {why}"));
         let clean = search_bad("GetStart", None, Some(Stub::Resolve)).unwrap();
         assert!(!clean.contains("skipped"), "{clean}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_stubs_error_names_only_the_places_searched() {
+        let dir = make_temp_stub_dir(SAMPLE_PYI, None);
+        let mcp = dir.join("ResolveMCP");
+        let missing = |filter, mcp: Option<&Path>| {
+            search("x", None, Some(filter), None, Some(&dir), mcp).unwrap_err()
+        };
+
+        let ui = missing(Stub::Ui, None);
+        assert!(
+            ui.contains(&format!("SERVAL_API_DIR {}", dir.display())),
+            "{ui}"
+        );
+        assert!(!ui.contains("MCP") && !ui.contains("Developer"), "{ui}");
+        let ui_mcp = missing(Stub::Ui, Some(&mcp));
+        assert!(
+            ui_mcp.contains(&format!("SERVAL_RESOLVE_MCP {}", mcp.display())),
+            "{ui_mcp}"
+        );
+        fs::remove_file(dir.join("DaVinciResolveScript.pyi")).unwrap();
+        let resolve = missing(Stub::Resolve, Some(&mcp));
+        assert!(!resolve.contains("MCP"), "{resolve}");
+
+        assert_eq!(
+            searched_places(None, None, None),
+            "the Resolve Developer folder and ResolveMCP"
+        );
+        assert_eq!(
+            searched_places(None, None, Some(Stub::Resolve)),
+            "the Resolve Developer folder"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
