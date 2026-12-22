@@ -136,19 +136,21 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     error = script.result()
     if error is not None:
         audit_error = audit(False, False)
+        details = {"auditError": audit_error} if audit_error else None
         parts = [*captured.values(), error]
         if stopped_answering(resolve):
             raise StaleHandleError(
                 "DaVinci Resolve stopped answering during the script, so this error may come from a crash, "
                 "not from the script. Resolve writes a crash dump at the end of logs/ResolveDebug.txt in its "
                 "support folder and moves it into logs/LogArchive on the next launch.\n"
-                + "\n".join(parts).strip()
+                + "\n".join(parts).strip(),
+                details=details,
             )
         raise ServalError(
             "\n".join(parts).strip(),
             code="EXEC_ERROR",
             fix=_NONE_CALL_FIX if _NONE_CALL in error else None,
-            details={"auditError": audit_error} if audit_error else None,
+            details=details,
         )
 
     payload: Dict[str, Any] = dict(captured)

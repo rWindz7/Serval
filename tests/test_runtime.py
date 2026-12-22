@@ -126,6 +126,20 @@ def test_do_reconnects_after_resolve_dies():
             assert detail["retryable"] is False and detail["details"]["failedOpIndex"] == 0, detail
             assert s.op(page) == {"ok": True, "changed": True}
 
+    with Serval(SERVAL_AUDIT_LOG="off") as s:
+        s.exec(
+            "queue = project.AddRenderJob\n"
+            "def add():\n"
+            "    if project.GetRenderJobList():\n"
+            "        resolve.GetProjectManager = lambda: None\n"
+            "        return ''\n"
+            "    return queue()\n"
+            "project.AddRenderJob = add"
+        )
+        jobs = [{"markIn": 0, "markOut": 10}, {"markIn": 20, "markOut": 30}]
+        detail = s.do_err("CONNECTION_LOST", [{"op": "batch_render_ranges", "targetDir": s.path("r"), "jobs": jobs}])["errorDetail"]
+        assert detail["details"]["queuedJobIds"] == ["job-001"] and detail["details"]["failedOpIndex"] == 0, detail
+
     with Serval("mock_stale.py", SERVAL_AUDIT_LOG="off") as s:
         s.exec("resolve.stale = True")
         s.fails({"op": "set_clip_color", "target": "V1:0", "color": "Blue"}, "NO_PROJECT", "--dry-run")

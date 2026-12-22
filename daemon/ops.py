@@ -3,7 +3,7 @@ from __future__ import annotations
 import difflib
 import math
 from functools import partial
-from typing import AbstractSet, Any, Callable, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, NamedTuple, Optional, Tuple
 
 import cdl
 import compound_ops
@@ -18,16 +18,18 @@ import wf_conform
 import wf_media
 import wf_render
 import wf_replace
+from batch_preview import MAKES_COMP, MAKES_TRACK, pending_marker
 from exec_sandbox import cmd_exec, exec_timeout
 from media_pool import MediaPoolIndex
 from resolve_core import (
-    DependsOnEarlierOp,
     ServalError,
     abs_path,
+    flag,
     get_project,
     get_timeline,
     items_by_id,
     page_guard,
+    previewed_ops,
     require,
     require_list,
     resolve_target_items,
@@ -42,7 +44,6 @@ class Op(NamedTuple):
     run: Callable[..., Any]
     aliases: Tuple[Tuple[str, str], ...] = ()
     repair: Optional[Callable[[Dict[str, Any], List[str]], None]] = None
-    preview_context: Tuple[str, ...] = ()
 
 
 def _repair_op_spec(entry: Op, raw_spec: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
@@ -122,8 +123,7 @@ def _check_numeric(spec: Dict[str, Any], numeric: Dict[str, Callable[[Any], Any]
 
 def _check_flags(spec: Dict[str, Any], flags: Tuple[str, ...]) -> None:
     for key in flags:
-        if spec.get(key) is not None:
-            require(spec, key, bool, fix=f"Pass JSON true or false for {key!r}.")
+        flag(spec, key, False)
 
 
 def _is_text_or_texts(val: Any) -> bool:
@@ -211,7 +211,7 @@ def _check_track_batch(value: Tuple[str, Any]) -> Callable[[str, Dict[str, Any]]
     return check
 
 
-def run_op(resolve: Any, spec: Dict[str, Any], *, dry_run: bool = False, **preview_context: Any) -> Any:
+def run_op(resolve: Any, spec: Dict[str, Any], *, dry_run: bool = False) -> Any:
     op = spec.get("op")
     if not isinstance(op, str) or not op:
         raise ServalError(
@@ -227,11 +227,13 @@ def run_op(resolve: Any, spec: Dict[str, Any], *, dry_run: bool = False, **previ
     eff_dry = bool(dry_run or spec.get("dryRun", False))
     explicit_page = spec.get("requirePage")
     with page_guard(resolve, explicit_page if not eff_dry else None) as page_switched:
-        context = {k: preview_context[k] for k in entry.preview_context if k in preview_context}
         try:
-            res = entry.run(resolve, spec, dry_run=eff_dry, **context)
-        except DependsOnEarlierOp as exc:
-            res = {"dryRun": True, "op": op, "wouldExecute": True, **exc.preview}
+            res = entry.run(resolve, spec, dry_run=eff_dry)
+        except ServalError as exc:
+            pending = pending_marker(exc)
+            if pending is None:
+                raise
+            res = {**_preview_items(op, None), **pending}
     if isinstance(res, dict):
         if repairs:
             res["repairedParams"] = repairs
@@ -263,10 +265,10 @@ def _preview_with(resolver: Callable[[Any, Dict[str, Any]], Optional[List[Any]]]
     return lambda resolve, spec: _preview_items(spec["op"], resolver(resolve, spec))
 
 
-def _would_fail(kind: str, failed_count: int, failed: List[Dict[str, Any]], unsettled: Any = False) -> Dict[str, Any]:
+def _would_fail(kind: str, failed_count: int, failed: List[Dict[str, Any]], makers: FrozenSet[str] = frozenset()) -> Dict[str, Any]:
     if not failed_count:
         return {}
-    if unsettled:
+    if previewed_ops() & makers:
         return {f"{kind}DependsOnEarlierOp": True}
     return {"ok": False, "wouldExecute": False, "failedCount": failed_count, "failed": failed[:50]}
 
@@ -289,28 +291,12 @@ def _target_preview(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
 def _comp_preview(single_target: bool = False) -> Callable[..., Dict[str, Any]]:
     lookup = fusion_ops.require_single_target if single_target else _target_items
 
-    def preview(resolve: Any, spec: Dict[str, Any], *, comps_unsettled: bool = False) -> Dict[str, Any]:
+    def preview(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
         items = lookup(resolve, spec)
         comps = fusion_ops.check_comp_refs(items, spec.get("comp"))
-        return {**_preview_items(spec["op"], items), **_would_fail("comp", comps["failedCount"], comps["failed"], comps_unsettled)}
+        return {**_preview_items(spec["op"], items), **_would_fail("comp", comps["failedCount"], comps["failed"], MAKES_COMP)}
 
     return preview
-
-
-# Earlier ops of a batch that can create, move or rename what a later op looks up.
-_MAKES_TARGET = {
-    "add_take_conform", "add_transition", "append_clips", "batch_append", "create_fusion_clip", "create_subtitles", "create_timeline",
-    "decompose_compound", "delete_clips", "delete_gaps", "delete_track", "detect_scene_cuts", "duplicate_timeline", "exec", "finalize_takes",
-    "import_media", "import_timeline", "insert_fusion_composition", "insert_fusion_generator", "insert_fusion_title", "insert_generator",
-    "insert_title", "load_project", "move", "move_items", "rename", "replace_clip_safe", "ripple_silence", "set_speed", "trim",
-}
-_MAKES_FOLDER = {"batch_move_clips", "create_bin", "exec", "import_media", "import_timeline", "load_project", "rename_bin"}
-_MAKES_TRACK = {"add_track", "append_clips", "batch_append", "create_subtitles", "exec", "load_project"}
-_PENDING = {
-    "TARGET_NOT_FOUND": (_MAKES_TARGET, {"targetDependsOnEarlierOp": True}),
-    "FOLDER_NOT_FOUND": (_MAKES_FOLDER, {"folderDependsOnEarlierOp": True}),
-}
-_EARLIER = ("earlier_ops",)
 
 
 def _set_timeline_preview(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
@@ -330,9 +316,9 @@ def _append_preview(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     return _preview_items(spec["op"], [index.find_entry(entry) for entry in spec["clips"]])
 
 
-def _track_preview(resolve: Any, spec: Dict[str, Any], *, earlier_ops: AbstractSet[str]) -> Dict[str, Any]:
+def _track_preview(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     missing = timeline_ops.missing_tracks(get_timeline(resolve, spec.get("timeline")), spec)
-    return {**_preview_items(spec["op"], None), **_would_fail("track", len(missing), missing, earlier_ops & _MAKES_TRACK)}
+    return {**_preview_items(spec["op"], None), **_would_fail("track", len(missing), missing, MAKES_TRACK)}
 
 
 def _clip_color_preview(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
@@ -369,28 +355,17 @@ def _standard(
     flags: Tuple[str, ...] = (),
     check: Optional[Callable[[str, Dict[str, Any]], None]] = None,
     preview: Callable[..., Any] = _target_preview,
-    preview_context: Tuple[str, ...] = (),
 ) -> Op:
-    def run(resolve: Any, spec: Dict[str, Any], *, dry_run: bool, earlier_ops: AbstractSet[str] = frozenset(), **context: Any) -> Any:
+    def run(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Any:
         op = spec["op"]
         _check_required(op, spec, required)
         _check_flags(spec, flags)
         _check_numeric(spec, numeric or {})
         if check:
             check(op, spec)
-        if not dry_run:
-            return fn(resolve, spec)
-        if "earlier_ops" in preview_context:
-            context["earlier_ops"] = earlier_ops
-        try:
-            return preview(resolve, spec, **context)
-        except ServalError as exc:
-            makers, pending = _PENDING.get(exc.code or "", (set(), {}))
-            if not earlier_ops & makers:
-                raise
-            return {**_preview_items(op, None), **pending}
+        return (preview if dry_run else fn)(resolve, spec)
 
-    return Op(run, aliases, repair, preview_context + _EARLIER)
+    return Op(run, aliases, repair)
 
 
 def _item_op(fn: Callable[[Any, Dict[str, Any]], Any], **kwargs: Any) -> Op:
@@ -399,11 +374,11 @@ def _item_op(fn: Callable[[Any, Dict[str, Any]], Any], **kwargs: Any) -> Op:
 
 
 def _track_op(fn: Callable[[Any, Dict[str, Any]], Any], **kwargs: Any) -> Op:
-    return _standard(fn, preview=_track_preview, preview_context=_EARLIER, **kwargs)
+    return _standard(fn, preview=_track_preview, **kwargs)
 
 
 def _comp_op(fn: Callable[[Any, Dict[str, Any]], Any], *, single_target: bool = False, **kwargs: Any) -> Op:
-    return _standard(fn, preview=_comp_preview(single_target), preview_context=("comps_unsettled",), **kwargs)
+    return _standard(fn, preview=_comp_preview(single_target), **kwargs)
 
 
 def _compound(

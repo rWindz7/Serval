@@ -3,7 +3,7 @@ from __future__ import annotations
 import contextlib
 import itertools
 import time
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional
 
 from resolve_core import (
     UNKNOWN_TIMELINE,
@@ -123,6 +123,7 @@ def is_dry_run(args: Dict[str, Any]) -> bool:
 
 def _next_preview_state(state: PreviewState, spec: Dict[str, Any]) -> PreviewState:
     op = spec["op"]
+    state = state._replace(ops=state.ops | {op})
     if op == "load_project":
         return state._replace(other_project=True)
     if op == "set_timecode":
@@ -135,12 +136,6 @@ def _next_preview_state(state: PreviewState, spec: Dict[str, Any]) -> PreviewSta
     if op in ("detect_scene_cuts", "create_subtitles"):
         return state._replace(current=spec.get("timeline") or state.current)
     return state
-
-
-_COMP_CHANGING_OPS = frozenset({
-    "add_fusion_comp", "import_fusion_comp", "rename_fusion_comp", "delete_fusion_comp", "create_fusion_clip", "exec", "load_project",
-    "insert_fusion_composition", "insert_fusion_generator", "insert_fusion_title",
-})
 
 
 def cmd_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -201,26 +196,22 @@ def _run_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
             raise
 
     state = PreviewState()
-    comps_unsettled = False
-    earlier_ops: Set[str] = set()
     for idx, spec in enumerate(ops):
         t0 = time.perf_counter()
         op = spec.get("op") if isinstance(spec, dict) else None
         try:
             obj_spec = require_object(spec, f"Operation #{idx}")
             with preview_state(state):
-                res = run_op(resolve, obj_spec, dry_run=dry_run, comps_unsettled=comps_unsettled, earlier_ops=earlier_ops)
+                res = run_op(resolve, obj_spec, dry_run=dry_run)
             step_ok = not (isinstance(res, dict) and res.get("ok") is False)
             if step_ok and dry_run and not obj_spec.get("dryRun", obj_spec.get("dry_run", False)):
                 state = _next_preview_state(state, obj_spec)
-                comps_unsettled = comps_unsettled or op in _COMP_CHANGING_OPS
-                earlier_ops.add(op)
             outcome: Dict[str, Any] = {"result": res}
         except Exception as exc:
             step_ok = False
             error = exc if isinstance(exc, ServalError) else ServalError(f"{type(exc).__name__}: {exc}")
             if error.code not in _ABORT_CODES and stopped_answering(resolve):
-                error = StaleHandleError(f"DaVinci Resolve stopped answering during op #{idx}: {error}")
+                error = StaleHandleError(f"DaVinci Resolve stopped answering during op #{idx}: {error}", details=error.details)
             if error.code in _ABORT_CODES:
                 _add_abort_details(error, [r["op"] for r in results] + [op], failedOpIndex=idx, partialResults=results)
                 raise error

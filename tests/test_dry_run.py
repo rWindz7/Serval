@@ -142,3 +142,37 @@ def test_previews_check_the_named_timeline():
         ):
             for flags in (("--dry-run",), ()):
                 s.fails({**spec, "timeline": "Nope"}, "TIMELINE_NOT_FOUND", *flags)
+
+
+def test_previews_tell_a_later_clip_from_a_wrong_name():
+    with Serval(SERVAL_AUDIT_LOG="off") as s:
+        add = {"op": "import_media", "paths": [s.write("new.mov", b"media")]}
+        rename = {"op": "rename", "target": "V1:0", "name": "Hero"}
+        for first, spec in (
+            (add, {"op": "batch_append", "clips": [{"mediaName": "new.mov", "recordFrame": 90000, "startFrame": 0, "endFrame": 24}]}),
+            (add, {"op": "batch_move_clips", "moves": [{"clipNames": ["new.mov"], "targetFolder": "Master/RAW"}]}),
+            (add, {"op": "set_color_space_batch", "items": [{"mediaName": "new.mov", "value": "Rec.709"}]}),
+            (rename, {"op": "finalize_takes", "target": "Hero"}),
+        ):
+            assert previews(s, first, spec)[1] == {"dryRun": True, "op": spec["op"], "wouldExecute": True, "targetDependsOnEarlierOp": True}
+
+        conform = {"op": "add_take_conform", "mappings": [{"target": "V1:0", "newMediaName": name} for name in ("new.mov", "A001_RAW.MOV")]}
+        plan = previews(s, add, conform)[1]["plan"]
+        assert plan[0] == {"mappingIndex": 0, "target": "V1:0", "targetDependsOnEarlierOp": True} and plan[1]["id"] == "v1-0", plan
+        assert s.op(conform, "--dry-run", expect_ok=False)["failedCount"] == 1
+
+        cdl = s.write("grade.cc", '<ColorCorrection id="a"><SOPNode><Slope>1 1 1</Slope></SOPNode></ColorCorrection>')
+        for spec in ({"op": "install_extras", "name": "Nope"}, {"op": "apply_cdl_file", "path": cdl, "id": "b", "target": "V1:0"}):
+            step = s.do([rename, spec], "--dry-run")["data"]["results"][1]
+            assert step["errorDetail"]["code"] == "TARGET_NOT_FOUND", step
+
+
+def test_replace_preview_counts_clips_on_the_timeline_the_batch_switches_to():
+    with Serval(SERVAL_AUDIT_LOG="off") as s:
+        replace = {
+            "op": "replace_clip_safe",
+            "checkFfprobe": False,
+            "replacements": [{"mediaName": "A002_REV.mov", "newPath": s.write("new.mov", b"media")}],
+        }
+        assert previews(s, replace)[0]["plan"][0]["currentTimelineUsage"] == 1
+        assert previews(s, SWITCH, replace)[1]["plan"][0]["currentTimelineUsage"] == 0

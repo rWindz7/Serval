@@ -711,7 +711,7 @@ def test_workflow_failed_skipped_types():
             {"target": "V1:0", "newMediaName": "A004_LATE_RAW.MOV"},
             {"target": "V2:0", "newMediaName": "Title_Old.png"},
         ]}
-        _assert_report_types(s.op(conform, "--dry-run", expect_ok=False), failed=1, skipped=1)
+        _assert_report_types(s.op(conform, "--dry-run", expect_ok=False), failed=2, skipped=1)
         _assert_report_types(s.op(conform, expect_ok=False), failed=2, skipped=1)
 
         append = {"op": "batch_append", "skipExistingStarts": True, "checkCollisions": False, "clips": [

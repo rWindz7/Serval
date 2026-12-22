@@ -4,6 +4,7 @@ import os
 
 from serval_harness import Serval
 
+import batch_preview
 import ops
 
 _RESET = "vars(resolve).clear()\nresolve.__init__()"
@@ -405,6 +406,8 @@ def test_previews_allow_what_an_earlier_op_creates():
             dry = s.do([first, then], "--dry-run")["data"]
             assert dry["failed"] == 0 and dry["results"][1]["result"][f"{key}DependsOnEarlierOp"] is True, dry
             assert "targets" not in dry["results"][1]["result"], dry
+        for name in ("_MAKES_TARGET", "_MAKES_FOLDER", "MAKES_TRACK", "MAKES_COMP"):
+            assert not getattr(batch_preview, name) - set(ops.OPS), name
         for first in ({"op": "save_project"}, {"op": "add_track", "dryRun": True}):
             dry = s.do([first, {"op": "set_track_name", "trackType": "video", "trackIndex": 4, "name": "X"}], "--dry-run")["data"]
             assert dry["failed"] == 1, dry

@@ -6,7 +6,7 @@ from contextvars import ContextVar
 import math
 import os
 import sys
-from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
 from timed_call import call_with_timeout
 
@@ -43,13 +43,18 @@ class ServalError(RuntimeError):
 
 
 class StaleHandleError(ServalError):
-    def __init__(self, message: str) -> None:
+    def __init__(self, message: str, details: Optional[Dict[str, Any]] = None) -> None:
         super().__init__(
             message,
             code="CONNECTION_LOST",
             fix="Verify DaVinci Resolve is running and re-run `serval inspect`.",
             retryable=True,
+            details=details,
         )
+
+
+class SettledNotFound(ServalError):
+    """A failed lookup outside the project, which no earlier op of a batch can satisfy."""
 
 
 class DependsOnEarlierOp(ServalError):
@@ -156,7 +161,9 @@ def require(
 
 
 def flag(spec: Dict[str, Any], key: str, default: bool) -> bool:
-    return default if spec.get(key) is None else require(spec, key, bool)
+    if spec.get(key) is None:
+        return default
+    return require(spec, key, bool, fix=f"Pass JSON true or false for {key!r}.")
 
 
 def abs_path(raw: Any) -> str:
@@ -264,6 +271,7 @@ class PreviewState(NamedTuple):
     created: Tuple[Any, ...] = ()
     other_project: bool = False
     playhead_moved: bool = False
+    ops: FrozenSet[str] = frozenset()
 
 
 _PREVIEW_STATE: ContextVar[PreviewState] = ContextVar("serval_preview_state", default=PreviewState())
@@ -276,6 +284,10 @@ def preview_state(state: PreviewState) -> Iterator[None]:
         yield
     finally:
         _PREVIEW_STATE.reset(token)
+
+
+def previewed_ops() -> FrozenSet[str]:
+    return _PREVIEW_STATE.get().ops
 
 
 def _pending_timeline(name: Any) -> DependsOnEarlierOp:

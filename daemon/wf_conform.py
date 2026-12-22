@@ -4,6 +4,7 @@ import functools
 import os
 from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
+from batch_preview import pending_marker
 from media_pool import (
     MediaPoolIndex,
     clip_props,
@@ -491,6 +492,14 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
     take_limit = int(limit) if limit is not None else None
     takes_attempted = 0
 
+    def _lookup_failed(exc: Exception, m_idx: int, target: Any) -> None:
+        marker = pending_marker(exc)
+        row = {"mappingIndex": m_idx, "target": target}
+        if marker:
+            planned.append({**row, **marker})
+        else:
+            failed.append({**row, "error": str(exc)})
+
     def _take_limit_reached() -> bool:
         return take_limit is not None and takes_attempted >= take_limit
 
@@ -509,7 +518,7 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
         except StaleHandleError:
             raise
         except Exception as exc:
-            failed.append({"mappingIndex": m_idx, "target": target_sel, "error": str(exc)})
+            _lookup_failed(exc, m_idx, target_sel)
             continue
 
         # AddTake fails on transitions or corrupts them.
@@ -529,7 +538,7 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
                 media_path=entry.get("newMediaPath"),
             )
         except Exception as exc:
-            failed.append({"mappingIndex": m_idx, "target": target_sel, "error": str(exc)})
+            _lookup_failed(exc, m_idx, target_sel)
             continue
         src = _take_source(new_mpi, tl_fps, props_cache)
 
@@ -543,14 +552,14 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
 
             takes_attempted += 1
             plan = _plan_take(it, cur_props, entry, src, tl_fps)
-            if dry_run:
-                planned.append(plan.row)
-                continue
             if plan.negative_offset is not None and not options.allow_tail_fallback:
                 failed.append({
                     **plan.row,
                     "error": f"Computed negative startFrame ({plan.negative_offset}); new media starts after proxy in-point (pass allowTailFallback=true or explicit startFrame to override)",
                 })
+                continue
+            if dry_run:
+                planned.append(plan.row)
                 continue
 
             outcome = _apply_take(tl, it, src, plan, options)

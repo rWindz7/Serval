@@ -4,7 +4,17 @@ import math
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional, Tuple
 
-from resolve_core import ServalError, abs_path, get_timeline, iter_values, require, resolve_method, resolve_target_items, safe
+from resolve_core import (
+    ServalError,
+    SettledNotFound,
+    abs_path,
+    get_timeline,
+    iter_values,
+    require,
+    resolve_method,
+    resolve_target_items,
+    safe,
+)
 
 KEYS = ("Slope", "Offset", "Power", "Saturation")
 _TRIPLES = ("Slope", "Offset", "Power")
@@ -229,7 +239,7 @@ def op_apply_cdl_file(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> D
     if spec.get("id") is not None:
         hit = by_id.get(str(spec["id"]).lower())
         if hit is None:
-            raise ServalError(f"No ColorCorrection with id {spec['id']!r} in {path}", code="TARGET_NOT_FOUND", details={"ids": sorted(c for c, _ in by_id.values())[:_REPORT_CAP]})
+            raise SettledNotFound(f"No ColorCorrection with id {spec['id']!r} in {path}", code="TARGET_NOT_FOUND", details={"ids": sorted(c for c, _ in by_id.values())[:_REPORT_CAP]})
         chosen = [(it, hit[0], hit[1]) for it in items]
     elif len(corrections) == 1 and spec.get("target") is not None:
         cid, values = corrections[0]
