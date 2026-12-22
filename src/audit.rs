@@ -115,14 +115,15 @@ fn collect_history(path: &Path, limit: usize) -> Result<(Vec<String>, usize), St
     let mut collected = 0;
     let mut skipped_malformed = 0;
     for file in history_files(path) {
-        let text = match fs::read_to_string(&file) {
-            Ok(t) => t,
+        let bytes = match fs::read(&file) {
+            Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => {
                 return Err(format!("Failed to read audit log {}: {e}", file.display()));
             }
         };
         let mut entries = Vec::new();
+        let text = String::from_utf8_lossy(&bytes);
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
             match json::parse_object(line, "Expected a JSON object") {
                 Ok(obj) => entries.push(obj.compact()),
@@ -153,14 +154,17 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let log = dir.join("audit.jsonl");
-        let write = |suffix: &str, body: &str| {
+        let write = |suffix: &str, body: &[u8]| {
             fs::write(format!("{}{suffix}", log.display()), body).unwrap();
         };
-        write("", "{\"n\":9}\n");
-        write(".rotating", "{\"n\":7}\n{\"n\":8}\n");
-        write(".1", "{\"n\":5}\nnot json\n{\"n\":6}\n");
-        write(".3", "{\"n\":1}\n{\"n\":2}\n");
-        write(".6", "{\"n\":0}\n");
+        write("", b"{\"n\":9}\n");
+        write(".rotating", b"{\"n\":7}\n{\"n\":8}\n");
+        write(
+            ".1",
+            b"{\"n\":5}\nnot json\n{\"clip\":\"\xe7\x89\n{\"n\":6}\n",
+        );
+        write(".3", b"{\"n\":1}\n{\"n\":2}\n");
+        write(".6", b"{\"n\":0}\n");
         let seqs = |limit| {
             let (entries, skipped) = collect_history(&log, limit).unwrap();
             (entries.join(","), skipped)
@@ -170,13 +174,13 @@ mod tests {
         assert_eq!(seqs(3), ("{\"n\":7},{\"n\":8},{\"n\":9}".to_string(), 0));
         assert_eq!(
             seqs(4),
-            ("{\"n\":6},{\"n\":7},{\"n\":8},{\"n\":9}".to_string(), 1)
+            ("{\"n\":6},{\"n\":7},{\"n\":8},{\"n\":9}".to_string(), 2)
         );
         assert_eq!(
             seqs(100),
             (
                 "{\"n\":1},{\"n\":2},{\"n\":5},{\"n\":6},{\"n\":7},{\"n\":8},{\"n\":9}".to_string(),
-                1
+                2
             )
         );
         fs::remove_dir_all(&dir).unwrap();
