@@ -269,9 +269,11 @@ def op_apply_cdl_file(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> D
             else:
                 chosen.append((it, hit[0], hit[1]))
         if not chosen:
-            raise ServalError(
+            raise Unmet(
                 f"No target clip name matches a ColorCorrection id in {path}",
                 code="TARGET_NOT_FOUND",
+                kind="clip_name",
+                target=spec.get("target"),
                 fix="Clip names are matched with and without their extension, ignoring case. Pass 'id' to apply one correction to the targets.",
                 details={"ids": sorted(c for c, _ in by_id.values())[:_REPORT_CAP]},
             )

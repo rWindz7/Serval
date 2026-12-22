@@ -38,9 +38,11 @@ def compound_target(resolve: Any, spec: Dict[str, Any]) -> Tuple[Any, Any]:
             )
         found.setdefault(safe(cc.GetUniqueId), (item, cc))
     if len(found) != 1:
-        raise ServalError(
+        raise Unmet(
             f"'compound' must select exactly one compound clip, got {len(found)}",
             code="AMBIGUOUS_TARGET",
+            kind="clip",
+            target=spec["compound"],
             fix="Narrow 'compound' to one clip, e.g. {\"id\": \"...\"} or \"V2:0\".",
         )
     return next(iter(found.values()))

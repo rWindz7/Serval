@@ -4,7 +4,7 @@ import functools
 import os
 from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
-from batch_preview import pending_marker
+from batch_preview import marker, may_appear, pending_marker
 from media_pool import (
     MediaPoolIndex,
     clip_props,
@@ -493,10 +493,10 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
     takes_attempted = 0
 
     def _lookup_failed(exc: Exception, m_idx: int, target: Any) -> None:
-        marker = pending_marker(exc)
+        pending = pending_marker(exc)
         row = {"mappingIndex": m_idx, "target": target}
-        if marker:
-            planned.append({**row, **marker})
+        if pending:
+            planned.append({**row, **pending})
         else:
             failed.append({**row, "error": str(exc)})
 
@@ -553,6 +553,9 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
             takes_attempted += 1
             plan = _plan_take(it, cur_props, entry, src, tl_fps)
             if plan.negative_offset is not None and not options.allow_tail_fallback:
+                if dry_run and may_appear("in_point", target_sel):
+                    planned.append({**plan.row, **marker("in_point")})
+                    continue
                 failed.append({
                     **plan.row,
                     "error": f"Computed negative startFrame ({plan.negative_offset}); new media starts after proxy in-point (pass allowTailFallback=true or explicit startFrame to override)",

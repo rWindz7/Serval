@@ -612,6 +612,7 @@ def _item_offset(item: Any, tl: Any, proj: Any, args: Dict[str, Any]) -> int:
             message,
             code="INVALID_PARAMS",
             kind="range",
+            target=args.get("target"),
             fix="Move the playhead or --tc inside the item, or pass --offset relative to the item start.",
         )
     return offset
@@ -958,7 +959,7 @@ def _resolve_span_frames(
 ) -> List[int]:
     count = _int_arg(args, "count", 12)
     if duration <= 0:
-        raise Unmet(f"Thumbnail source {source!r} has no frames to sample", code="INVALID_PARAMS", kind="range")
+        raise Unmet(f"Thumbnail source {source!r} has no frames to sample", code="INVALID_PARAMS", kind="range", target=args.get("target"))
     last_offset = first_offset + duration - 1
     fps = timeline_fps(tl, proj) if tl is not None else 24.0
 
@@ -974,9 +975,9 @@ def _resolve_span_frames(
     last = _bound("end", last_offset)
     if not first_offset <= first <= last <= last_offset:
         message = f"Sampling range {first}..{last} must lie within {source} offsets {first_offset}..{last_offset}"
-        if source in ("clip", "photo") or first > last:
+        if source in ("clip", "photo") or (first > last and args.get("end") is not None):
             raise ServalError(message, code="INVALID_PARAMS")
-        raise Unmet(message, code="INVALID_PARAMS", kind="project" if first < first_offset else "range")
+        raise Unmet(message, code="INVALID_PARAMS", kind="project" if first < first_offset else "range", target=args.get("target"))
     return _sample_span(first, last, count)
 
 

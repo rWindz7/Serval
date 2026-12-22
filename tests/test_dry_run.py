@@ -230,6 +230,17 @@ def test_replace_preview_checks_media_before_the_timeline_exists():
         assert s.do([copy, bad], "--dry-run")["data"]["results"][1]["errorDetail"]["code"] == "FILE_NOT_FOUND"
 
 
+def check_batches(s, fails, passes, setup=_COMP_ON_V3):
+    """Run every batch as a dry run and live, each on a new mock project."""
+    reset = "vars(resolve).clear()\nresolve.__init__()\npm = resolve.GetProjectManager()\nproject = pm.GetCurrentProject()\ntimeline = project.GetCurrentTimeline()\n"
+    for batches, ok in ((fails, False), (passes, True)):
+        for batch in batches:
+            for flags in (["--dry-run"], []):
+                s.exec(reset + setup)
+                data = s.do(batch, *flags)["data"]
+                assert (data["failed"] == 0) is ok and data["results"][-1]["index"] == len(batch) - 1, (flags, batch, data["results"][-1])
+
+
 def test_previews_agree_with_the_live_batch():
     raw = {"mediaName": "A001_RAW.MOV", "startFrame": 0, "endFrame": 48, "mediaType": 1}
     typo = "A001_RWA.MOV"
@@ -250,6 +261,9 @@ def test_previews_agree_with_the_live_batch():
         thumbs = {"op": "export_thumbnails", "out": s.path("t.png")}
         render = {"op": "batch_render_ranges", "targetDir": s.path("r")}
         comp = s.write("in.comp", "{}")
+        comp_out = {"op": "export_fusion_comp", "path": s.path("out.comp")}
+        corrections = "".join(f'<ColorCorrection id="{cid}"><SOPNode><Slope>1.1 1 1</Slope></SOPNode></ColorCorrection>' for cid in ("sh010", "sh020"))
+        grade = {"op": "apply_cdl_file", "path": s.write("g.ccc", f"<ColorCorrectionCollection>{corrections}</ColorCorrectionCollection>")}
         fails = (
             [cut, place({"mediaName": typo})],
             [cut, {"op": "append_clips", "clips": [typo]}],
@@ -262,6 +276,7 @@ def test_previews_agree_with_the_live_batch():
             [append, {**frame, "tc": "00:00:05:00"}],
             [append, {**frame, "target": {"id": "v1-0"}, "offset": -1}],
             [append, {**thumbs, "start": "01:00:05:00", "end": "01:00:01:00"}],
+            [append, {**thumbs, "start": 20, "end": 10}],
             [append, {**thumbs, "source": "clip", "clip": "A001_RAW.MOV", "end": 99999}],
             [append, {**thumbs, "source": "photo", "end": 99}],
             [cut, place({"recordFrame": 90000}, {"recordFrame": 90010})],
@@ -274,9 +289,14 @@ def test_previews_agree_with_the_live_batch():
             [{"op": "delete_gaps", "timeline": "Secondary Cut"}, place({"recordFrame": 86530})],
             [place({}, {"recordFrame": 87000})],
             [place({"recordFrame": 87000}, {}, {"recordFrame": 87048})],
+            [place({"recordFrame": 90000}), place({}, {"recordFrame": 87000}, {"recordFrame": 86400})],
             [label, cdl(9)],
             [label, cdl("Kye")],
             [trim, cdl(9, {"id": "v1-1"})],
+            [{"op": "rename", "target": "V1:0", "name": "X"}, cdl(9)],
+            [append, {"op": "load_fusion_comp", "target": {"track": "V1", "id": "v1-1"}, "comp": 1}],
+            [trim, {**grade, "target": {"id": "v1-1"}}],
+            [{"op": "set_clip_color", "target": "V1:0", "color": "Blue"}, {**comp_out, "target": {"track": "V1"}}],
             [trim, {"op": "load_fusion_comp", "target": {"id": "v1-1"}, "comp": 1}],
             [trim, {"op": "compound_rename", "compound": {"id": "v1-0"}, "name": "X"}],
             [{"op": "add_transition", "target": "V1:0"}, {"op": "compound_rename", "compound": {"id": "v1-0"}, "name": "X"}],
@@ -297,10 +317,91 @@ def test_previews_agree_with_the_live_batch():
             [{"op": "import_fusion_comp", "target": "V1:0", "path": comp}, {"op": "load_fusion_comp", "target": {"id": "v1-0"}, "comp": 1}],
             [place({}, {}, {"recordFrame": 90000})],
             [place({"recordFrame": 90000, "trackIndex": None}, chunkSize=None)],
+            [place({"recordFrame": 90000}), place({}, {"recordFrame": 87000})],
+            [place({"recordFrame": 90000}), {**thumbs, "start": 1000}],
+            [{**trim, "duration": 240}, {**thumbs, "target": "V1:0", "start": 150}],
+            [{"op": "rename", "target": "V1:0", "name": "sh010"}, grade],
+            [{"op": "rename", "target": "V1:0", "name": "sh010"}, {**grade, "target": {"id": "v1-0"}}],
+            [{"op": "rename", "target": "V3:0", "name": "A00"}, {**comp_out, "target": {"name": "A00"}}],
+            [{"op": "rename", "target": "V3:0", "name": "Title"}, {"op": "load_fusion_comp", "target": {"name": "Title"}, "comp": 1}],
+            [{"op": "rename", "target": "V2:0", "name": "Solid"}, cdl(1, "Solid")],
+            [{"op": "rename", "target": "V1:0", "name": "Compound"}, {**frame, "target": {"name": "Compound"}, "tc": "01:00:02:00"}],
+            [{"op": "delete_track", "trackType": "video", "trackIndex": 1}, {"op": "rename", "target": {"track": "V1", "id": "v2-0"}, "name": "X"}],
         )
-        for batches, ok in ((fails, False), (passes, True)):
-            for batch in batches:
-                for flags in (["--dry-run"], []):
-                    s.exec(f"vars(resolve).clear()\nresolve.__init__()\nproject = resolve.GetProjectManager().GetCurrentProject()\ntimeline = project.GetCurrentTimeline()\n{_COMP_ON_V3}")
-                    data = s.do(batch, *flags)["data"]
-                    assert (data["failed"] == 0) is ok and data["results"][-1]["index"] == len(batch) - 1, (flags, batch, data["results"][-1])
+        check_batches(s, fails, passes)
+
+
+def test_previews_agree_with_the_live_batch_in_unusual_projects():
+    append = {"op": "append_clips", "clips": ["A001_RAW.MOV"]}
+    load = {"op": "load_project", "name": "Other"}
+    bin_ = {"op": "create_bin", "name": "Day1"}
+    conform = {"op": "add_take_conform", "mappings": [{"target": "V1:0", "newMediaName": "A001_RAW.MOV"}]}
+    rename = {"op": "compound_rename", "compound": {"name": "Compound"}, "name": "Q"}
+    inner = {"op": "compound_set_track_name", "trackType": "video", "trackIndex": 3, "name": "Q"}
+    with Serval(SERVAL_AUDIT_LOG="off") as s:
+        frame = {"op": "export_frame", "out": s.path("f.png")}
+        on_main = {"timeline": "Main Cut"}
+        check_batches(
+            s,
+            fails=([{"op": "rename", "target": "V1:0", "name": "X", **on_main}, frame],),
+            passes=(
+                [{**append, **on_main}, frame],
+                [{"op": "batch_render_ranges", "targetDir": s.path("r"), "jobs": [{"markIn": 86400}], **on_main}, frame],
+                [{"op": "compound_delete_clips", "compound": "V2:1", "target": "V1:0", **on_main}, frame],
+            ),
+            setup="project._current = None",
+        )
+        check_batches(
+            s,
+            fails=([bin_],),
+            passes=([load, bin_], [load, {"op": "set_timeline", "name": "Main Cut"}, append]),
+            setup="pm._proj = None\npm.LoadProject = lambda name: vars(pm).update(_proj=project) or project",
+        )
+        check_batches(
+            s,
+            fails=([bin_, append], [bin_, {"op": "append_clips", "clips": [{"mediaId": "mpi-du"}]}]),
+            passes=([load, append], [load, {"op": "append_clips", "clips": [{"mediaId": "mpi-dup"}]}]),
+            setup="""
+import copy
+clips = project.GetMediaPool().GetRootFolder()._clips
+raw = next(c for c in clips if c.GetName() == "A001_RAW.MOV")
+raw._uid = "mpi-dup-1"
+dup = copy.copy(raw)
+dup._uid = "mpi-dup-2"
+clips.append(dup)
+pm.LoadProject = lambda name: clips.remove(dup) or project
+""",
+        )
+        check_batches(
+            s,
+            fails=([conform], [bin_, conform]),
+            passes=([{"op": "trim", "target": "V1:0", "leftOffset": 60}, conform],),
+            setup="next(c for c in project.GetMediaPool().GetRootFolder()._clips if c.GetName() == 'A001_RAW.MOV')._props['Start TC'] = '01:00:02:00'",
+        )
+        check_batches(
+            s,
+            fails=([bin_, rename], [{"op": "delete_track", "trackType": "video", "trackIndex": 1}, {**inner, "compound": {"id": "v2-comp"}}]),
+            passes=(
+                [{"op": "delete_clips", "target": {"id": "v3-50p"}}, rename],
+                [{"op": "rename", "target": "V3:0", "name": "Compound"}, rename],
+                [{"op": "delete_track", "trackType": "video", "trackIndex": 2}, {**inner, "compound": "V2:0"}],
+            ),
+            setup="""
+import copy
+del timeline._tracks["video"][2][0]
+first = timeline.GetItemListInTrack("video", 2)[0].GetCompoundClip()
+second = copy.copy(first)
+second._uid, second._name = "cc-0008", "Compound_02"
+second._tracks = {**first._tracks, "video": {**first._tracks["video"], 3: []}}
+second._track_names = {**first._track_names, "video": {**first._track_names["video"], 3: "Inner V3"}}
+clip = timeline.GetItemListInTrack("video", 3)[0]
+clip._name = "Compound_02"
+clip.GetCompoundClip = lambda: second
+""",
+        )
+
+
+def test_previews_after_load_project_name_no_timeline():
+    with Serval() as s:
+        batch = [SWITCH, {"op": "load_project", "name": "Conform_Test_Project"}, {"op": "delete_clips", "target": "all"}]
+        assert s.do(batch, "--dry-run")["data"]["results"][2]["result"]["timeline"] is None

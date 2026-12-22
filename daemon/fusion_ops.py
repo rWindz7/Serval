@@ -274,9 +274,11 @@ def op_import_fusion_comp(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
 def require_single_target(resolve: Any, spec: Dict[str, Any]) -> List[Any]:
     items = resolve_target_items(get_timeline(resolve, spec.get("timeline")), spec.get("target"))
     if len(items) != 1:
-        raise ServalError(
+        raise Unmet(
             f"{spec['op']} needs a target that resolves to exactly one item, got {len(items)}",
             code="INVALID_PARAMS",
+            kind="clip",
+            target=spec.get("target"),
             fix="Narrow 'target' to one item, e.g. {\"id\": \"...\"} or \"V2:0\".",
         )
     return items

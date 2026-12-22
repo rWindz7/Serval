@@ -51,7 +51,7 @@ def _known(frame: float) -> Optional[float]:
     return frame if math.isfinite(frame) else None
 
 
-_Interval = Tuple[float, float, bool]  # start, end, and whether this op places a clip there by recordFrame
+_Interval = Tuple[float, float, Optional[str]]  # start, end, and the need (see batch_preview) that an earlier op must meet to change them
 
 
 def _track_occupancy(tl: Any) -> Tuple[Dict[Tuple[str, int], List[_Interval]], Dict[Tuple[str, int], Set[int]]]:
@@ -64,7 +64,7 @@ def _track_occupancy(tl: Any) -> Tuple[Dict[Tuple[str, int], List[_Interval]], D
             s = safe(it.GetStart)
             e = safe(it.GetEnd)
             if s is not None and e is not None:
-                ivals.append((float(s), float(e), False))
+                ivals.append((float(s), float(e), "slot"))
                 starts.add(int(round(float(s))))
         occupied[(tt, ti)] = ivals
         existing_starts[(tt, ti)] = starts
@@ -142,7 +142,7 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
     tl_end_default = float(max(safe(tl.GetEndFrame, 0) or 0, safe(tl.GetStartFrame, 0) or 0))
     plan_cursors: Dict[Tuple[str, int], float] = {}
     plan_end = tl_end_default
-    clash_in_op = False
+    needs: Set[Optional[str]] = set()
 
     plan: List[Dict[str, Any]] = []
     collisions: List[Dict[str, Any]] = []
@@ -155,6 +155,7 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
         tracks = _append_tracks(info.get("mediaType"), props, info.get("trackIndex", 1))
         track = track_label(*tracks[0])
         rec = info.get("recordFrame")
+        need = "range" if rec is None else None
         if rec is not None:
             eff_rec = float(rec)
         elif chain_from_end:
@@ -183,9 +184,9 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
                 if math.inf in (rec_end, conflicts[0][1]):
                     collision["fix"] = _UNKNOWN_LENGTH_FIX
                 collisions.append(collision)
-                clash_in_op |= rec is not None and any(iv[2] for iv in conflicts)
+                needs.update(need or iv[2] for iv in conflicts)
         for key in tracks:
-            occupied.setdefault(key, []).append((eff_rec if start is not None else tl_end_default, rec_end, rec is not None))
+            occupied.setdefault(key, []).append((eff_rec if start is not None else tl_end_default, rec_end, need))
             if start is not None:
                 existing_starts.setdefault(key, set()).add(start)
             plan_cursors[key] = rec_end
@@ -204,7 +205,7 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
         })
 
     if dry_run:
-        pending = bool(collisions) and not clash_in_op and may_appear("slot")
+        pending = bool(needs) and all(n and may_appear(n) for n in needs)
         return {
             "dryRun": True,
             "ok": pending or not collisions,

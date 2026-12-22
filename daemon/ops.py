@@ -350,7 +350,7 @@ def _compound_preview(opens: bool, tracks: bool) -> Callable[..., Dict[str, Any]
             **_preview_items(spec["op"], items),
             "compound": compound_ops.compound_ref(item, cc),
             "opensInTimeline": opens,
-            **_would_fail("compound_track", len(missing), missing),
+            **_would_fail("compound_track", len(missing), missing, spec["compound"]),
         }
 
     return preview

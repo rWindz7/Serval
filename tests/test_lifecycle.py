@@ -85,6 +85,15 @@ def test_stop_runs_the_exit_handlers_of_scripts():
         assert os.path.exists(done)
 
 
+def test_objects_left_by_a_script_do_not_keep_a_stopped_daemon():
+    code = "import time\nclass Player:\n    def __del__(self, sleep=time.sleep):\n        sleep(30)\nplayer = Player()"
+    with Serval() as s:
+        s.exec(code)
+        s.data("daemon", "stop")
+        assert not s.daemon_pids()
+        s.data("status")
+
+
 def test_stop_leaves_a_daemon_of_another_socket_alone():
     with Serval() as s:
         s.call("status")

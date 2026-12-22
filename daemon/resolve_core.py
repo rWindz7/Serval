@@ -56,8 +56,18 @@ class StaleHandleError(ServalError):
 class Unmet(ServalError):
     """The project lacks something that an earlier op of a batch may provide; `kind` is a key of batch_preview._NEEDS."""
 
-    def __init__(self, message: str, *, code: str, kind: str, target: Any = None, name: Any = None, fix: Optional[str] = None) -> None:
-        super().__init__(message, code=code, fix=fix)
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str,
+        kind: str,
+        target: Any = None,
+        name: Any = None,
+        fix: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        super().__init__(message, code=code, fix=fix, details=details)
         self.kind = kind
         self.target = target
         self.name = name
@@ -269,7 +279,7 @@ def get_project_manager(resolve: Any) -> Any:
 def get_project(resolve: Any) -> Any:
     proj = get_project_manager(resolve).GetCurrentProject()
     if proj is None:
-        raise ServalError("No current project open in DaVinci Resolve", code="NO_PROJECT")
+        raise Unmet("No current project open in DaVinci Resolve", code="NO_PROJECT", kind="project")
     return proj
 
 
@@ -282,6 +292,7 @@ class PreviewState(NamedTuple):
     current: Any = None  # the timeline the batch switched to
     here: Any = None  # the timeline of the op being previewed
     created: Tuple[Any, ...] = ()
+    no_timeline: bool = False  # the project had no current timeline when the batch started
     other_project: bool = False
     done: Tuple[Tuple[Dict[str, Any], Any], ...] = ()  # each earlier op and its timeline
 
@@ -565,6 +576,12 @@ def _parse_string_selector(selector: str) -> Any:
     if track and idx_part and (idx_part.isdigit() or (idx_part[0] == "-" and idx_part[1:].isdigit())):
         return {"trackType": track[0], "trackIndex": track[1], "index": int(idx_part)}
     return {"name": selector}
+
+
+def selects_by_name(target: Any) -> bool:
+    if isinstance(target, str) and target not in ("playhead", "selected", "all"):
+        target = _parse_string_selector(target)
+    return isinstance(target, dict) and "name" in target
 
 
 def _no_clip(message: str, target: Any = None) -> Unmet:

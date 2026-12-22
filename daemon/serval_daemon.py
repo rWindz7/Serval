@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import concurrent.futures
 import contextlib
 import hmac
@@ -707,10 +708,15 @@ def main() -> None:
     )
     os.chdir(_NEUTRAL_DIR)
     daemon.serve()
-    # Give exit handlers a moment, but do not wait for threads that scripts left behind: this process still holds the daemon lock.
+    # Run exit handlers for a second at most, then leave without a regular interpreter shutdown: it waits for the threads and
+    # objects that scripts left behind, while this process still holds the daemon lock.
     deadline = threading.Timer(1.0, os._exit, (0,))
     deadline.daemon = True
     deadline.start()
+    try:
+        atexit._run_exitfuncs()
+    finally:
+        os._exit(0)
 
 
 if __name__ == "__main__":

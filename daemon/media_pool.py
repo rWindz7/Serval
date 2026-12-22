@@ -170,9 +170,10 @@ def only_match(matches: List[Any], selector: str, wanted: Optional[str] = None) 
     if not matches:
         raise Unmet(f"MediaPoolItem not found by {selector}", code="TARGET_NOT_FOUND", kind="media", name=wanted)
     if len(matches) > 1:
-        raise ServalError(
+        raise Unmet(
             f"Ambiguous MediaPoolItem {selector} ({len(matches)} matches); use one of the ids in details.ids",
             code="AMBIGUOUS_TARGET",
+            kind="unique_media",
             details={"ids": [safe(c.GetUniqueId) for c in matches[:20]]},
         )
     return matches[0]
@@ -210,7 +211,7 @@ class MediaPoolIndex:
                 if len(pref) == 1:
                     return pref[0]
                 if len(pref) > 1:
-                    raise ServalError(f"Ambiguous mediaId prefix {media_id!r} ({len(pref)} matches)", code="AMBIGUOUS_TARGET")
+                    raise Unmet(f"Ambiguous mediaId prefix {media_id!r} ({len(pref)} matches)", code="AMBIGUOUS_TARGET", kind="unique_media")
             raise Unmet(f"MediaPoolItem not found by id={media_id!r}", code="TARGET_NOT_FOUND", kind="media", target={"id": media_id})
         if media_path:
             matches = self.by_path.get(os.path.realpath(abs_path(media_path))) or self.by_path.get(media_path, [])

@@ -125,7 +125,7 @@ def _next_preview_state(state: PreviewState, spec: Dict[str, Any]) -> PreviewSta
     op = spec["op"]
     state = state._replace(done=state.done + ((spec, state.here),))
     if op == "load_project":
-        return state._replace(other_project=True)
+        return state._replace(other_project=True, current=UNKNOWN_TIMELINE)
     created = _created_timeline(spec)
     if created is not None:
         return state._replace(current=created, created=state.created + (created,))
@@ -133,6 +133,12 @@ def _next_preview_state(state: PreviewState, spec: Dict[str, Any]) -> PreviewSta
         return state._replace(current=spec["name"])
     if op in ("detect_scene_cuts", "create_subtitles"):
         return state._replace(current=spec.get("timeline") or state.current)
+    if state.no_timeline and state.current is None:
+        # With no timeline to switch back to, the one these ops open stays current.
+        if op in ("append_clips", "batch_append", "batch_render_ranges"):
+            return state._replace(current=spec["timeline"])
+        if op in ("compound_delete_clips", "compound_set_track_enabled", "compound_set_track_locked"):
+            return state._replace(current=UNKNOWN_TIMELINE)
     return state
 
 
@@ -196,7 +202,7 @@ def _run_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
                 _add_abort_details(exc, [])
             raise
 
-    state = PreviewState()
+    state = PreviewState(no_timeline=names_at_start["timeline"] is None)
     for idx, spec in enumerate(ops):
         t0 = time.perf_counter()
         op = spec.get("op") if isinstance(spec, dict) else None
