@@ -350,6 +350,7 @@ fn search_lines(
         let mut current_class_lc = String::new();
         let mut in_docstring: Option<&'static str> = None;
         let mut owner: Option<usize> = None;
+        let mut owner_lower = String::new();
         let mut emitted: HashSet<usize> = HashSet::new();
 
         for (i, &line) in lines.iter().enumerate() {
@@ -359,17 +360,12 @@ fn search_lines(
             } else {
                 false
             };
-            if !in_doc && !trimmed.is_empty() {
-                owner = Some(i);
-            }
 
-            let mut is_type_decl = false;
             if stub.is_python_stub() {
                 if !in_doc {
                     if let Some((name, _)) = parse_toplevel_type(line) {
                         current_class = name;
                         current_class_lc = name.to_lowercase();
-                        is_type_decl = true;
                     } else if !line.is_empty() && !line.starts_with([' ', '\t', '#', '@']) {
                         current_class = "";
                         current_class_lc.clear();
@@ -390,19 +386,18 @@ fn search_lines(
                 continue;
             }
             let lower = trimmed.to_lowercase();
-            let is_def = is_type_decl || trimmed.starts_with("def ");
-
-            let matched = if is_def && tokens.len() > 1 {
-                def_line_matches(tokens, &lower, &current_class_lc)
-            } else {
-                tokens.iter().all(|tok| lower.contains(tok))
-            };
-            if !matched {
-                continue;
+            if !in_doc {
+                owner = Some(i);
+                owner_lower.clone_from(&lower);
             }
-
-            let anchor = if in_doc { owner.unwrap_or(i) } else { i };
-            if !emitted.insert(anchor) {
+            let anchor = owner.unwrap_or(i);
+            let in_hit = |tok: &String| lower.contains(tok) || owner_lower.contains(tok);
+            if !tokens.iter().any(in_hit)
+                || !tokens
+                    .iter()
+                    .all(|tok| in_hit(tok) || current_class_lc.contains(tok))
+                || !emitted.insert(anchor)
+            {
                 continue;
             }
             let anchor_line = lines[anchor].trim();
@@ -472,15 +467,6 @@ fn typed_dict_keys<'a>(lines: &[&'a str], start: usize) -> Vec<&'a str> {
         }
     }
     keys
-}
-
-fn def_line_matches(tokens: &[String], def_line_lower: &str, class_lower: &str) -> bool {
-    tokens
-        .iter()
-        .all(|tok| def_line_lower.contains(tok.as_str()) || class_lower.contains(tok.as_str()))
-        && tokens
-            .iter()
-            .any(|tok| def_line_lower.contains(tok.as_str()))
 }
 
 fn parse_toplevel_type(line: &str) -> Option<(&str, bool)> {
@@ -956,6 +942,37 @@ class UIManager:
 
         let res3 = run(&dir, "NodeIndex", Some("CDL"), Some(Stub::Resolve), None).unwrap();
         assert!(res3.contains("[resolve:CDL:"), "{res3}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_token_query_spans_class_member_and_docstring() {
+        let pyi = "\
+class TransitionOptions(TypedDict, total=False):
+\tposition: str
+\t\"\"\"Edge of the item: 'start' or 'end'\"\"\"
+
+class TimelineItem:
+\tdef SetCDL(self, cdl: CDL) -> bool:
+\t\t\"\"\"Sets the CDL.
+\t\tKeys: NodeIndex, Slope.
+\t\t\"\"\"
+\t\t...
+";
+        let dir = make_temp_stub_dir(pyi, Some(SAMPLE_FUSION));
+        let hits = |query| run(&dir, query, None, None, None).unwrap();
+
+        assert_eq!(
+            hits("TransitionOptions position"),
+            "[resolve:TransitionOptions:2] position: str\n  \"\"\"Edge of the item: 'start' or 'end'\"\"\"",
+        );
+        assert_eq!(
+            hits("SetCDL slope"),
+            "[resolve:TimelineItem:6] def SetCDL(self, cdl: CDL) -> bool:\n  Keys: NodeIndex, Slope.",
+        );
+        assert_eq!(hits("blur adds"), "[fusion:Blur:2] - **Glow**: adds glow");
+        assert!(hits("TimelineItem slope position").contains("No matches"));
 
         let _ = fs::remove_dir_all(&dir);
     }
