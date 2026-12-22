@@ -188,10 +188,7 @@ pub fn run_doctor(no_probe: bool) -> Output {
     let t0 = Instant::now();
     let python = find_python();
     let python_exists = command_exists(&python);
-    let (daemon_path, daemon_exists) = match find_daemon_script() {
-        Ok(p) => (p.display().to_string(), true),
-        Err(e) => (e, false),
-    };
+    let daemon_script = find_daemon_script();
 
     let api_stub = find_developer_file("Scripting", "DaVinciResolveScript.pyi");
 
@@ -213,8 +210,8 @@ pub fn run_doctor(no_probe: bool) -> Output {
     let audit_path = audit_log_path();
 
     let mut issues: Vec<String> = Vec::new();
-    if !daemon_exists {
-        issues.push("Cannot locate daemon/serval_daemon.py (set SERVAL_DAEMON).".into());
+    if let Err(e) = &daemon_script {
+        issues.push(e.clone());
     }
     if !python_exists {
         issues.push(format!(
@@ -284,8 +281,8 @@ pub fn run_doctor(no_probe: bool) -> Output {
         .raw(
             "daemonScript",
             Obj::default()
-                .str("path", &daemon_path)
-                .raw("exists", daemon_exists)
+                .opt_str("path", daemon_script.clone().ok().map(display))
+                .raw("exists", daemon_script.is_ok())
                 .build(),
         )
         .raw(

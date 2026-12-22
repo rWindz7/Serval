@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import statistics
+import subprocess
 import sys
 import tempfile
 import textwrap
 
-from serval_harness import ROOT, run_cli, raw_socket_send, Serval
+from serval_harness import BIN, ROOT, run_cli, raw_socket_send, Serval
 
 
 def test_exec_stderr_and_sys_exit_isolation():
@@ -209,6 +211,16 @@ def test_version_matches_manifests():
     for flag in ("--version", "-V"):
         p, _ = run_cli([flag], dict(os.environ))
         assert p.returncode == 0 and p.stdout == f"serval {cargo_version}\n", (p.returncode, p.stdout)
+
+
+def test_doctor_reports_missing_daemon_script():
+    with Serval() as s:
+        env = {k: v for k, v in s.env.items() if k != "SERVAL_DAEMON"}
+        alone = shutil.copy(BIN, s.tmp)
+        p = subprocess.run([alone, "doctor", "--no-probe"], capture_output=True, encoding="utf-8", env=env, timeout=15)
+        doc = json.loads(p.stdout)["data"]
+        assert doc["daemonScript"] == {"path": None, "exists": False}, doc
+        assert sum("serval_daemon.py" in issue for issue in doc["issues"]) == 1, doc
 
 
 def test_doctor_trusts_the_live_probe_over_the_process_check():
