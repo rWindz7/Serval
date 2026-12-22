@@ -102,7 +102,8 @@ def test_append_clips_rejects_ambiguous_media_name():
             "result = clip.GetUniqueId()"
         )
         err = s.fails({"op": "append_clips", "clips": ["A001_RAW.MOV"]}, "AMBIGUOUS_TARGET")
-        assert "mediaId" in err["error"] and "mediaPath" in err["error"], err
+        assert "mediaId" in err["error"] and "mediaPath" not in err["error"], err
+        assert err["errorDetail"]["details"] == {"ids": [uid, "dup-a001"]}, err
         assert s.op({"op": "append_clips", "clips": [{"mediaId": uid}]})["appended"] == 1
         assert s.op({"op": "append_clips", "clips": [{"id": "dup-a001"}]})["appended"] == 1
 

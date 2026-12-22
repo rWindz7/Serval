@@ -135,6 +135,19 @@ result = len(mpi.replace_calls)
         assert rl["replaced"] == 1 and rl["videoTrackDrifts"] == []
 
 
+def test_replace_clip_safe_rejects_a_path_shared_by_a_subclip():
+    with Serval() as s:
+        raw = s.path("A001_RAW.MOV")
+        s.exec(f"raw = project._mpis['raw']\nmp.GetRootFolder()._clips.append(type(raw)('mpi-sub-0099', 'A001_RAW subclip', {raw!r}))")
+        rep = {"op": "replace_clip_safe", "checkFfprobe": False, "replacements": [{"oldPath": raw, "newPath": s.path("A002_REV.mov")}]}
+        err = s.fails(rep, "AMBIGUOUS_TARGET", "--dry-run")
+        assert err["errorDetail"]["details"] == {"ids": ["mpi-raw-0002", "mpi-sub-0099"]}, err
+        rep["replacements"][0] = {"mediaId": "mpi-raw-0002", "newPath": s.path("A002_REV.mov")}
+        assert s.op(rep, "--dry-run")["plan"][0]["mediaId"] == "mpi-raw-0002"
+        rep["replacements"][0] = {"oldPath": s.path("A003_50P_RAW.MOV"), "newPath": s.path("A002_REV.mov")}
+        assert s.op(rep, "--dry-run")["plan"][0]["mediaId"] == "mpi-50p-r-0009"
+
+
 def test_batch_append_and_append_clips():
     secondary = """
 sec = [project.GetTimelineByIndex(i) for i in range(1, project.GetTimelineCount()+1) if project.GetTimelineByIndex(i).GetName() == 'Secondary Cut'][0]
