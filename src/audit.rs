@@ -187,6 +187,16 @@ mod tests {
     }
 
     #[test]
+    fn audit_keep_archives_matches_daemon() {
+        let daemon = include_str!("../daemon/audit_log.py");
+        let value = daemon
+            .lines()
+            .find_map(|l| l.strip_prefix("AUDIT_KEEP_ARCHIVES = "))
+            .expect("AUDIT_KEEP_ARCHIVES in daemon");
+        assert_eq!(value.trim().parse(), Ok(AUDIT_KEEP_ARCHIVES));
+    }
+
+    #[test]
     fn audit_log_path_expands_tilde_and_respects_disable() {
         assert_eq!(
             audit_log_path_from_env(Some("~/serval.jsonl"), None, Some("/Users/tester")),
