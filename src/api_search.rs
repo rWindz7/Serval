@@ -18,6 +18,8 @@ const STUBS: [Stub; 4] = [Stub::Resolve, Stub::FusionApi, Stub::Ui, Stub::Fusion
 const NO_STUBS_ERR: &str =
     "No DaVinci Resolve API stub files found (checked Developer stubs, SERVAL_API_DIR, and ResolveMCP).";
 
+type StubText = (Stub, String);
+
 impl Stub {
     pub fn parse_filter(s: &str) -> Result<Option<Stub>, String> {
         match s {
@@ -137,9 +139,9 @@ fn read_stub(
     mcp_path: Option<&Path>,
 ) -> Result<Option<String>, String> {
     if let Some(path) = find_file(api_dir, stub.developer_subdirs(), stub.file_name()) {
-        return fs::read_to_string(path)
+        return fs::read_to_string(&path)
             .map(Some)
-            .map_err(|e| e.to_string());
+            .map_err(|e| format!("Cannot read {}: {e}", path.display()));
     }
     let (Some(entry_name), Some(zip_path)) = (stub.mcp_entry(), mcp_path) else {
         return Ok(None);
@@ -148,6 +150,28 @@ fn read_stub(
         .map(String::from_utf8)
         .transpose()
         .map_err(|e| format!("Invalid UTF-8 in {}:{entry_name}: {e}", zip_path.display()))
+}
+
+fn load(
+    wanted: impl Iterator<Item = Stub>,
+    api_dir: Option<&Path>,
+    mcp_override: Option<&Path>,
+) -> Result<(Vec<StubText>, Vec<String>), String> {
+    let mcp_path = resolve_mcp_path(api_dir, mcp_override);
+    let mut stubs = Vec::new();
+    let mut skipped = Vec::new();
+    for stub in wanted {
+        match read_stub(stub, api_dir, mcp_path.as_deref()) {
+            Ok(Some(text)) => stubs.push((stub, text)),
+            Ok(None) => {}
+            Err(e) => skipped.push(format!("{}: {e}", stub.label())),
+        }
+    }
+    match (stubs.is_empty(), skipped.is_empty()) {
+        (false, _) => Ok((stubs, skipped)),
+        (true, false) => Err(skipped.join("; ")),
+        (true, true) => Err(NO_STUBS_ERR.into()),
+    }
 }
 
 pub fn search_api(
@@ -178,22 +202,12 @@ fn search(
 ) -> Result<String, String> {
     let tokens: Vec<String> = query.split_whitespace().map(|t| t.to_lowercase()).collect();
     let lists_sections = class_filter.is_none() && filter == Some(Stub::Fusion);
-    let mcp_path = resolve_mcp_path(api_dir, mcp_override);
+    let wanted = STUBS.into_iter().filter(|stub| {
+        stub.matches(filter) && (!tokens.is_empty() || lists_sections || stub.is_python_stub())
+    });
+    let (stubs, skipped) = load(wanted, api_dir, mcp_override)?;
 
-    let mut stubs = Vec::new();
-    for stub in STUBS {
-        let wanted = !tokens.is_empty() || lists_sections || stub.is_python_stub();
-        if wanted && stub.matches(filter) {
-            if let Some(text) = read_stub(stub, api_dir, mcp_path.as_deref())? {
-                stubs.push((stub, text));
-            }
-        }
-    }
-    if stubs.is_empty() {
-        return Err(NO_STUBS_ERR.into());
-    }
-
-    match class_filter {
+    let result = match class_filter {
         _ if !tokens.is_empty() => {
             let class_lower = class_filter.map(str::to_lowercase);
             Ok(search_lines(
@@ -206,14 +220,17 @@ fn search(
         }
         Some(class) => class_outline(class, limit, &stubs),
         None => Ok(list_names(limit, &stubs)),
+    };
+    if skipped.is_empty() {
+        return result;
     }
+    let note = format!("(skipped unreadable stubs: {})", skipped.join("; "));
+    result
+        .map(|out| format!("{out}\n{note}"))
+        .map_err(|e| format!("{e} {note}"))
 }
 
-fn class_outline(
-    class: &str,
-    limit: Option<usize>,
-    stubs: &[(Stub, String)],
-) -> Result<String, String> {
+fn class_outline(class: &str, limit: Option<usize>, stubs: &[StubText]) -> Result<String, String> {
     let want_class = class.to_lowercase();
     let mut empty_fallback = None;
     for (stub, text) in stubs {
@@ -229,7 +246,7 @@ fn class_outline(
     empty_fallback.ok_or_else(|| format!("Class not found: {class}"))
 }
 
-fn list_names(limit: Option<usize>, stubs: &[(Stub, String)]) -> String {
+fn list_names(limit: Option<usize>, stubs: &[StubText]) -> String {
     let mut seen = HashSet::new();
     let mut classes = Vec::new();
     let mut sections = Vec::new();
@@ -298,7 +315,7 @@ fn search_lines(
     tokens: &[String],
     class_lower: Option<&str>,
     limit: Option<usize>,
-    stubs: &[(Stub, String)],
+    stubs: &[StubText],
 ) -> String {
     let mut def_hits: Vec<String> = Vec::new();
     let mut other_hits: Vec<String> = Vec::new();
@@ -824,6 +841,33 @@ class UIManager:
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&zip_dir);
+    }
+
+    #[test]
+    fn unreadable_stub_is_skipped_and_named() {
+        let dir = make_temp_stub_dir(SAMPLE_PYI, None);
+        let bad_zip = dir.join("ResolveMCP");
+        fs::write(&bad_zip, "not a zip").unwrap();
+        let search_bad =
+            |query, class, filter| search(query, class, filter, None, Some(&dir), Some(&bad_zip));
+        let why = format!("{}: Invalid ZIP archive: file too short", bad_zip.display());
+        let note = format!("(skipped unreadable stubs: fusion-api: {why}; ui: {why})");
+
+        let hits = search_bad("GetStart", None, None).unwrap();
+        assert!(hits.contains("def GetStart"), "{hits}");
+        assert!(hits.ends_with(&format!("\n{note}")), "{hits}");
+        for class in [None, Some("CDL")] {
+            let listed = search_bad("", class, None).unwrap();
+            assert!(listed.ends_with(&note), "{listed}");
+        }
+        let missing = search_bad("", Some("UIManager"), None).unwrap_err();
+        assert_eq!(missing, format!("Class not found: UIManager {note}"));
+        let only_bad = search_bad("x", None, Some(Stub::Ui)).unwrap_err();
+        assert_eq!(only_bad, format!("ui: {why}"));
+        let clean = search_bad("GetStart", None, Some(Stub::Resolve)).unwrap();
+        assert!(!clean.contains("skipped"), "{clean}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
