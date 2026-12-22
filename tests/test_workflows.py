@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
+from unittest.mock import patch
 
 from serval_harness import Serval
 
@@ -64,7 +66,7 @@ result = {
 
 def test_add_take_conform_and_finalize():
     with Serval() as s:
-        neg = s.op({"op": "add_take_conform", "mappings": [{"target": "V1:0", "newMediaName": "A004_LATE_RAW.MOV"}]})
+        neg = s.op({"op": "add_take_conform", "mappings": [{"target": "V1:0", "newMediaName": "A004_LATE_RAW.MOV"}]}, expect_ok=False)
         assert neg["failedCount"] == 1 and "negative" in neg["failed"][0]["error"].lower(), neg
 
         conform = {
@@ -90,7 +92,7 @@ def test_add_take_conform_and_finalize():
         still_after = c_res2["succeeded"][0]
         assert still_after["start"] == 86400 and still_after["end"] == 86800 and still_after.get("stillRangeRestored") is True
 
-        rt = s.op({"op": "add_take_conform", "mappings": [{"target": "V1:2", "newMediaName": "A001_RAW.MOV"}]})
+        rt = s.op({"op": "add_take_conform", "mappings": [{"target": "V1:2", "newMediaName": "A001_RAW.MOV"}]}, expect_ok=False)
         assert rt["failedCount"] == 1 and rt["savedLinkGroups"] == []
 
         fin = s.op({"op": "finalize_takes", "restoreLinkGroups": c_res1["savedLinkGroups"], "colorAfter": "Green"})
@@ -100,6 +102,70 @@ v10 = timeline.GetItemListInTrack('video', 1)[0]
 result = {'linked': [x.GetUniqueId() for x in v10.GetLinkedItems()], 'color': v10.GetClipColor(), 'tl': project.GetCurrentTimeline().GetName()}
 """)
         assert vl == {"linked": ["a1-0"], "color": "Green", "tl": "Main Cut"}, vl
+
+
+def _take_op(**mapping):
+    return {"op": "add_take_conform", "mappings": [{"target": "V1:0", **mapping}]}
+
+
+def test_add_take_conform_checks_frames_while_planning():
+    good = {"target": "V3:0", "newMediaName": "A003_50P_RAW.MOV"}
+    with Serval() as s:
+        for frames in ({"startFrame": "01:00:01:00"}, {"startFrame": 0, "endFrame": "48"}, {"startFrame": True}, {"endFrame": 144}):
+            for flags in (["--dry-run"], []):
+                bad = {"target": "V1:0", "newMediaName": "A001_RAW.MOV", **frames}
+                err = s.fails({"op": "add_take_conform", "mappings": [good, bad]}, "INVALID_PARAMS", *flags)
+                assert "Mapping #1" in err["error"], err
+        assert s.exec("result = timeline.GetItemListInTrack('video', 3)[0].GetTakesCount()") == 0
+
+
+def test_add_take_conform_warns_when_timecode_cannot_align():
+    with Serval() as s:
+        row = s.op(_take_op(newMediaName="A003_50P_RAW.MOV"), "--dry-run")["plan"][0]
+        assert row["startFrame"] is None and "no_tc_alignment" in row["warnings"][0], row
+        aligned = s.op(_take_op(newMediaName="A001_RAW.MOV"), "--dry-run")["plan"][0]
+        by_offset = s.op(_take_op(newMediaName="A003_50P_RAW.MOV", useLeftOffset=True), "--dry-run")["plan"][0]
+        assert aligned["warnings"] == by_offset["warnings"] == [] and by_offset["startFrame"] == 48, (aligned, by_offset)
+        assert "no_tc_alignment" in s.op(_take_op(newMediaName="A003_50P_RAW.MOV"))["succeeded"][0]["warnings"][0]
+
+
+def test_add_take_conform_relinks_and_keeps_results_when_add_take_fails():
+    state = "result = [i.GetUniqueId() for i in timeline.GetItemListInTrack('video', 1)[0].GetLinkedItems()]"
+    with Serval() as s:
+        for failure, error in (("return False", "AddTake returned False"), ("raise ValueError('bad extents')", "ValueError: bad extents")):
+            s.exec(f"def add(*a):\n    {failure}\ntimeline.GetItemListInTrack('video', 1)[0].AddTake = add")
+            res = s.op({"op": "add_take_conform", "mappings": [
+                {"target": "V1:0", "newMediaName": "A001_RAW.MOV"},
+                {"target": "V3:0", "newMediaName": "A003_50P_RAW.MOV"},
+            ], "skipIfMatched": False}, expect_ok=False)
+            assert res["succeededCount"] == 1 and res["failed"][0]["id"] == "v1-0" and error in res["failed"][0]["error"], res
+            assert s.exec(state) == ["a1-0"]
+
+
+def test_add_take_conform_leaves_transitions_alone():
+    with Serval() as s:
+        s.exec("timeline.GetItemListInTrack('video', 1)[1]._mpi = project._mpis['proxy']")
+        track = {"op": "add_take_conform", "mappings": [{"target": {"track": "V1"}, "newMediaName": "A001_RAW.MOV"}]}
+        assert [r["id"] for r in s.op(track, "--dry-run")["plan"]] == ["v1-0", "v1-1", "v1-2"]
+        s.exec("""
+clip = timeline.GetItemListInTrack('video', 1)[0]
+real = clip.AddTake
+def drops_transition(*a):
+    timeline._tracks['video'][1].pop(1)
+    return real(*a)
+clip.AddTake = drops_transition
+""")
+        res = s.op(_take_op(newMediaName="A001_RAW.MOV"))
+        assert res["transitionsBefore"] == {"V1": 1} and res["transitionsAfter"] == {} and res["transitionsDelta"] == {"V1": -1}, res
+
+
+def test_conform_audit_lists_close_frame_rates_and_untranslated_compounds():
+    with Serval() as s:
+        s.exec("project._mpis['raw']._props['FPS'] = '23.976'\nproject._mpis['compound']._props['Type'] = 'Verbundclip'")
+        audit = s.data("audit")
+        assert {"v2-frz", "v2-neg"} <= {r["id"] for r in audit["fpsMismatch"]}, audit["fpsMismatch"]
+        assert [r["id"] for r in audit["compounds"]] == ["v2-comp", "a1-comp"], audit["compounds"]
+        assert [r["id"] for r in audit["offline"]] == ["v1-0", "a1-0"], audit["offline"]
 
 
 def test_replace_clip_safe():
@@ -133,6 +199,91 @@ result = len(mpi.replace_calls)
 
         rl = s.op(rep)
         assert rl["replaced"] == 1 and rl["videoTrackDrifts"] == []
+
+
+def _fake_probe(s, infos):
+    s.exec(f"import wf_replace\nprobe_infos = {infos!r}\nwf_replace.ffprobe_info = lambda p, infos=probe_infos: infos.get(p)")
+
+
+def test_replace_clip_safe_dry_run_shows_what_live_blocks():
+    slow = {"width": 1920, "height": 1080, "fps": 23.976, "nbFrames": 240, "duration": 10.01}
+    with Serval() as s:
+        new_ok, new_bad = s.write("ok.mov", b"ok"), s.write("bad.mov", b"bad")
+        _fake_probe(s, {new_ok: {**slow, "fps": 24.0}, new_bad: slow})
+        rep = {"op": "replace_clip_safe", "replacements": [
+            {"mediaName": "A001_RAW.MOV", "newPath": new_ok},
+            {"mediaName": "A002_REV.mov", "newPath": new_bad},
+        ]}
+        dry = s.op(rep, "--dry-run", expect_ok=False)
+        assert dry["wouldReplace"] == 0 and dry["wouldBlock"] == 1 and [r.get("blocked") for r in dry["plan"]] == [None, True], dry
+        assert "fps_mismatch:24.0->23.976" in dry["plan"][1]["warnings"], dry
+        s.fails(rep, "REPLACE_MISMATCH_BLOCKED")
+        allowed = s.op({**rep, "allowMismatch": True}, "--dry-run")
+        assert allowed["wouldReplace"] == 2 and allowed["wouldBlock"] == 0, allowed
+
+
+def test_replace_clip_safe_warns_when_the_new_file_was_not_compared():
+    with Serval() as s:
+        new = s.write("A001_RAW_v2.braw", b"raw")
+        _fake_probe(s, {})
+        rep = {"op": "replace_clip_safe", "replacements": [{"mediaName": "A001_RAW.MOV", "newPath": new}]}
+        assert "new_media_not_probed" in s.op(rep, "--dry-run")["plan"][0]["warnings"]
+        assert "new_media_not_probed" not in s.op({**rep, "checkFfprobe": False}, "--dry-run")["plan"][0]["warnings"]
+        live = s.op(rep)
+        assert live["replaced"] == 1 and "new_media_not_probed" in live["results"][0]["warnings"], live
+
+
+def test_replace_clip_safe_reports_moved_clips_and_needs_no_timeline():
+    with Serval() as s:
+        new = s.write("new.mov", b"new")
+        rep = {"op": "replace_clip_safe", "checkFfprobe": False, "replacements": [{"mediaName": "A001_RAW.MOV", "newPath": new}]}
+        s.exec("""
+raw = project._mpis['raw']
+def shifts(path):
+    timeline.GetItemListInTrack('video', 2)[2]._left = 7
+    timeline._tracks['video'][3].clear()
+    return True
+raw.ReplaceClipPreserveSubClip = shifts
+""")
+        assert s.op(rep)["videoTrackDrifts"] == [
+            {"id": "v2-frz", "name": "Freeze_Clip.mov", "diffs": {"leftOffset": [0, 7]}},
+            {"id": "v3-50p", "kind": "missing_after"},
+        ]
+        s.exec("project._current = None")
+        assert s.op(rep, "--dry-run")["plan"][0]["currentTimelineUsage"] == 0
+        assert s.op(rep)["videoTrackDrifts"] == []
+
+
+def test_ffprobe_info_and_mismatches():
+    import media_probe
+
+    stream = {"width": 1920, "height": 1080, "avg_frame_rate": "24000/1001", "r_frame_rate": "90000/1", "nb_frames": "240"}
+    reply = {"streams": [stream], "format": {"duration": "10.01"}}
+    with tempfile.NamedTemporaryFile() as clip, patch.object(media_probe.shutil, "which", return_value="ffprobe"), \
+            patch.object(media_probe.subprocess, "run") as run:
+        run.return_value.returncode, run.return_value.stdout = 0, json.dumps(reply)
+        info = media_probe.ffprobe_info(clip.name)
+        assert info == {"width": 1920, "height": 1080, "fps": 23.976, "nbFrames": 240, "duration": 10.01}, info
+        run.return_value.stdout = '{"streams": []}'
+        assert media_probe.ffprobe_info(clip.name) is None
+
+    other = {**info, "fps": 24.0, "nbFrames": 239}
+    assert media_probe.probe_mismatches(info, other) == ["fps_mismatch:23.976->24.0", "frame_count_mismatch:240->239"]
+    assert media_probe.probe_mismatches({**info, "fps": 29.97}, {**info, "fps": 30.0}) == ["fps_mismatch:29.97->30.0"]
+    assert media_probe.probe_mismatches(info, {**info, "fps": 23.98, "nbFrames": None, "duration": 11.0}) == ["duration_mismatch:10.01s->11.0s"]
+
+
+def test_replace_clip_safe_rejects_a_path_shared_by_a_subclip():
+    with Serval() as s:
+        raw = s.path("A001_RAW.MOV")
+        s.exec(f"raw = project._mpis['raw']\nmp.GetRootFolder()._clips.append(type(raw)('mpi-sub-0099', 'A001_RAW subclip', {raw!r}))")
+        rep = {"op": "replace_clip_safe", "checkFfprobe": False, "replacements": [{"oldPath": raw, "newPath": s.path("A002_REV.mov")}]}
+        err = s.fails(rep, "AMBIGUOUS_TARGET", "--dry-run")
+        assert err["errorDetail"]["details"] == {"ids": ["mpi-raw-0002", "mpi-sub-0099"]}, err
+        rep["replacements"][0] = {"mediaId": "mpi-raw-0002", "newPath": s.path("A002_REV.mov")}
+        assert s.op(rep, "--dry-run")["plan"][0]["mediaId"] == "mpi-raw-0002"
+        rep["replacements"][0] = {"oldPath": s.path("A003_50P_RAW.MOV"), "newPath": s.path("A002_REV.mov")}
+        assert s.op(rep, "--dry-run")["plan"][0]["mediaId"] == "mpi-50p-r-0009"
 
 
 def test_batch_append_and_append_clips():
@@ -180,6 +331,204 @@ result = {'cur': project.GetCurrentTimeline().GetName(), 'secV1': len(sec.GetIte
             {"mediaName": "A001_RAW.MOV", "trackIndex": 1, "startFrame": 48, "endFrame": 96, "mediaType": 1},
         ]})
         assert ga["skippedCount"] == 1 and ga["appended"] == 2 and ga["items"][1]["start"] == ga["items"][0]["end"] == 87148
+
+
+def _append_op(*clips, **options):
+    return {"op": "batch_append", "clips": [{"trackIndex": 1, **c} for c in clips], **options}
+
+
+def test_batch_append_checks_only_the_tracks_a_clip_uses():
+    with Serval() as s:
+        s.exec("""
+kind = type(project._mpis['raw'])
+clips = mp.GetRootFolder()._clips
+clips.append(kind('mpi-snd', 'Score.wav', '/media/Score.wav', '音频'))
+clips[-1]._props.update({'Resolution': '', 'Video Codec': '', 'Audio Ch': '2'})
+clips.append(kind('mpi-mute', 'Silent.mov', '/media/Silent.mov', '视频'))
+clips[-1]._props.update({'Audio Codec': '', 'Audio Ch': '0'})
+clips.append(kind('mpi-old', 'Legacy.wav', '/media/Legacy.wav', 'Audio'))
+for key in ('Resolution', 'Video Codec', 'Audio Ch'):
+    del clips[-1]._props[key]
+""")
+        placed = {"startFrame": 0, "endFrame": 24}
+        for name, free_at, busy_at, track in (
+            ("Score.wav", 86600, 86400, "A1"),
+            ("Legacy.wav", 86600, 86400, "A1"),
+            ("Silent.mov", 86810, 86410, "V1"),
+        ):
+            row = s.op(_append_op({"mediaName": name, "recordFrame": free_at, **placed}), "--dry-run")
+            assert row["collisions"] == [] and row["plan"][0]["track"] == track, (name, row)
+            row = s.op(_append_op({"mediaName": name, "recordFrame": busy_at, **placed}), "--dry-run")
+            assert [c["track"] for c in row["collisions"]] == [track], (name, row)
+
+
+def test_batch_append_treats_a_still_without_range_as_unknown_length():
+    still = {"mediaName": "Title_v2.png", "trackIndex": 2}
+    with Serval() as s:
+        before_clip = _append_op({**still, "recordFrame": 86380})
+        dry = s.op(before_clip, "--dry-run")
+        assert dry["collisions"][0]["estimatedEnd"] is None and dry["plan"][0]["estimatedDuration"] is None, dry
+        err = s.fails(before_clip, "TRACK_COLLISION")
+        assert "startFrame" in err["errorDetail"]["fix"] and "endFrame" in err["errorDetail"]["fix"], err
+        assert s.op(_append_op({**still, "recordFrame": 86380, "startFrame": 0, "endFrame": 20}), "--dry-run")["collisions"] == []
+
+        followed = _append_op({**still, "recordFrame": 87000}, {**still, "recordFrame": 87100, "startFrame": 0, "endFrame": 24})
+        assert s.op(followed, "--dry-run")["collisions"][0]["conflictsWith"] == [87000, None]
+        s.fails(followed, "TRACK_COLLISION")
+
+        chained = _append_op(still, {"mediaName": "A001_RAW.MOV", "trackIndex": 2, "startFrame": 0, "endFrame": 24}, chainFromEnd=True)
+        dry = s.op(chained, "--dry-run")
+        assert dry["collisions"] == [] and [p["recordFrame"] for p in dry["plan"]] == [87000, None], dry
+        beside = {"mediaName": "A001_RAW.MOV", "trackIndex": 1, "startFrame": 0, "endFrame": 24}
+        mixed = _append_op({**still, "trackIndex": 1}, beside, {**beside, "mediaType": 2, "recordFrame": 87100}, chainFromEnd=True)
+        assert [c["track"] for c in s.op(mixed, "--dry-run")["collisions"]] == ["A1"]
+        live = s.op(chained)["items"]
+        assert live[1]["start"] == live[0]["end"], live
+        assert s.op(_append_op({**still, "recordFrame": 90000}))["appended"] == 1
+
+
+def test_batch_append_range_with_one_end():
+    raw = {"mediaName": "A001_RAW.MOV", "trackIndex": 3, "recordFrame": 86350, "mediaType": 1}
+    with Serval() as s:
+        dry = s.op(_append_op({**raw, "startFrame": 200}, {**raw, "endFrame": 30, "recordFrame": 88000}), "--dry-run")
+        assert dry["collisions"] == [] and [p["estimatedDuration"] for p in dry["plan"]] == [40, 30], dry
+        assert s.op(_append_op({**raw, "startFrame": 100}), "--dry-run")["collisions"][0]["estimatedEnd"] == 86490
+
+
+def test_batch_append_chain_moves_past_linked_audio():
+    clip = {"mediaName": "A001_RAW.MOV", "startFrame": 0, "endFrame": 48}
+    with Serval() as s:
+        chain = _append_op(clip, {**clip, "mediaType": 2}, {**clip, "endFrame": 12}, chainFromEnd=True)
+        dry = s.op(chain, "--dry-run")
+        assert dry["collisions"] == [] and [p["recordFrame"] for p in dry["plan"]] == [87000, 87048, 87096], dry
+        assert [i["start"] for i in s.op(chain)["items"]] == [87000, 87048, 87096]
+    with Serval() as s:
+        chain = _append_op({**clip, "mediaType": 2, "recordFrame": 86600}, clip, chainFromEnd=True)
+        assert [p["recordFrame"] for p in s.op(chain, "--dry-run")["plan"]] == [86600, 87000]
+        assert [i["start"] for i in s.op(chain)["items"]] == [86600, 87000]
+
+
+def test_batch_append_fails_when_resolve_places_fewer_clips():
+    clip = {"mediaName": "A001_RAW.MOV", "startFrame": 0, "endFrame": 24, "mediaType": 1}
+    clips = [{**clip, "recordFrame": f} for f in (90000, 90100, 90200)]
+    with Serval() as s:
+        s.exec("mp.real_append = mp.AppendToTimeline")
+        for refused, options in (("[]", {"chunkSize": 1}), ("[None]", {"chunkSize": 1}), ("[]", {"chainFromEnd": True})):
+            s.exec(f"mp.AppendToTimeline = lambda infos: mp.real_append(infos) if infos[0]['recordFrame'] == 90000 else {refused}")
+            res = s.do([_append_op(*clips, checkCollisions=False, **options), {"op": "save_project"}])["data"]
+            assert res["executed"] == 1 and res["results"][0]["errorDetail"]["code"] == "WORKFLOW_ERROR", res
+            details = res["results"][0]["errorDetail"]["details"]
+            assert details["requested"] == 3 and [i["start"] for i in details["items"]] == [90000], details
+        assert s.op(_append_op({**clip, "recordFrame": 86400}, skipExistingStarts=True))["appended"] == 0
+
+
+def test_batch_move_clips_splits_large_moves_and_reads_back():
+    with Serval() as s:
+        ids = s.exec("""
+kind = type(project._mpis['raw'])
+extra = [kind(f'bulk-{i:03d}', f'bulk {i}', f'/media/bulk{i}.mov') for i in range(130)]
+mp.GetRootFolder()._clips.extend(extra)
+result = [c.GetUniqueId() for c in extra]
+""")
+        move = {"op": "batch_move_clips", "chunkSize": 500, "moves": [{"clipIds": ids, "targetFolder": "Master/Bulk"}]}
+        assert s.op(move, "--dry-run")["moves"][0]["chunks"] == 3
+        moved = s.op(move)
+        assert moved["ok"] is True and moved["moves"][0]["verifiedLanded"] == 130, moved
+
+        s.exec("mp.MoveClips = lambda clips, folder: True")
+        lost = s.op({"op": "batch_move_clips", "moves": [{"clipIds": ids[:2], "targetFolder": "Master/Other"}]}, expect_ok=False)
+        assert lost["moves"][0]["missingIds"] == ids[:2] and lost["moves"][0]["verified"] is False, lost
+
+
+def test_batch_move_clips_reports_a_lost_connection():
+    with Serval() as s:
+        s.exec("""
+root = mp.GetRootFolder()
+root.walks = 0
+def subfolders():
+    root.walks += 1
+    if root.walks % 2 == 0:
+        raise RuntimeError('remote handle gone')
+    return []
+root.GetSubFolderList = subfolders
+""")
+        for create in (True, False):
+            s.do_err("CONNECTION_LOST", [
+                {"op": "batch_move_clips", "moves": [{"clipNames": ["A001_RAW.MOV"], "targetFolder": "Master/X", "createFolder": create}]},
+            ])
+
+
+def test_decompose_compound_counts_linked_parts_once():
+    both = {"op": "decompose_compound", "target": {"ids": ["v2-comp", "a1-comp"]}}
+    with Serval() as s:
+        linked = {**both, "decomposeLinked": True}
+        dry = s.op(linked, "--dry-run")
+        assert dry["wouldDecompose"] == 1 and dry["targets"] == [{"id": "v2-comp", "name": "Compound_01"}], dry
+        assert s.op(both, "--dry-run")["wouldDecompose"] == 2
+        assert s.op(linked)["decomposed"] == 1
+
+
+def test_workflow_ops_stop_the_batch_when_resolve_refuses():
+    with Serval() as s:
+        s.exec("""
+clip, comp = timeline.GetItemListInTrack('video', 1)[0], timeline.GetItemListInTrack('video', 2)[1]
+clip._takes = [(None, 0, 1)]
+clip.AddTake = clip.FinalizeTake = lambda *a: False
+comp.DecomposeInPlace = lambda linked: False
+raw = project._mpis['raw']
+raw.SetClipProperty = lambda k, v: False
+raw.ReplaceClipPreserveSubClip = lambda path: False
+mp.MoveClips = lambda clips, folder: False
+""")
+        for spec in (
+            _take_op(newMediaName="A001_RAW.MOV"),
+            {"op": "finalize_takes"},
+            {"op": "decompose_compound", "target": "V2:1"},
+            {"op": "set_color_space_batch", "items": [{"mediaName": "A001_RAW.MOV", "value": "Rec.709 Gamma 2.4"}]},
+            {"op": "replace_clip_safe", "checkFfprobe": False, "replacements": [{"mediaName": "A001_RAW.MOV", "newPath": s.path("A002_REV.mov")}]},
+            {"op": "batch_move_clips", "moves": [{"clipNames": ["A001_RAW.MOV"], "targetFolder": "Master/X"}]},
+        ):
+            res = s.do([spec, {"op": "save_project"}])["data"]
+            assert res["executed"] == 1 and res["results"][0]["result"]["ok"] is False, res
+        assert s.op(_take_op(newMediaName="nope.mov"), "--dry-run", expect_ok=False)["failedCount"] == 1
+
+
+def test_finalize_takes_reports_link_groups_it_could_not_restore():
+    with Serval() as s:
+        s.op(_take_op(newMediaName="A001_RAW.MOV"))
+        fin = s.op({"op": "finalize_takes", "restoreLinkGroups": [["v1-0", "a1-0"], ["v1-0", "gone"]]}, expect_ok=False)
+        assert fin["finalized"] == 1 and fin["restoredLinkGroups"] == 1 and fin["failedCount"] == 1, fin
+        assert fin["failed"][0]["linkGroup"] == ["v1-0", "gone"] and fin["failed"][0]["error"], fin
+
+
+def test_workflow_flags_must_be_booleans():
+    with Serval() as s:
+        append = _append_op({"mediaName": "A001_RAW.MOV", "recordFrame": 90000})
+        take = _take_op(newMediaName="A001_RAW.MOV")
+        decompose = {"op": "decompose_compound", "target": "V2:1"}
+        render = {"op": "batch_render_ranges", "targetDir": s.path("r")}
+        swap = {"mediaName": "A001_RAW.MOV", "newPath": s.path("A002_REV.mov")}
+        replace = {"op": "replace_clip_safe", "replacements": [swap]}
+
+        def specs(val):
+            for op, keys in (
+                (append, ("checkCollisions", "chainFromEnd", "skipExistingStarts")),
+                (take, ("skipIfMatched", "unlinkAudio", "selectNewTake", "allowTailFallback", "restoreStillRange")),
+                (decompose, ("decomposeLinked",)),
+                (render, ("startRender", "renderAtSourceResolution", "disableSizingAndBlanking")),
+                (replace, ("checkFfprobe", "allowMismatch")),
+            ):
+                yield from ({**op, key: val} for key in keys)
+            yield _take_op(newMediaName="A001_RAW.MOV", useLeftOffset=val)
+            yield {**replace, "replacements": [{**swap, "preserveSubClip": val}]}
+            yield {"op": "batch_move_clips", "moves": [{"clipNames": ["A001_RAW.MOV"], "targetFolder": "Master/X", "createFolder": val}]}
+
+        for bad in ("false", 1):
+            for flags in (["--dry-run"], []):
+                res = s.do(list(specs(bad)), "--continue-on-error", *flags)["data"]["results"]
+                assert [r.get("errorDetail", {}).get("code") for r in res] == ["INVALID_PARAMS"] * 17, res
+        res = s.do(list(specs(None)), "--dry-run")["data"]
+        assert res["executed"] == 17 and res["failed"] == 0, res
 
 
 def test_bins_render_and_timeline_roundtrip():
@@ -273,6 +622,78 @@ def test_batch_render_ranges_restores_current_timeline():
         assert chk == {"cur": "Main Cut", "jobs": ["Secondary Cut", "Secondary Cut"], "start": ["Main Cut"]}, chk
 
 
+_RENDER_CALLS = "result = {'jobs': len(project.render_jobs), 'starts': project.start_render_calls}"
+
+
+def test_batch_render_ranges_checks_the_export_before_queueing():
+    with Serval() as s:
+        for export, code in (
+            ({"format": "otio"}, "INVALID_PARAMS"),
+            ({}, "INVALID_PARAMS"),
+            ({"path": s.path("x.otio"), "format": "bogus"}, "INVALID_PARAMS"),
+            ({"path": s.path("x.otio"), "timeline": "Nope"}, "TIMELINE_NOT_FOUND"),
+        ):
+            s.fails({"op": "batch_render_ranges", "targetDir": s.path("r"), "startRender": True, "exportTimeline": export}, code)
+        assert s.exec(_RENDER_CALLS) == {"jobs": 0, "starts": 0}
+
+
+def test_batch_render_ranges_fails_but_keeps_job_ids_after_queueing():
+    with Serval() as s:
+        render = {"op": "batch_render_ranges", "targetDir": s.path("r"), "startRender": True, "exportTimeline": {"path": s.path("x.otio")}}
+        assert s.op(render)["ok"] is True
+        s.exec("timeline.Export = lambda *a: False")
+        refused = s.op(render, expect_ok=False)
+        s.exec("def boom(*a):\n    raise OSError('disk full')\ntimeline.Export = boom")
+        raised = s.op(render, expect_ok=False)
+        assert raised["exportTimeline"] == {"ok": False, "error": "OSError: disk full"}, raised
+        s.exec("del timeline.Export\nproject.StartRendering = lambda ids: False")
+        res = s.do([render, {"op": "save_project"}])["data"]
+        assert res["executed"] == 1 and res["results"][0]["result"]["started"] is False, res
+        for idx, out in enumerate((refused, raised, res["results"][0]["result"]), 2):
+            assert out["queuedJobIds"] == [f"job-00{idx}"] and "already in the render queue" in out["note"], out
+
+
+def test_batch_render_ranges_reads_marks_from_settings():
+    marks = {"MarkIn": 86410, "MarkOut": 86420}
+    with Serval() as s:
+        def jobs(*jobs, **options):
+            return s.op({"op": "batch_render_ranges", "targetDir": s.tmp, "jobs": list(jobs), **options}, "--dry-run")["jobs"]
+
+        assert jobs({}, settings=marks)[0] == {"TargetDir": s.tmp, **marks, "SelectAllFrames": False}
+        assert jobs({"settings": marks})[0]["SelectAllFrames"] is False
+        assert jobs({"settings": {**marks, "SelectAllFrames": True}})[0]["SelectAllFrames"] is True
+        assert jobs({})[0] == {"TargetDir": s.tmp, "SelectAllFrames": True}
+        for bad in ({"MarkIn": 20, "MarkOut": 10}, {"MarkIn": -1}):
+            s.fails({"op": "batch_render_ranges", "targetDir": s.tmp, "settings": bad}, "INVALID_PARAMS", "--dry-run")
+
+
+def test_batch_render_ranges_jobs_do_not_inherit_settings():
+    first = {"name": "EP01", "markIn": 86400, "markOut": 86500}
+    with Serval() as s:
+        render = {"op": "batch_render_ranges", "targetDir": s.path("r"), "renderMode": 0}
+        queued = "result = [(j['mode'], j['settings']) for j in project.GetRenderJobList()]"
+
+        s.op({**render, "jobs": [first, {"name": "EP02", "markIn": 86600}, {"name": "EP03", "markOut": 86410}, {"name": "EP04"}]})
+        got = [(j["CustomName"], j["SelectAllFrames"], j["MarkIn"], j["MarkOut"]) for _, j in s.exec(queued)]
+        assert got[:3] == [("EP01", False, 86400, 86500), ("EP02", False, 86600, 86999), ("EP03", False, 86400, 86410)], got
+        assert got[3][:2] == ("EP04", True), got
+
+        for jobs, key in (
+            ([first, {"markIn": 86600}], "CustomName"),
+            ([{**first, "settings": {"ExportAudio": False}}, {"name": "EP02"}], "ExportAudio"),
+            ([first, {"name": "EP02", "settings": {"SelectAllFrames": False}}], "MarkIn"),
+        ):
+            err = s.fails({**render, "jobs": jobs}, "INVALID_PARAMS", "--dry-run")
+            assert "job #1" in err["error"] and key in err["error"], err
+
+        s.exec("project.render_jobs.clear()")
+        s.op({**render, "preset": "Master", "jobs": [{**first, "settings": {"ExportAudio": False}}, {"markIn": 86600}, {"markIn": 86700}]})
+        assert s.exec("result = project.loaded_presets") == ["Master", "Master"]
+        jobs = s.exec(queued)
+        assert [mode for mode, _ in jobs] == [0, 0, 0] and jobs[0][1]["ExportAudio"] is False, jobs
+        assert "CustomName" not in jobs[1][1] and "ExportAudio" not in jobs[1][1] and jobs[2][1]["MarkIn"] == 86700, jobs
+
+
 def _assert_report_types(res, *, failed, skipped):
     for key, count in (("failed", failed), ("skipped", skipped)):
         if count is None:
@@ -290,8 +711,8 @@ def test_workflow_failed_skipped_types():
             {"target": "V1:0", "newMediaName": "A004_LATE_RAW.MOV"},
             {"target": "V2:0", "newMediaName": "Title_Old.png"},
         ]}
-        _assert_report_types(s.op(conform, "--dry-run"), failed=1, skipped=1)
-        _assert_report_types(s.op(conform), failed=2, skipped=1)
+        _assert_report_types(s.op(conform, "--dry-run", expect_ok=False), failed=1, skipped=1)
+        _assert_report_types(s.op(conform, expect_ok=False), failed=2, skipped=1)
 
         append = {"op": "batch_append", "skipExistingStarts": True, "checkCollisions": False, "clips": [
             {"mediaName": "A001_RAW.MOV", "trackIndex": 1, "recordFrame": 86400, "startFrame": 0, "endFrame": 48, "mediaType": 1},
@@ -302,12 +723,12 @@ def test_workflow_failed_skipped_types():
 
         new_rev = s.write("A002_REV_NEW.mov", b"new")
         s.exec("mpi = [c for c in mp.GetRootFolder().GetClipList() if c.GetName() == 'A002_REV.mov'][0]\nmpi.ReplaceClipPreserveSubClip = lambda p: False")
-        rep = s.op({"op": "replace_clip_safe", "checkFfprobe": False, "replacements": [{"mediaName": "A002_REV.mov", "newPath": new_rev}]})
+        rep = s.op({"op": "replace_clip_safe", "checkFfprobe": False, "replacements": [{"mediaName": "A002_REV.mov", "newPath": new_rev}]}, expect_ok=False)
         _assert_report_types(rep, failed=1, skipped=None)
         assert rep["failed"][0]["mediaId"] == "mpi-rev-0003" and rep["replaced"] == 0, rep
 
         s.exec("comp = [i for i in timeline.GetItemListInTrack('video', 2) if i.GetUniqueId() == 'v2-comp'][0]\ncomp.DecomposeInPlace = lambda linked=False: False")
-        dec = s.op({"op": "decompose_compound", "target": {"ids": ["v2-comp"]}})
+        dec = s.op({"op": "decompose_compound", "target": {"ids": ["v2-comp"]}}, expect_ok=False)
         _assert_report_types(dec, failed=1, skipped=None)
         assert dec["failed"][0]["id"] == "v2-comp" and dec["decomposed"] == 0, dec
 
@@ -358,7 +779,7 @@ def test_color_space_doctor_page_guard_and_audit_log():
                 {"mediaId": "mpi-raw-", "value": "DJI D-Gamut/D-Log"},
                 {"mediaId": "mpi-rev-", "value": "DJI D-Gamut/DJI D-Log"},
             ],
-        })
+        }, expect_ok=False)
         assert cs["updated"] == 1 and cs["mismatches"] == 1
 
         doc = s.data("doctor")
@@ -422,9 +843,9 @@ type(mp.GetRootFolder().GetClipList()[0]).GetClipProperty = whole_only
         data = s.data("inspect", "--rich", "--media", "--all-clips")
         assert data["timeline"]["fps"] == 24.0, data["timeline"]["fps"]
         v10 = data["timeline"]["clips"][0]
-        assert v10["mpiType"] == "Video" and v10["opacity"] == 100.0, v10
+        assert v10["mpiType"] == "Video + Audio" and v10["opacity"] == 100.0, v10
         raw = next(c for c in data["mediaPool"][0]["clips"] if c["name"] == "A001_RAW.MOV")
-        assert raw == {"name": "A001_RAW.MOV", "id": "mpi-raw-0002", "type": "Video", "duration": "00:00:10:00", "fps": "24"}, raw
+        assert raw == {"name": "A001_RAW.MOV", "id": "mpi-raw-0002", "type": "Video + Audio", "duration": "00:00:10:00", "fps": "24"}, raw
         assert s.data("audit")["summary"]["offline"] == 2
 
 

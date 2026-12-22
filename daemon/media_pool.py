@@ -138,11 +138,23 @@ def append_info(mpi: Any, entry: Dict[str, Any]) -> Dict[str, Any]:
     return info
 
 
+def _only_match(matches: List[Any], selector: str) -> Any:
+    if not matches:
+        raise ServalError(f"MediaPoolItem not found by {selector}", code="TARGET_NOT_FOUND")
+    if len(matches) > 1:
+        raise ServalError(
+            f"Ambiguous MediaPoolItem {selector} ({len(matches)} matches); use mediaId",
+            code="AMBIGUOUS_TARGET",
+            details={"ids": [safe(c.GetUniqueId) for c in matches[:20]]},
+        )
+    return matches[0]
+
+
 class MediaPoolIndex:
     def __init__(self, mp: Any) -> None:
         self.by_id: Dict[str, Any] = {}
         self.by_name: Dict[str, List[Any]] = {}
-        self.by_path: Dict[str, Any] = {}
+        self.by_path: Dict[str, List[Any]] = {}
         for clip in iter_clips(live(mp.GetRootFolder, "MediaPool.GetRootFolder")):
             uid = safe(clip.GetUniqueId)
             name = safe(clip.GetName)
@@ -152,8 +164,8 @@ class MediaPoolIndex:
             if name:
                 self.by_name.setdefault(str(name), []).append(clip)
             if isinstance(fpath, str) and fpath:
-                self.by_path[os.path.realpath(fpath)] = clip
-                self.by_path[fpath] = clip
+                for key in {fpath, os.path.realpath(fpath)}:
+                    self.by_path.setdefault(key, []).append(clip)
 
     def find(
         self,
@@ -173,22 +185,10 @@ class MediaPoolIndex:
                     raise ServalError(f"Ambiguous mediaId prefix {media_id!r} ({len(pref)} matches)", code="AMBIGUOUS_TARGET")
             raise ServalError(f"MediaPoolItem not found by id={media_id!r}", code="TARGET_NOT_FOUND")
         if media_path:
-            abs_p = abs_path(media_path)
-            real_p = os.path.realpath(abs_p)
-            for key in (media_path, abs_p, real_p):
-                if key in self.by_path:
-                    return self.by_path[key]
-            raise ServalError(f"MediaPoolItem not found by path={media_path!r}", code="TARGET_NOT_FOUND")
+            matches = self.by_path.get(os.path.realpath(abs_path(media_path))) or self.by_path.get(media_path, [])
+            return _only_match(matches, f"path={media_path!r}")
         if media_name:
-            matches = self.by_name.get(media_name, [])
-            if len(matches) == 1:
-                return matches[0]
-            if len(matches) > 1:
-                raise ServalError(
-                    f"Ambiguous MediaPoolItem name={media_name!r} ({len(matches)} matches); use mediaId or mediaPath",
-                    code="AMBIGUOUS_TARGET",
-                )
-            raise ServalError(f"MediaPoolItem not found by name={media_name!r}", code="TARGET_NOT_FOUND")
+            return _only_match(self.by_name.get(media_name, []), f"name={media_name!r}")
         raise ServalError("Specify mediaId, mediaPath, or mediaName", code="INVALID_PARAMS")
 
     def find_entry(self, entry: Any) -> Any:

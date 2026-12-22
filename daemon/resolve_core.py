@@ -155,6 +155,10 @@ def require(
     return val
 
 
+def flag(spec: Dict[str, Any], key: str, default: bool) -> bool:
+    return default if spec.get(key) is None else require(spec, key, bool)
+
+
 def abs_path(raw: Any) -> str:
     return os.path.abspath(os.path.expanduser(str(raw)))
 
