@@ -18,7 +18,7 @@ import wf_conform
 import wf_media
 import wf_render
 import wf_replace
-from exec_sandbox import cmd_exec
+from exec_sandbox import cmd_exec, exec_timeout
 from resolve_core import ServalError, abs_path, get_project, get_timeline, page_guard, require, require_list, resolve_target_items, safe
 
 
@@ -493,6 +493,6 @@ OPS: Dict[str, Op] = {
         preview_context=_TIMELINE_CONTEXT,
         numeric={"max_dim": int, "quality": int},
     ),
-    "exec": _standard(cmd_exec, required=(("code", _TEXT),), numeric={"timeout": float}),
+    "exec": _standard(cmd_exec, required=(("code", _TEXT),), check=lambda _op, spec: exec_timeout(spec)),
 }
 KNOWN_OPS = tuple(OPS)

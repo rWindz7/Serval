@@ -143,6 +143,9 @@ class Serval:
     def pid(self):
         return self.data("daemon", "status")["pid"]
 
-    def audited_batches(self):
+    def audited(self, cmd):
         with open(self.env["SERVAL_AUDIT_LOG"], encoding="utf-8") as fh:
-            return [e for e in map(json.loads, filter(str.strip, fh)) if e["cmd"] == "do"]
+            return [e for e in map(json.loads, filter(str.strip, fh)) if e["cmd"] == cmd]
+
+    def audited_batches(self):
+        return self.audited("do")

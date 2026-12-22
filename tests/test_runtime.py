@@ -221,6 +221,51 @@ def test_exec_base_exceptions_and_streams():
         assert crashed["details"]["crashLog"] == os.path.join(s.path("resolve-logs"), "ResolveDebug.txt"), crashed
 
 
+def test_exec_captures_output_from_threads_and_before_a_timeout():
+    with Serval() as s:
+        out = s.data("exec", "--code", "import threading\nt = threading.Thread(target=print, args=('from thread',))\nt.start()\nt.join()\nprint('main')")
+        assert out["output"] == "from thread\nmain\n", out
+
+        noisy = "import sys, time\nprint('x' * 70000)\nprint('step 1 done')\nprint('careful', file=sys.stderr)\ntime.sleep(3)"
+        details = s.err("TIMEOUT", "exec", "--timeout", "1", "--code", noisy)["errorDetail"]["details"]
+        assert details["output"].endswith("x\nstep 1 done\n") and len(details["output"]) == 65536, details["output"][-40:]
+        assert details["stderr"] == "careful\n", details
+
+        details = s.do_err("TIMEOUT", [{"op": "exec", "code": "print('in do', flush=True)\nimport time\ntime.sleep(3)", "timeout": 0.5}])["errorDetail"]["details"]
+        assert details["output"] == "in do\n" and details["failedOpIndex"] == 0, details
+
+
+def test_exec_timeout_works_while_resolve_hangs():
+    hang = "import time\ndef hang(self):\n    time.sleep(6)\n    return 'late'\ntype(timeline).GetName = type(project).GetName = hang\ntimeline.GetName()"
+    with Serval() as s:
+        res, ms = s.timed("exec", "--timeout", "1", "--code", hang)
+        assert res["errorDetail"]["code"] == "TIMEOUT" and ms < 4000, (ms, res)
+        last = s.audited("exec")[-1]
+        assert last["timedOut"] is True and (last["project"], last["timeline"]) == ("Conform_Test_Project", "Main Cut"), last
+        assert s.exec("result = timeline.GetName()") == "Main Cut"
+
+
+def test_exec_timeout_range():
+    with Serval(SERVAL_AUDIT_LOG="off") as s:
+        for bad in ("0", "301"):
+            assert "0.5 to 300" in s.err("INVALID_PARAMS", "exec", "--timeout", bad, "--code", "result = 1")["error"]
+        for bad in (0.4, 900, "30", True, [30]):
+            for flags in ((), ("--dry-run",)):
+                assert "0.5 to 300" in s.fails({"op": "exec", "code": "result = 1", "timeout": bad}, "INVALID_PARAMS", *flags)["error"]
+        for good in (0.5, 300, None):
+            assert s.op({"op": "exec", "code": "result = 1", "timeout": good}) == {"result": 1}
+
+
+def test_exec_results_nested_too_deeply_fall_back_to_repr():
+    nest = "v = 1\nfor _ in range(%d):\n    v = [v]\nresult = v"
+    with Serval(SERVAL_AUDIT_LOG="off") as s:
+        assert s.exec(nest % 90) == json.loads("[" * 90 + "1" + "]" * 90)
+        assert s.exec(nest % 130) == "[" * 130 + "1" + "]" * 130
+        assert s.op({"op": "exec", "code": nest % 130}) == {"result": "[" * 130 + "1" + "]" * 130}
+        assert s.exec(nest % 200000) == "<unprintable list>"
+        assert s.exec("result = {(1, 2): 3}") == "{(1, 2): 3}"
+
+
 def test_snapshot_and_audit_integrity():
     with Serval() as s:
         res = s.do([

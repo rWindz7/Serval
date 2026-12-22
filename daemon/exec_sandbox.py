@@ -1,47 +1,16 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
-import sys
-import threading
 import time
 import traceback
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional
 
 from resolve_core import ServalError, StaleHandleError, expose_ordered_dict_to_bridge, get_project_manager, safe, stopped_answering
 from audit_log import append_audit_log
 from timed_call import call_with_timeout
-
-
-class _ThreadLocalStream:
-    def __init__(self, fallback: Any) -> None:
-        self._fallback = fallback
-        self._local = threading.local()
-
-    def set_target(self, target: Any) -> Any:
-        prev = getattr(self._local, "target", None)
-        self._local.target = target
-        return prev
-
-    def _get(self) -> Any:
-        t = getattr(self._local, "target", None)
-        return t if t is not None else self._fallback
-
-    def write(self, s: str) -> int:
-        return self._get().write(s)
-
-    def writelines(self, lines: Any) -> None:
-        self._get().writelines(lines)
-
-    def flush(self) -> None:
-        self._get().flush()
-
-    def close(self) -> None:
-        pass
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._get(), name)
 
 
 _NONE_CALL = "'NoneType' object is not callable"
@@ -50,34 +19,64 @@ _NONE_CALL_FIX = (
     "or does not exist on that object. Check the name and owner class with `serval api <Name>`."
 )
 
-_STREAM_INSTALL_LOCK = threading.Lock()
-_STDOUT_PROXY: Optional[_ThreadLocalStream] = None
-_STDERR_PROXY: Optional[_ThreadLocalStream] = None
+_MIN_TIMEOUT = 0.5
+_MAX_TIMEOUT = 300.0
+_DEFAULT_TIMEOUT = 30.0
+_PARTIAL_OUTPUT_CHARS = 65536
+# The CLI rejects replies nested deeper than 128 levels, and a `do` reply wraps a result in up to 7.
+_MAX_RESULT_DEPTH = 100
 
 
-def _ensure_thread_local_streams() -> Tuple[_ThreadLocalStream, _ThreadLocalStream]:
-    global _STDOUT_PROXY, _STDERR_PROXY
-    with _STREAM_INSTALL_LOCK:
-        if _STDOUT_PROXY is None or sys.stdout is not _STDOUT_PROXY:
-            _STDOUT_PROXY = _ThreadLocalStream(sys.stdout)
-            sys.stdout = _STDOUT_PROXY
-        if _STDERR_PROXY is None or sys.stderr is not _STDERR_PROXY:
-            _STDERR_PROXY = _ThreadLocalStream(sys.stderr)
-            sys.stderr = _STDERR_PROXY
-        return _STDOUT_PROXY, _STDERR_PROXY
+class _Capture(io.StringIO):
+    def close(self) -> None:
+        pass
+
+
+def exec_timeout(spec: Dict[str, Any]) -> float:
+    timeout = spec.get("timeout")
+    if timeout is None:
+        return _DEFAULT_TIMEOUT
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not _MIN_TIMEOUT <= timeout <= _MAX_TIMEOUT:
+        raise ServalError(
+            f"exec 'timeout' must be a number of seconds from {_MIN_TIMEOUT:g} to {_MAX_TIMEOUT:g}, got {timeout!r}",
+            code="INVALID_PARAMS",
+        )
+    return timeout
+
+
+def _fits_reply_depth(val: Any) -> bool:
+    level = [val]
+    for _ in range(_MAX_RESULT_DEPTH):
+        nested = [v.values() if isinstance(v, dict) else v for v in level if isinstance(v, (dict, list, tuple))]
+        if not nested:
+            return True
+        level = [child for children in nested for child in children]
+    return False
+
+
+def _json_result(val: Any) -> Any:
+    try:
+        json.dumps(val, allow_nan=False)
+        if _fits_reply_depth(val):
+            return val
+    except (TypeError, ValueError, RecursionError):
+        pass
+    return safe(lambda: repr(val), f"<unprintable {type(val).__name__}>")
 
 
 def cmd_exec(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     code = args.get("code", "")
     if not isinstance(code, str) or not code.strip():
         raise ServalError("Missing required 'code' string", code="INVALID_PARAMS")
-    timeout = min(max(float(args.get("timeout", 30.0)), 0.5), 300.0)
+    timeout = exec_timeout(args)
 
     expose_ordered_dict_to_bridge()
     pm = get_project_manager(resolve)
     proj = safe(pm.GetCurrentProject)
     tl = safe(proj.GetCurrentTimeline) if proj else None
     mp = safe(proj.GetMediaPool) if proj else None
+    proj_name = safe(proj.GetName) if proj else None
+    tl_name = safe(tl.GetName) if tl else None
 
     namespace: Dict[str, Any] = {
         "resolve": resolve,
@@ -88,16 +87,13 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         "fusion": safe(resolve.Fusion),
     }
 
-    stdout_proxy, stderr_proxy = _ensure_thread_local_streams()
-    stdout_buf = io.StringIO()
-    stderr_buf = io.StringIO()
+    stdout_buf = _Capture()
+    stderr_buf = _Capture()
     t0 = time.perf_counter()
-    code_bytes = code.encode("utf-8")
+    code_bytes = code.encode("utf-8", "replace")
     code_hash = hashlib.sha256(code_bytes).hexdigest()[:16]
 
     def _run() -> Optional[str]:
-        prev_out = stdout_proxy.set_target(stdout_buf)
-        prev_err = stderr_proxy.set_target(stderr_buf)
         try:
             exec(compile(code, "<serval>", "exec"), namespace)
         except BaseException as exc:
@@ -105,20 +101,18 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
             while tb and tb.tb_frame.f_code.co_filename != "<serval>":
                 tb = tb.tb_next
             return "".join(traceback.format_exception(type(exc), exc, tb))
-        finally:
-            stdout_proxy.set_target(prev_out)
-            stderr_proxy.set_target(prev_err)
         return None
 
-    script = call_with_timeout(_run, timeout)
+    with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+        script = call_with_timeout(_run, timeout)
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
 
     def audit(ok: bool, timed_out: bool) -> Optional[str]:
         return append_audit_log({
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "cmd": "exec",
-            "project": safe(proj.GetName) if proj else None,
-            "timeline": safe(tl.GetName) if tl else None,
+            "project": proj_name,
+            "timeline": tl_name,
             "codeHash": code_hash,
             "codeBytes": len(code_bytes),
             "ok": ok,
@@ -126,21 +120,23 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
             "ms": elapsed_ms,
         })
 
+    captured = {k: v for k, v in (("output", stdout_buf.getvalue()), ("stderr", stderr_buf.getvalue())) if v}
     if not script.done():
+        details = {k: v[-_PARTIAL_OUTPUT_CHARS:] for k, v in captured.items()}
         audit_error = audit(False, True)
+        if audit_error:
+            details["auditError"] = audit_error
         raise ServalError(
             f"Script timed out after {timeout:.1f}s (daemon will recycle on next call)",
             code="TIMEOUT",
             fix="Write state is unknown: run `serval inspect` to verify timeline state before retrying; the daemon recycles automatically on the next call.",
-            details={"auditError": audit_error} if audit_error else None,
+            details=details or None,
         )
 
-    output = stdout_buf.getvalue()
-    err_output = stderr_buf.getvalue()
     error = script.result()
     if error is not None:
         audit_error = audit(False, False)
-        parts = [p for p in (output, err_output, error) if p]
+        parts = [*captured.values(), error]
         if stopped_answering(resolve):
             raise StaleHandleError(
                 "DaVinci Resolve stopped answering during the script, so this error may come from a crash, "
@@ -155,18 +151,10 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
             details={"auditError": audit_error} if audit_error else None,
         )
 
-    payload: Dict[str, Any] = {}
-    if output:
-        payload["output"] = output
-    if err_output:
-        payload["stderr"] = err_output
+    payload: Dict[str, Any] = dict(captured)
     val = namespace.get("result")
     if val is not None:
-        try:
-            json.dumps(val, allow_nan=False)
-            payload["result"] = val
-        except (TypeError, ValueError):
-            payload["result"] = repr(val)
+        payload["result"] = _json_result(val)
 
     audit_error = audit(True, False)
     if audit_error:
