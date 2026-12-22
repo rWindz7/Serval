@@ -407,9 +407,13 @@ fn cmd_daemon(args: &[String]) -> Result<Output, CliError> {
         "restart" => restart_daemon(),
         "log" => {
             let lp = log_path();
-            let content = fs::read_to_string(&lp)
-                .unwrap_or_else(|_| format!("(no log yet at {})\n", lp.display()));
-            Ok(Output::Text(content))
+            match fs::read(&lp) {
+                Ok(bytes) => Ok(Output::Text(String::from_utf8_lossy(&bytes).into_owned())),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    Ok(Output::Text(format!("(no log yet at {})\n", lp.display())))
+                }
+                Err(e) => Err(format!("Cannot read {}: {e}", lp.display()).into()),
+            }
         }
         other => Err(
             format!("Unknown daemon action: {other} (use status|start|stop|restart|log)").into(),

@@ -141,9 +141,11 @@ fn create_parent_dir(path: &Path) {
 
 pub fn find_daemon_script() -> Result<PathBuf, String> {
     if let Some(p) = env_nonempty("SERVAL_DAEMON").map(PathBuf::from) {
-        if p.is_file() {
-            return Ok(p);
-        }
+        return if p.is_file() {
+            Ok(p)
+        } else {
+            Err(format!("SERVAL_DAEMON is not a file: {}", p.display()))
+        };
     }
     if let Ok(exe) = env::current_exe() {
         let resolved = fs::canonicalize(&exe).unwrap_or(exe);
