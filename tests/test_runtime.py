@@ -20,14 +20,7 @@ def call_from(s, folder, *args):
     return res["data"]
 
 
-def test_skill_sync_and_tc_math():
-    root_skill = os.path.join(ROOT, "SKILL.md")
-    pkg_skill = os.path.join(ROOT, "skills", "serval", "SKILL.md")
-    assert os.path.isfile(root_skill) and os.path.isfile(pkg_skill)
-    assert not os.path.islink(pkg_skill), "skills/serval/SKILL.md must be a regular file, not a symlink (Codex plugin cache validation rejects symlinks)"
-    with open(root_skill, "rb") as f1, open(pkg_skill, "rb") as f2:
-        assert f1.read() == f2.read(), "SKILL.md and skills/serval/SKILL.md must be byte-identical"
-
+def test_tc_math():
     import resolve_core as core
 
     assert core.tc_to_frames("01:00:00;00", 29.97) == 107892

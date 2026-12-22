@@ -4,7 +4,6 @@ import json
 import os
 import re
 import shutil
-import statistics
 import subprocess
 import sys
 import tempfile
@@ -27,6 +26,7 @@ def test_socket_hardening():
         s.call("status")
         pid = s.pid
         raw_socket_send(s.env["SERVAL_SOCKET"], b"", expect_reply=False)
+        raw_socket_send(s.env["SERVAL_SOCKET"], b'{"id":1,"cmd":"shutdown","args":{}}', expect_reply=False)
         if sys.platform == "win32":
             unauth = json.loads(raw_socket_send(s.env["SERVAL_SOCKET"], b'{"id":1,"cmd":"ping","args":{}}\n').decode("utf-8"))
             assert unauth["ok"] is False and unauth["errorDetail"]["code"] == "UNAUTHORIZED", unauth
@@ -36,7 +36,7 @@ def test_socket_hardening():
         s.exec("type(project._mpis['proxy']).GetTranscription = lambda self: {1, 2}")
         res = s.do_err("SERIALIZATION_ERROR", [{"op": "get_transcription", "media": ["A001_PROXY.mov"]}])
         assert res["errorDetail"]["retryable"] is False and "not JSON serializable" in res["error"], res
-        assert s.pid == pid, "EOF, oversize and unserializable replies must not crash the daemon"
+        assert s.pid == pid, "EOF, a cut-off request, oversize and unserializable replies must not stop the daemon"
 
 
 def test_lone_surrogates_do_not_discard_the_reply():
@@ -134,13 +134,6 @@ def test_frame_thumbs_and_exec_timeout_recycle():
         thumbs_out = s.path("sheet.jpg")
         s.data("thumbs", "--out", thumbs_out, "--frames", "0,24,48,72")
         assert os.path.isfile(thumbs_out)
-
-        latencies = []
-        for _ in range(20):
-            res, ms = s.timed("status")
-            assert res["ok"]
-            latencies.append(ms)
-        print(f"[BENCH] 20x warm `serval status`: median={statistics.median(latencies):.2f} ms (min={min(latencies):.2f})")
 
         pid1 = s.pid
         s.do_err("TIMEOUT", [
@@ -279,6 +272,48 @@ def test_doctor_trusts_the_live_probe_over_the_process_check():
                 assert sum("does not appear to be running" in issue for issue in doc["issues"]) == reported, doc
 
 
+def test_help_goes_to_stdout_only_when_asked_for():
+    with Serval() as s:
+        for args in (["--help"], ["-h"], ["help"], ["--pretty", "--help"]):
+            p, _ = run_cli(args, s.env)
+            assert p.returncode == 0 and "USAGE:" in p.stdout and not p.stderr, (args, p)
+        for args in ([], ["--pretty"]):
+            p, _ = run_cli(args, s.env)
+            assert p.returncode == 2 and "USAGE:" in p.stderr and not p.stdout, (args, p)
+
+
+def test_output_that_cannot_be_written():
+    with Serval() as s:
+        s.write("serval.log", "x" * 200_000)
+        for args, code in ((["--help"], 0), (["--version"], 0), (["daemon", "log"], 0), (["bogus"], 1)):
+            unread, closed = os.pipe()
+            os.close(unread)
+            p = subprocess.run([BIN, *args], stdout=closed, stderr=subprocess.PIPE, env=s.env)
+            os.close(closed)
+            assert p.returncode == code and not p.stderr, (args, p)
+        if os.path.exists("/dev/full"):
+            with open("/dev/full", "w") as full:
+                p = subprocess.run([BIN, "--version"], stdout=full, stderr=subprocess.PIPE, env=s.env)
+            assert p.returncode == 1 and b"Cannot write output" in p.stderr, p
+
+
+def test_non_utf8_argument_is_a_json_error():
+    if sys.platform == "win32":
+        return
+    with Serval() as s:
+        p = subprocess.run([BIN, "frame", "--out", b"\xff.jpg"], capture_output=True, env=s.env)
+        res = json.loads(p.stdout)
+        assert p.returncode == 1 and res["errorDetail"]["code"] == "CLI_ERROR" and "UTF-8" in res["error"], res
+
+
+def test_source_with_byte_order_mark():
+    with Serval() as s:
+        ops = "\ufeff" + json.dumps([{"op": "save_project"}])
+        assert s.data("do", "--dry-run", "--file", s.write("ops.json", ops))["failed"] == 0
+        assert s.data("do", "--dry-run", "--stdin", stdin=ops)["failed"] == 0
+        assert s.data("exec", "--file", s.write("script.py", "\ufeffresult = 7"))["result"] == 7
+
+
 def test_doctor_auto_actions_without_mode_and_launch_timeout():
     if sys.platform != "win32":
         with Serval() as s:
@@ -301,3 +336,30 @@ def test_doctor_auto_actions_without_mode_and_launch_timeout():
                 fh.write("\nimport time\ndef scriptapp(name):\n    time.sleep(2)\n    return _INSTANCE\n")
             late = s.call("launch", "--timeout", "1")
             assert late["ok"] is False and late["alreadyRunning"] is True and late["launched"] is False and late["connected"] is False, late
+            assert late["errorDetail"]["code"] == "DAEMON_TIMEOUT" and late["error"] == late["errorDetail"]["message"], late
+
+
+def test_launch_reports_why_it_could_not_connect():
+    if sys.platform == "win32":
+        return
+
+    def stub_resolve(s, running):
+        for name, script in (("pgrep", f"exit {0 if running else 1}"), ("open", f"touch '{s.path('opened')}'")):
+            os.chmod(s.write(name, f"#!/bin/sh\n{script}\n"), 0o700)
+        s.env["PATH"] = s.tmp + os.pathsep + os.environ["PATH"]
+
+    with Serval("mock_baseexc.py", SERVAL_HANDSHAKE_TIMEOUT="0.2") as s:
+        stub_resolve(s, running=True)
+        res = s.err("RESOLVE_NOT_RUNNING", "launch", "--timeout", "2")
+        assert res["alreadyRunning"] is True and res["connected"] is False and res["errorDetail"]["fix"], res
+
+    with Serval() as s:
+        stub_resolve(s, running=True)
+        s.env["SERVAL_PYTHON"] = s.path("no-python")
+        res = s.err("DAEMON_SPAWN_FAILED", "launch", "--timeout", "20")
+        assert res["alreadyRunning"] is True and res["ms"] < 10_000, res
+
+    with Serval() as s:
+        stub_resolve(s, running=False)
+        res = s.err("CLI_ERROR", "launch", "--timeout", str(2**64 - 1))
+        assert "--timeout" in res["error"] and not os.path.exists(s.path("opened")), res

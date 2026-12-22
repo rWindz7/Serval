@@ -32,7 +32,7 @@ import jobs  # noqa: E402
 import read_cmds  # noqa: E402
 import wf_conform  # noqa: E402
 from audit_log import audit_log_context  # noqa: E402
-from file_lock import acquire_lock, release_lock  # noqa: E402
+from file_lock import acquire_lock  # noqa: E402
 from resolve_core import ServalError, resolve_answers, resolve_crash  # noqa: E402
 from timed_call import call_with_timeout  # noqa: E402
 
@@ -344,7 +344,7 @@ def _read_line(conn: socket.socket, conn_timeout: float) -> bytes:
         except socket.timeout:
             raise timed_out from None
         if not chunk:
-            return bytes(buf)
+            return b""  # The client gave up before the newline and was told that nothing ran.
         nl = chunk.find(b"\n")
         end = nl if nl != -1 else len(chunk)
         if len(buf) + end > MAX_LINE_BYTES:
@@ -361,11 +361,10 @@ def _send(conn: socket.socket, wire: bytes) -> None:
         pass
 
 
-def _drain(conn: socket.socket) -> None:
+def _drain(conn: socket.socket, deadline: float) -> None:
     try:
         conn.shutdown(socket.SHUT_WR)
-        end = time.monotonic() + 1.0
-        while (left := end - time.monotonic()) > 0:
+        while (left := deadline - time.monotonic()) > 0:
             conn.settimeout(left)
             if not conn.recv(65536):
                 break
@@ -499,27 +498,6 @@ class ServalDaemon:
             self._last_command = (cmd, started, time.time())
             return result
 
-    def _is_socket_live(self) -> bool:
-        if not os.path.exists(self.socket_path):
-            return False
-        try:
-            if sys.platform == "win32":
-                with open(self.socket_path, "r", encoding="utf-8") as fh:
-                    port = int(json.load(fh).get("port", 0))
-                if not 0 < port <= 65535:
-                    return False
-                family = socket.AF_INET
-                addr: Any = ("127.0.0.1", port)
-            else:
-                family = socket.AF_UNIX
-                addr = self.socket_path
-            with socket.socket(family, socket.SOCK_STREAM) as probe:
-                probe.settimeout(0.5)
-                probe.connect(addr)
-                return True
-        except (OSError, ValueError, TypeError, AttributeError):
-            return False
-
     def _write_file_atomic(self, target_path: str, content: bytes) -> None:
         parent = os.path.dirname(target_path)
         if parent:
@@ -535,11 +513,12 @@ class ServalDaemon:
     def _write_pid_atomic(self) -> None:
         self._write_file_atomic(self.pid_path, f"{os.getpid()}\n".encode("utf-8"))
 
-    def _acquire_lock(self) -> int:
+    def _acquire_lock(self) -> None:
+        """Held until this process ends, so at most one daemon per socket is alive."""
         parent = os.path.dirname(self.lock_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        return acquire_lock(self.lock_path)
+        acquire_lock(self.lock_path)
 
     def _bind(self) -> socket.socket:
         family = socket.AF_INET if sys.platform == "win32" else socket.AF_UNIX
@@ -561,7 +540,7 @@ class ServalDaemon:
         srv.bind(("127.0.0.1", 0))
         port = int(srv.getsockname()[1])
         self._auth_token = secrets.token_hex(32)
-        srv.listen(32)
+        srv.listen(socket.SOMAXCONN)
         srv.settimeout(1.0)
         endpoint_payload = json.dumps(
             {"host": "127.0.0.1", "port": port, "token": self._auth_token, "pid": os.getpid()},
@@ -582,19 +561,23 @@ class ServalDaemon:
             pass
         self._socket_ino = os.stat(self.socket_path).st_ino
         self._write_pid_atomic()
-        srv.listen(32)
+        srv.listen(socket.SOMAXCONN)
         srv.settimeout(1.0)
 
-    def _remove_owned_endpoint(self) -> None:
+    def _owns_endpoint(self) -> bool:
         try:
             if sys.platform == "win32":
                 with open(self.socket_path, "r", encoding="utf-8") as fh:
-                    owned = json.load(fh).get("pid") == os.getpid()
-            else:
-                owned = self._socket_ino is not None and os.stat(self.socket_path).st_ino == self._socket_ino
-            if owned:
+                    return json.load(fh).get("pid") == os.getpid()
+            return os.stat(self.socket_path).st_ino == self._socket_ino
+        except (OSError, ValueError):
+            return False
+
+    def _remove_owned_endpoint(self) -> None:
+        try:
+            if self._owns_endpoint():
                 os.unlink(self.socket_path)
-        except (OSError, ValueError, TypeError):
+        except OSError:
             pass
         try:
             with open(self.pid_path, "r", encoding="utf-8") as fh:
@@ -604,19 +587,34 @@ class ServalDaemon:
         except OSError:
             pass
 
-    def serve(self) -> None:
-        lock_fd = self._acquire_lock()
+    def _refuse_backlog(self, srv: socket.socket) -> None:
+        stopping = ServalError(
+            "The daemon is stopping; this request was not executed", code="DAEMON_STOPPING", retryable=True
+        )
+        wire = _encode(_error_envelope(None, stopping, 0.0))
+        queued: List[socket.socket] = []
+        srv.setblocking(False)
         try:
-            if self._is_socket_live():
-                return
-            if os.path.exists(self.socket_path):
-                try:
-                    os.unlink(self.socket_path)
-                except OSError:
-                    pass
-            srv = self._bind()
-        finally:
-            release_lock(lock_fd)
+            while True:
+                queued.append(srv.accept()[0])
+        except OSError:
+            pass
+        for conn in queued:
+            conn.settimeout(0.5)
+            _send(conn, wire)
+        deadline = time.monotonic() + 0.5
+        for conn in queued:
+            with conn:
+                _drain(conn, deadline)
+
+    def serve(self) -> None:
+        self._acquire_lock()
+        if os.path.exists(self.socket_path):
+            try:
+                os.unlink(self.socket_path)
+            except OSError:
+                pass
+        srv = self._bind()
 
         def _on_signal(_signum: int, _frame: Any) -> None:
             self.should_stop = True
@@ -634,7 +632,9 @@ class ServalDaemon:
                 try:
                     conn, _ = srv.accept()
                 except socket.timeout:
-                    continue
+                    if self._owns_endpoint():
+                        continue
+                    break  # Nobody can reach this daemon any more, so give up the lock.
                 except OSError:
                     break
                 try:
@@ -642,16 +642,9 @@ class ServalDaemon:
                 except Exception:
                     pass
         finally:
-            try:
-                srv.close()
-            except OSError:
-                pass
-            cleanup_lock: Optional[int] = None
-            try:
-                cleanup_lock = self._acquire_lock()
-                self._remove_owned_endpoint()
-            finally:
-                release_lock(cleanup_lock)
+            self._remove_owned_endpoint()
+            self._refuse_backlog(srv)
+            srv.close()
 
     def _handle_conn(self, conn: socket.socket) -> None:
         conn_timeout = max(0.05, float(os.environ.get("SERVAL_CONN_TIMEOUT", "30.0")))
@@ -662,7 +655,7 @@ class ServalDaemon:
                 ms = round(conn_timeout * 1000, 2) if exc.code == "REQUEST_TIMEOUT" else 0.0
                 conn.settimeout(conn_timeout)
                 _send(conn, _encode(_error_envelope(None, exc, ms)))
-                _drain(conn)
+                _drain(conn, time.monotonic() + 1.0)
                 return
             except OSError:
                 return

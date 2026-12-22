@@ -17,7 +17,7 @@ fn read_stdin_all() -> Result<String, String> {
     io::stdin()
         .read_to_string(&mut s)
         .map_err(|e| format!("Failed to read stdin: {e}"))?;
-    Ok(s)
+    Ok(without_bom(s))
 }
 
 fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
@@ -246,6 +246,13 @@ fn audit_args(args: &[String]) -> Result<(json::Obj, Option<usize>), CliError> {
     Ok((fields, history))
 }
 
+/// Windows PowerShell 5.1 starts the UTF-8 files it writes with a byte order mark.
+fn without_bom(text: String) -> String {
+    text.strip_prefix('\u{feff}')
+        .map(str::to_string)
+        .unwrap_or(text)
+}
+
 fn read_source<'a>(
     cmd: &str,
     args: &'a [String],
@@ -258,7 +265,7 @@ fn read_source<'a>(
             _ if inline.contains(&arg) => next_val(args, i, inline[0])?.to_string(),
             "--file" | "-f" => {
                 let p = next_val(args, i, "--file")?;
-                fs::read_to_string(p).map_err(|e| format!("Cannot read {p}: {e}"))?
+                without_bom(fs::read_to_string(p).map_err(|e| format!("Cannot read {p}: {e}"))?)
             }
             "--stdin" => read_stdin_all()?,
             _ if !arg.starts_with('-') && source.is_none() => arg.to_string(),
@@ -399,20 +406,25 @@ fn cmd_api(args: &[String]) -> Result<Output, CliError> {
 }
 
 fn cmd_daemon(args: &[String]) -> Result<Output, CliError> {
-    if args.len() > 1 {
-        return Err(format!("Unknown daemon argument: {}", args[1]).into());
-    }
     let action = args.first().map(|s| s.as_str()).unwrap_or("status");
+    let force = matches!(action, "stop" | "restart") && args.get(1).is_some_and(|a| a == "--force");
+    if let Some(extra) = args.get(1 + usize::from(force)) {
+        return Err(format!("Unknown daemon argument: {extra}").into());
+    }
     match action {
         "status" => rpc_no_spawn("ping", "{}", 5).map(Output::Json),
         "start" => rpc("ping", "{}", 10).map(Output::Json),
-        "stop" => stop_daemon(),
-        "restart" => restart_daemon(),
+        "stop" => stop_daemon(force).map(Output::Json),
+        "restart" => restart_daemon(force).map(Output::Json),
         "log" => {
             let lp = log_path();
-            let content = fs::read_to_string(&lp)
-                .unwrap_or_else(|_| format!("(no log yet at {})\n", lp.display()));
-            Ok(Output::Text(content))
+            match fs::read(&lp) {
+                Ok(bytes) => Ok(Output::Text(String::from_utf8_lossy(&bytes).into_owned())),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    Ok(Output::Text(format!("(no log yet at {})\n", lp.display())))
+                }
+                Err(e) => Err(format!("Cannot read {}: {e}", lp.display()).into()),
+            }
         }
         other => Err(
             format!("Unknown daemon action: {other} (use status|start|stop|restart|log)").into(),

@@ -12,7 +12,7 @@ impl<'a> Json<'a> {
             Json::Obj(fields) => fields
                 .iter()
                 .rev()
-                .find(|(k, _)| key_eq(k, key))
+                .find(|(k, _)| &k[1..k.len() - 1] == key)
                 .map(|(_, v)| v),
             _ => None,
         }
@@ -376,50 +376,6 @@ impl<'a> Parser<'a> {
         }
         Ok(())
     }
-}
-
-fn key_eq(raw_quoted: &str, expected: &str) -> bool {
-    let inner = &raw_quoted[1..raw_quoted.len() - 1];
-    if !inner.contains('\\') {
-        return inner == expected;
-    }
-    let mut decoded = String::with_capacity(inner.len());
-    let bytes = inner.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 1;
-            match bytes[i] {
-                b'"' => decoded.push('"'),
-                b'\\' => decoded.push('\\'),
-                b'/' => decoded.push('/'),
-                b'b' => decoded.push('\x08'),
-                b'f' => decoded.push('\x0c'),
-                b'n' => decoded.push('\n'),
-                b'r' => decoded.push('\r'),
-                b't' => decoded.push('\t'),
-                b'u' if i + 4 < bytes.len() => {
-                    if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 5]) {
-                        if let Ok(code) = u32::from_str_radix(hex_str, 16) {
-                            if let Some(ch) = char::from_u32(code) {
-                                decoded.push(ch);
-                            } else {
-                                return false;
-                            }
-                        }
-                    }
-                    i += 4;
-                }
-                _ => return false,
-            }
-            i += 1;
-        } else {
-            let ch = inner[i..].chars().next().unwrap();
-            decoded.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    decoded == expected
 }
 
 pub fn escape(s: &str) -> String {
