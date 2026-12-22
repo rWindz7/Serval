@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
+from unittest.mock import patch
 
 from serval_harness import Serval
 
@@ -197,6 +199,78 @@ result = len(mpi.replace_calls)
 
         rl = s.op(rep)
         assert rl["replaced"] == 1 and rl["videoTrackDrifts"] == []
+
+
+def _fake_probe(s, infos):
+    s.exec(f"import wf_replace\nprobe_infos = {infos!r}\nwf_replace.ffprobe_info = lambda p, infos=probe_infos: infos.get(p)")
+
+
+def test_replace_clip_safe_dry_run_shows_what_live_blocks():
+    slow = {"width": 1920, "height": 1080, "fps": 23.976, "nbFrames": 240, "duration": 10.01}
+    with Serval() as s:
+        new_ok, new_bad = s.write("ok.mov", b"ok"), s.write("bad.mov", b"bad")
+        _fake_probe(s, {new_ok: {**slow, "fps": 24.0}, new_bad: slow})
+        rep = {"op": "replace_clip_safe", "replacements": [
+            {"mediaName": "A001_RAW.MOV", "newPath": new_ok},
+            {"mediaName": "A002_REV.mov", "newPath": new_bad},
+        ]}
+        dry = s.op(rep, "--dry-run", expect_ok=False)
+        assert dry["wouldReplace"] == 0 and dry["wouldBlock"] == 1 and [r.get("blocked") for r in dry["plan"]] == [None, True], dry
+        assert "fps_mismatch:24.0->23.976" in dry["plan"][1]["warnings"], dry
+        s.fails(rep, "REPLACE_MISMATCH_BLOCKED")
+        allowed = s.op({**rep, "allowMismatch": True}, "--dry-run")
+        assert allowed["wouldReplace"] == 2 and allowed["wouldBlock"] == 0, allowed
+
+
+def test_replace_clip_safe_warns_when_the_new_file_was_not_compared():
+    with Serval() as s:
+        new = s.write("A001_RAW_v2.braw", b"raw")
+        _fake_probe(s, {})
+        rep = {"op": "replace_clip_safe", "replacements": [{"mediaName": "A001_RAW.MOV", "newPath": new}]}
+        assert "new_media_not_probed" in s.op(rep, "--dry-run")["plan"][0]["warnings"]
+        assert "new_media_not_probed" not in s.op({**rep, "checkFfprobe": False}, "--dry-run")["plan"][0]["warnings"]
+        live = s.op(rep)
+        assert live["replaced"] == 1 and "new_media_not_probed" in live["results"][0]["warnings"], live
+
+
+def test_replace_clip_safe_reports_moved_clips_and_needs_no_timeline():
+    with Serval() as s:
+        new = s.write("new.mov", b"new")
+        rep = {"op": "replace_clip_safe", "checkFfprobe": False, "replacements": [{"mediaName": "A001_RAW.MOV", "newPath": new}]}
+        s.exec("""
+raw = project._mpis['raw']
+def shifts(path):
+    timeline.GetItemListInTrack('video', 2)[2]._left = 7
+    timeline._tracks['video'][3].clear()
+    return True
+raw.ReplaceClipPreserveSubClip = shifts
+""")
+        assert s.op(rep)["videoTrackDrifts"] == [
+            {"id": "v2-frz", "name": "Freeze_Clip.mov", "diffs": {"leftOffset": [0, 7]}},
+            {"id": "v3-50p", "kind": "missing_after"},
+        ]
+        s.exec("project._current = None")
+        assert s.op(rep, "--dry-run")["plan"][0]["currentTimelineUsage"] == 0
+        assert s.op(rep)["videoTrackDrifts"] == []
+
+
+def test_ffprobe_info_and_mismatches():
+    import media_probe
+
+    stream = {"width": 1920, "height": 1080, "avg_frame_rate": "24000/1001", "r_frame_rate": "90000/1", "nb_frames": "240"}
+    reply = {"streams": [stream], "format": {"duration": "10.01"}}
+    with tempfile.NamedTemporaryFile() as clip, patch.object(media_probe.shutil, "which", return_value="ffprobe"), \
+            patch.object(media_probe.subprocess, "run") as run:
+        run.return_value.returncode, run.return_value.stdout = 0, json.dumps(reply)
+        info = media_probe.ffprobe_info(clip.name)
+        assert info == {"width": 1920, "height": 1080, "fps": 23.976, "nbFrames": 240, "duration": 10.01}, info
+        run.return_value.stdout = '{"streams": []}'
+        assert media_probe.ffprobe_info(clip.name) is None
+
+    other = {**info, "fps": 24.0, "nbFrames": 239}
+    assert media_probe.probe_mismatches(info, other) == ["fps_mismatch:23.976->24.0", "frame_count_mismatch:240->239"]
+    assert media_probe.probe_mismatches({**info, "fps": 29.97}, {**info, "fps": 30.0}) == ["fps_mismatch:29.97->30.0"]
+    assert media_probe.probe_mismatches(info, {**info, "fps": 23.98, "nbFrames": None, "duration": 11.0}) == ["duration_mismatch:10.01s->11.0s"]
 
 
 def test_replace_clip_safe_rejects_a_path_shared_by_a_subclip():

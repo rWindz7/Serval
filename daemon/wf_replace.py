@@ -5,7 +5,7 @@ from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from media_pool import MediaPoolIndex, clip_prop, clip_props
 from media_probe import ffprobe_info, mpi_probe_info, probe_mismatches
-from resolve_core import ServalError, abs_path, get_project, iter_tracks, require, require_list, require_object, safe, track_label
+from resolve_core import ServalError, abs_path, get_project, get_timeline, iter_tracks, require, require_list, require_object, safe, track_label
 
 
 def _video_track_snapshot(tl: Any) -> Dict[str, Dict[str, Any]]:
@@ -80,10 +80,19 @@ class _Replacement(NamedTuple):
     report: Dict[str, Any]
 
 
+def _current_timeline(resolve: Any, proj: Any) -> Any:
+    try:
+        return get_timeline(resolve, proj=proj)
+    except ServalError as exc:
+        if exc.code != "NO_TIMELINE":
+            raise
+        return None
+
+
 def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
     proj = get_project(resolve)
     mp = proj.GetMediaPool()
-    cur_tl = safe(proj.GetCurrentTimeline)
+    cur_tl = _current_timeline(resolve, proj)
 
     replacements = require_list(spec, "replacements", "replace_clip_safe")
 
@@ -124,6 +133,8 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
             if old_info and new_info:
                 mismatches = probe_mismatches(old_info, new_info)
                 warnings.extend(mismatches)
+            else:
+                warnings.append("new_media_not_probed")
 
         cur_usage = usage_by_mpi_id.get(mid, 0)
         raw_usage = props.get("Usage")
@@ -151,21 +162,26 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
             "warnings": warnings,
         }
 
-        if not dry_run and mismatches and not allow_mismatch:
-            raise ServalError(
-                f"Blocked replace_clip_safe on {item_report['name']!r}: {mismatches} (pass allowMismatch=true to override)",
-                code="REPLACE_MISMATCH_BLOCKED",
-                fix="Verify replacement clip FPS/frame count/duration matches original, or pass allowMismatch=true to override.",
-                details={"mediaId": mid, "name": item_report["name"], "mismatches": mismatches},
-            )
+        if mismatches and not allow_mismatch:
+            if not dry_run:
+                raise ServalError(
+                    f"Blocked replace_clip_safe on {item_report['name']!r}: {mismatches} (pass allowMismatch=true to override)",
+                    code="REPLACE_MISMATCH_BLOCKED",
+                    fix="Verify replacement clip FPS/frame count/duration matches original, or pass allowMismatch=true to override.",
+                    details={"mediaId": mid, "name": item_report["name"], "mismatches": mismatches},
+                )
+            item_report["blocked"] = True
 
         validated.append(_Replacement(mpi, new_path, preserve, item_report))
 
     if dry_run:
+        blocked = sum("blocked" in v.report for v in validated)
         return {
             "dryRun": True,
+            "ok": not blocked,
             "note": "ReplaceClip modifies the MediaPoolItem across ALL timelines referencing it; use add_take_conform to affect only one timeline.",
-            "wouldReplace": len(validated),
+            "wouldReplace": 0 if blocked else len(validated),
+            "wouldBlock": blocked,
             "plan": [v.report for v in validated],
         }
 
