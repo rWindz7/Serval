@@ -3,10 +3,10 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use crate::config::win_resolve_dir;
-use crate::daemon::rpc;
+use crate::daemon::{detach, rpc};
 use crate::doctor::check_resolve_process;
 use crate::error::CliError;
-use crate::json::Obj;
+use crate::json::{self, Obj};
 use crate::output::{Output, Reply};
 
 fn start_resolve() -> Result<(), String> {
@@ -31,71 +31,93 @@ fn start_resolve() -> Result<(), String> {
             .then_some(())
             .ok_or_else(|| format!("`open -a \"DaVinci Resolve\"` exited with {status}"));
     }
+    detach(&mut cmd);
     cmd.spawn()
         .map(drop)
         .map_err(|e| format!("Cannot launch Resolve: {e}"))
 }
 
-struct LaunchResult {
-    already_running: bool,
-    launched: bool,
-    connected: bool,
+struct Failure {
+    reply: String,
+    permanent: bool,
 }
 
+/// `None` means connected; otherwise the reply to the last probe.
 fn launch_and_wait(
     running: bool,
     start: impl FnOnce() -> Result<(), String>,
-    mut connected: impl FnMut(Duration) -> bool,
+    mut probe: impl FnMut(Duration) -> Result<(), Failure>,
     timeout: Duration,
     interval: Duration,
-) -> Result<LaunchResult, String> {
+) -> Result<Option<String>, CliError> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or("Invalid --timeout")?;
     if !running {
         start()?;
     }
-    let deadline = Instant::now() + timeout;
-    let ok = loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if connected(remaining) {
-            break timeout.is_zero() || Instant::now() <= deadline;
+    loop {
+        let failure = match probe(deadline.saturating_duration_since(Instant::now())) {
+            Ok(()) if timeout.is_zero() || Instant::now() <= deadline => return Ok(None),
+            Ok(()) => {
+                let late = "Resolve answered, but not before the --timeout".into();
+                return Ok(Some(
+                    CliError::new("DAEMON_TIMEOUT", late, true, None).to_json(),
+                ));
+            }
+            Err(failure) => failure,
+        };
+        if !failure.permanent {
+            sleep(interval.min(deadline.saturating_duration_since(Instant::now())));
         }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            break false;
+        if failure.permanent || Instant::now() >= deadline {
+            return Ok(Some(failure.reply));
         }
-        sleep(interval.min(left));
-        if Instant::now() >= deadline {
-            break false;
-        }
-    };
-    Ok(LaunchResult {
-        already_running: running,
-        launched: !running,
-        connected: ok,
-    })
+    }
+}
+
+fn probe_status(remaining: Duration) -> Result<(), Failure> {
+    match rpc("status", "{}", remaining.as_secs().clamp(1, 10)) {
+        Ok(reply) if reply.ok => Ok(()),
+        Ok(reply) => Err(Failure {
+            reply: reply.body,
+            permanent: false,
+        }),
+        Err(e) => Err(Failure {
+            reply: e.to_json(),
+            permanent: e.code == "DAEMON_SPAWN_FAILED",
+        }),
+    }
 }
 
 pub fn run_launch(timeout_secs: u64) -> Result<Output, CliError> {
     let t0 = Instant::now();
-    let r = launch_and_wait(
-        check_resolve_process(),
+    let running = check_resolve_process();
+    let failure = launch_and_wait(
+        running,
         start_resolve,
-        |remaining| {
-            let cap = remaining.as_secs().clamp(1, 10);
-            rpc("status", "{}", cap).is_ok_and(|reply| reply.ok)
-        },
+        probe_status,
         Duration::from_secs(timeout_secs),
         Duration::from_secs(1),
     )?;
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let connected = failure.is_none();
+    let mut body = Obj::default()
+        .raw("ok", connected)
+        .raw("alreadyRunning", running)
+        .raw("launched", !running)
+        .raw("connected", connected)
+        .raw("ms", format!("{ms:.2}"));
+    if let Some(reply) = failure.as_deref().and_then(|r| json::parse(r).ok()) {
+        for key in ["error", "errorDetail"] {
+            if let Some(value) = reply.get(key) {
+                body = body.raw(key, value.compact());
+            }
+        }
+    }
     Ok(Output::Json(Reply {
-        body: Obj::default()
-            .raw("ok", r.connected)
-            .raw("alreadyRunning", r.already_running)
-            .raw("launched", r.launched)
-            .raw("connected", r.connected)
-            .raw("ms", format!("{ms:.2}"))
-            .build(),
-        ok: r.connected,
+        body: body.build(),
+        ok: connected,
     }))
 }
 
@@ -105,24 +127,30 @@ mod tests {
 
     const TICK: Duration = Duration::from_millis(1);
 
+    fn failed(reply: &str, permanent: bool) -> Result<(), Failure> {
+        Err(Failure {
+            reply: reply.into(),
+            permanent,
+        })
+    }
+
     #[test]
     fn running_resolve_is_never_launched() {
-        let r = launch_and_wait(
+        let failure = launch_and_wait(
             true,
             || panic!("must not launch"),
-            |_| true,
+            |_| Ok(()),
             Duration::ZERO,
             TICK,
-        )
-        .unwrap();
-        assert!(r.already_running && !r.launched && r.connected);
+        );
+        assert_eq!(failure, Ok(None));
     }
 
     #[test]
     fn launches_then_polls_until_connected_or_timeout() {
         let mut started = false;
         let mut probes = 0;
-        let r = launch_and_wait(
+        let failure = launch_and_wait(
             false,
             || {
                 started = true;
@@ -130,38 +158,72 @@ mod tests {
             },
             |_| {
                 probes += 1;
-                probes == 3
+                if probes == 3 {
+                    Ok(())
+                } else {
+                    failed("not yet", false)
+                }
             },
             Duration::from_secs(5),
             TICK,
-        )
-        .unwrap();
-        assert!(started && r.launched && !r.already_running && r.connected);
+        );
+        assert_eq!(failure, Ok(None));
+        assert!(started);
         assert_eq!(probes, 3);
 
-        let r =
-            launch_and_wait(true, || Ok(()), |_| false, Duration::from_millis(5), TICK).unwrap();
-        assert!(!r.connected);
+        let mut probes = 0;
+        let failure = launch_and_wait(
+            true,
+            || Ok(()),
+            |_| {
+                probes += 1;
+                failed(&format!("probe {probes}"), false)
+            },
+            Duration::from_millis(20),
+            TICK,
+        );
+        assert!(probes > 1);
+        assert_eq!(failure, Ok(Some(format!("probe {probes}"))));
 
-        let err = launch_and_wait(false, || Err("boom".into()), |_| true, TICK, TICK);
-        assert!(err.is_err());
+        let err = launch_and_wait(false, || Err("boom".into()), |_| Ok(()), TICK, TICK);
+        assert_eq!(err.unwrap_err().message, "boom");
+    }
+
+    #[test]
+    fn permanent_failure_ends_the_wait_and_a_bad_timeout_prevents_the_launch() {
+        let failure = launch_and_wait(
+            true,
+            || Ok(()),
+            |_| failed("no python", true),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
+        assert_eq!(failure, Ok(Some("no python".into())));
+
+        let err = launch_and_wait(
+            false,
+            || panic!("must not launch"),
+            |_| Ok(()),
+            Duration::from_secs(u64::MAX),
+            TICK,
+        );
+        assert_eq!(err.unwrap_err().message, "Invalid --timeout");
     }
 
     #[test]
     fn delayed_probe_past_timeout_reports_not_connected() {
         let timeout = Duration::from_millis(25);
-        let r = launch_and_wait(
+        let failure = launch_and_wait(
             true,
             || panic!("must not launch"),
             |remaining| {
                 assert!(remaining <= timeout);
                 sleep(Duration::from_millis(60));
-                true
+                Ok(())
             },
             timeout,
             TICK,
-        )
-        .unwrap();
-        assert!(r.already_running && !r.launched && !r.connected);
+        );
+        assert!(failure.unwrap().unwrap().contains("DAEMON_TIMEOUT"));
     }
 }

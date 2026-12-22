@@ -331,6 +331,20 @@ fn spawn_failed(message: String) -> CliError {
     CliError::new("DAEMON_SPAWN_FAILED", message, false, None)
 }
 
+/// Keeps a process that outlives this one clear of our process group and output pipes. A caller
+/// such as Python, Node or an agent shell would otherwise wait for it to close them.
+pub fn detach(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        disable_std_handle_inheritance();
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+}
+
 fn spawn_daemon(sock: &Path, pid: &Path, log: &Path) -> Result<ClientConn, CliError> {
     let script = find_daemon_script().map_err(spawn_failed)?;
     let python = find_python();
@@ -362,17 +376,7 @@ fn spawn_daemon(sock: &Path, pid: &Path, log: &Path) -> Result<ClientConn, CliEr
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));
-    #[cfg(unix)]
-    {
-        cmd.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        // Prevent the detached background daemon from inheriting our parent's stdout/stderr
-        // pipes (which would make subprocess callers like Python/Node/Agent shells hang on EOF).
-        disable_std_handle_inheritance();
-        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
-    }
+    detach(&mut cmd);
 
     let mut child = cmd
         .spawn()
@@ -682,5 +686,16 @@ mod tests {
             Path::new("/tmp/x")
         );
         assert_eq!(path(None, None), default_state_path("pid"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_process_leads_its_own_group() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "ps -o pgid= -p $$; echo $$"]);
+        detach(&mut cmd);
+        let out = String::from_utf8(cmd.output().unwrap().stdout).unwrap();
+        let ids: Vec<&str> = out.split_whitespace().collect();
+        assert_eq!(ids[0], ids[1]);
     }
 }

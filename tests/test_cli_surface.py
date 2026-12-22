@@ -269,3 +269,30 @@ def test_doctor_auto_actions_without_mode_and_launch_timeout():
                 fh.write("\nimport time\ndef scriptapp(name):\n    time.sleep(2)\n    return _INSTANCE\n")
             late = s.call("launch", "--timeout", "1")
             assert late["ok"] is False and late["alreadyRunning"] is True and late["launched"] is False and late["connected"] is False, late
+            assert late["errorDetail"]["code"] == "DAEMON_TIMEOUT" and late["error"] == late["errorDetail"]["message"], late
+
+
+def test_launch_reports_why_it_could_not_connect():
+    if sys.platform == "win32":
+        return
+
+    def stub_resolve(s, running):
+        for name, script in (("pgrep", f"exit {0 if running else 1}"), ("open", f"touch '{s.path('opened')}'")):
+            os.chmod(s.write(name, f"#!/bin/sh\n{script}\n"), 0o700)
+        s.env["PATH"] = s.tmp + os.pathsep + os.environ["PATH"]
+
+    with Serval("mock_baseexc.py", SERVAL_HANDSHAKE_TIMEOUT="0.2") as s:
+        stub_resolve(s, running=True)
+        res = s.err("RESOLVE_NOT_RUNNING", "launch", "--timeout", "2")
+        assert res["alreadyRunning"] is True and res["connected"] is False and res["errorDetail"]["fix"], res
+
+    with Serval() as s:
+        stub_resolve(s, running=True)
+        s.env["SERVAL_PYTHON"] = s.path("no-python")
+        res = s.err("DAEMON_SPAWN_FAILED", "launch", "--timeout", "20")
+        assert res["alreadyRunning"] is True and res["ms"] < 10_000, res
+
+    with Serval() as s:
+        stub_resolve(s, running=False)
+        res = s.err("CLI_ERROR", "launch", "--timeout", str(2**64 - 1))
+        assert "--timeout" in res["error"] and not os.path.exists(s.path("opened")), res
