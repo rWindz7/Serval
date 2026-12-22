@@ -897,7 +897,7 @@ class MockProject:
         self._mp = MockMediaPool(self, self._mpis)
         self._rendering = False
         self._render_mode = 1
-        self._last_render_settings = None
+        self._render_settings = {}
         self.render_jobs = []
         self.loaded_presets = []
         self.start_render_calls = 0
@@ -950,17 +950,21 @@ class MockProject:
     def GetMediaPool(self): return self._mp
     def IsRenderingInProgress(self): return self._rendering
     def GetRenderJobList(self): return list(self.render_jobs)
-    def LoadRenderPreset(self, name): self.loaded_presets.append(name); return True
+    def LoadRenderPreset(self, name):
+        self.loaded_presets.append(name)
+        self._render_settings = {}
+        self._render_mode = 1
+        return True
     def SetCurrentRenderMode(self, m): self._render_mode = m; return True
     def SetRenderSettings(self, s):
         if "ReplaceExistingFilesInPlace" in s:
             return False
-        self._last_render_settings = dict(s)
+        self._render_settings.update(s)
         return True
     def AddRenderJob(self):
         jid = f"job-{len(self.render_jobs)+1:03d}"
         self.render_job_timelines.append(self._current.GetName())
-        self.render_jobs.append({"id": jid, "JobId": jid, "mode": self._render_mode, "settings": dict(self._last_render_settings or {})})
+        self.render_jobs.append({"id": jid, "JobId": jid, "mode": self._render_mode, "settings": dict(self._render_settings)})
         return jid
     def StartRendering(self, ids=None):
         self.start_render_calls += 1

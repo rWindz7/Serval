@@ -375,6 +375,78 @@ def test_batch_render_ranges_restores_current_timeline():
         assert chk == {"cur": "Main Cut", "jobs": ["Secondary Cut", "Secondary Cut"], "start": ["Main Cut"]}, chk
 
 
+_RENDER_CALLS = "result = {'jobs': len(project.render_jobs), 'starts': project.start_render_calls}"
+
+
+def test_batch_render_ranges_checks_the_export_before_queueing():
+    with Serval() as s:
+        for export, code in (
+            ({"format": "otio"}, "INVALID_PARAMS"),
+            ({}, "INVALID_PARAMS"),
+            ({"path": s.path("x.otio"), "format": "bogus"}, "INVALID_PARAMS"),
+            ({"path": s.path("x.otio"), "timeline": "Nope"}, "TIMELINE_NOT_FOUND"),
+        ):
+            s.fails({"op": "batch_render_ranges", "targetDir": s.path("r"), "startRender": True, "exportTimeline": export}, code)
+        assert s.exec(_RENDER_CALLS) == {"jobs": 0, "starts": 0}
+
+
+def test_batch_render_ranges_fails_but_keeps_job_ids_after_queueing():
+    with Serval() as s:
+        render = {"op": "batch_render_ranges", "targetDir": s.path("r"), "startRender": True, "exportTimeline": {"path": s.path("x.otio")}}
+        assert s.op(render)["ok"] is True
+        s.exec("timeline.Export = lambda *a: False")
+        refused = s.op(render, expect_ok=False)
+        s.exec("def boom(*a):\n    raise OSError('disk full')\ntimeline.Export = boom")
+        raised = s.op(render, expect_ok=False)
+        assert raised["exportTimeline"] == {"ok": False, "error": "OSError: disk full"}, raised
+        s.exec("del timeline.Export\nproject.StartRendering = lambda ids: False")
+        res = s.do([render, {"op": "save_project"}])["data"]
+        assert res["executed"] == 1 and res["results"][0]["result"]["started"] is False, res
+        for idx, out in enumerate((refused, raised, res["results"][0]["result"]), 2):
+            assert out["queuedJobIds"] == [f"job-00{idx}"] and "already in the render queue" in out["note"], out
+
+
+def test_batch_render_ranges_reads_marks_from_settings():
+    marks = {"MarkIn": 86410, "MarkOut": 86420}
+    with Serval() as s:
+        def jobs(*jobs, **options):
+            return s.op({"op": "batch_render_ranges", "targetDir": s.tmp, "jobs": list(jobs), **options}, "--dry-run")["jobs"]
+
+        assert jobs({}, settings=marks)[0] == {"TargetDir": s.tmp, **marks, "SelectAllFrames": False}
+        assert jobs({"settings": marks})[0]["SelectAllFrames"] is False
+        assert jobs({"settings": {**marks, "SelectAllFrames": True}})[0]["SelectAllFrames"] is True
+        assert jobs({})[0] == {"TargetDir": s.tmp, "SelectAllFrames": True}
+        for bad in ({"MarkIn": 20, "MarkOut": 10}, {"MarkIn": -1}):
+            s.fails({"op": "batch_render_ranges", "targetDir": s.tmp, "settings": bad}, "INVALID_PARAMS", "--dry-run")
+
+
+def test_batch_render_ranges_jobs_do_not_inherit_settings():
+    first = {"name": "EP01", "markIn": 86400, "markOut": 86500}
+    with Serval() as s:
+        render = {"op": "batch_render_ranges", "targetDir": s.path("r"), "renderMode": 0}
+        queued = "result = [(j['mode'], j['settings']) for j in project.GetRenderJobList()]"
+
+        s.op({**render, "jobs": [first, {"name": "EP02", "markIn": 86600}, {"name": "EP03", "markOut": 86410}, {"name": "EP04"}]})
+        got = [(j["CustomName"], j["SelectAllFrames"], j["MarkIn"], j["MarkOut"]) for _, j in s.exec(queued)]
+        assert got[:3] == [("EP01", False, 86400, 86500), ("EP02", False, 86600, 86999), ("EP03", False, 86400, 86410)], got
+        assert got[3][:2] == ("EP04", True), got
+
+        for jobs, key in (
+            ([first, {"markIn": 86600}], "CustomName"),
+            ([{**first, "settings": {"ExportAudio": False}}, {"name": "EP02"}], "ExportAudio"),
+            ([first, {"name": "EP02", "settings": {"SelectAllFrames": False}}], "MarkIn"),
+        ):
+            err = s.fails({**render, "jobs": jobs}, "INVALID_PARAMS", "--dry-run")
+            assert "job #1" in err["error"] and key in err["error"], err
+
+        s.exec("project.render_jobs.clear()")
+        s.op({**render, "preset": "Master", "jobs": [{**first, "settings": {"ExportAudio": False}}, {"markIn": 86600}, {"markIn": 86700}]})
+        assert s.exec("result = project.loaded_presets") == ["Master", "Master"]
+        jobs = s.exec(queued)
+        assert [mode for mode, _ in jobs] == [0, 0, 0] and jobs[0][1]["ExportAudio"] is False, jobs
+        assert "CustomName" not in jobs[1][1] and "ExportAudio" not in jobs[1][1] and jobs[2][1]["MarkIn"] == 86700, jobs
+
+
 def _assert_report_types(res, *, failed, skipped):
     for key, count in (("failed", failed), ("skipped", skipped)):
         if count is None:
