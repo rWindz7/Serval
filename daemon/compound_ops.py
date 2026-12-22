@@ -15,7 +15,7 @@ _MARKER_DELETERS = (
 )
 
 
-def _compound_target(resolve: Any, spec: Dict[str, Any]) -> Tuple[Any, Any]:
+def compound_target(resolve: Any, spec: Dict[str, Any]) -> Tuple[Any, Any]:
     tl = get_timeline(resolve, spec.get("timeline"))
     found: Dict[Any, Tuple[Any, Any]] = {}
     for item in resolve_target_items(tl, spec["compound"]):
@@ -44,7 +44,7 @@ def _compound_target(resolve: Any, spec: Dict[str, Any]) -> Tuple[Any, Any]:
     return next(iter(found.values()))
 
 
-def _ref(item: Any, cc: Any) -> Dict[str, Any]:
+def compound_ref(item: Any, cc: Any) -> Dict[str, Any]:
     return {"id": safe(cc.GetUniqueId), "name": safe(cc.GetName), "itemId": safe(item.GetUniqueId)}
 
 
@@ -73,24 +73,11 @@ def _run_opened(resolve: Any, cc: Any, run: Callable[[], Dict[str, Any]]) -> Dic
 
 def compound_op(fn: CompoundFn, *, opens: bool) -> Callable[[Any, Dict[str, Any]], Dict[str, Any]]:
     def run(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-        item, cc = _compound_target(resolve, spec)
+        item, cc = compound_target(resolve, spec)
         result = _run_opened(resolve, cc, lambda: fn(cc, spec)) if opens else fn(cc, spec)
-        return {"compound": _ref(item, cc), **result}
+        return {"compound": compound_ref(item, cc), **result}
 
     return run
-
-
-def compound_preview(opens: bool) -> Callable[[Any, Dict[str, Any]], Dict[str, Any]]:
-    def preview(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-        item, cc = _compound_target(resolve, spec)
-        out: Dict[str, Any] = {"dryRun": True, "op": spec["op"], "wouldExecute": True, "compound": _ref(item, cc), "opensInTimeline": opens}
-        if spec.get("target") is not None:
-            items = resolve_target_items(cc, spec["target"])
-            out["wouldAffectCount"] = len(items)
-            out["targets"] = [{"id": safe(it.GetUniqueId), "name": safe(it.GetName)} for it in items[:25]]
-        return out
-
-    return preview
 
 
 def tracks(apply: TrackApply) -> CompoundFn:

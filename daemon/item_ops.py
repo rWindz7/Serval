@@ -201,6 +201,7 @@ def op_set_clip_color(resolve: Any, spec: Dict[str, Any]) -> Any:
             it = id_to_item.get(str(cid))
             if it is None:
                 missing.append(str(cid))
+                failed_rows.append({"id": str(cid), "error": "not found"})
                 continue
             if safe(it.GetType) == "generator":
                 skipped_generators += 1
@@ -210,7 +211,7 @@ def op_set_clip_color(resolve: Any, spec: Dict[str, Any]) -> Any:
             else:
                 failed_rows.append({"id": str(cid), "error": "SetClipColor returned False"})
         out_col: Dict[str, Any] = {
-            "ok": not missing and not failed_rows,
+            "ok": not failed_rows,
             "updated": updated,
             "total": len(mapping),
             "skippedGenerators": skipped_generators,

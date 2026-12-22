@@ -17,6 +17,7 @@ from resolve_core import (
     obj_key,
     resolve_method,
     safe,
+    track_count,
 )
 
 
@@ -211,6 +212,14 @@ def apply_tracks(container: Any, spec: Dict[str, Any], apply: TrackApply) -> Dic
 
 def track_op(apply: TrackApply) -> Callable[[Any, Dict[str, Any]], Any]:
     return lambda resolve, spec: apply_tracks(get_timeline(resolve, spec.get("timeline")), spec, apply)
+
+
+def missing_tracks(container: Any, spec: Dict[str, Any]) -> List[Dict[str, Any]]:
+    return [
+        {"trackType": entry["trackType"], "trackIndex": entry["trackIndex"], "error": "track not found"}
+        for entry in spec.get("tracks") or [spec]
+        if not 1 <= entry["trackIndex"] <= track_count(container, entry["trackType"])
+    ]
 
 
 def set_track_name(container: Any, tt: str, ti: int, entry: Dict[str, Any]) -> Any:

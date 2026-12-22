@@ -146,8 +146,8 @@ def _comp_ref(item: Any, ref: Any) -> Tuple[int, str, Any]:
     return idx, names[idx - 1], comp
 
 
-def comp_ref_failures(items: List[Any], ref: Any) -> List[Dict[str, Any]]:
-    return _apply_items(items, lambda item: {"comp": _comp_ref(item, ref)[1]})["failed"]
+def check_comp_refs(items: List[Any], ref: Any) -> Dict[str, Any]:
+    return _apply_items(items, lambda item: {"comp": _comp_ref(item, ref)[1]})
 
 
 def cmd_fusion(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:

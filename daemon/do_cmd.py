@@ -4,7 +4,7 @@ import contextlib
 import itertools
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from resolve_core import ServalError, get_project, get_timeline, obj_key, require_object, safe
 from audit_log import append_audit_log
@@ -166,11 +166,12 @@ def _run_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
 
     preview_tl: Any = None
     comps_unsettled = False
+    earlier_ops: Set[str] = set()
     for idx, spec in enumerate(ops):
         t0 = time.perf_counter()
         try:
             obj_spec = require_object(spec, f"Operation #{idx}")
-            context = {"preview_timeline": preview_tl, "comps_unsettled": comps_unsettled} if dry_run else {}
+            context = {"preview_timeline": preview_tl, "comps_unsettled": comps_unsettled, "earlier_ops": earlier_ops} if dry_run else {}
             res = run_op(resolve, obj_spec, dry_run=dry_run, **context)
             step_ok = not (isinstance(res, dict) and res.get("ok") is False)
             if not step_ok:
@@ -179,6 +180,8 @@ def _run_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
                 next_tl = _next_preview_timeline(preview_tl, obj_spec)
                 comps_unsettled = comps_unsettled or next_tl is not preview_tl or _changes_comps(obj_spec)
                 preview_tl = next_tl
+                if not obj_spec.get("dryRun", obj_spec.get("dry_run", False)):
+                    earlier_ops.add(obj_spec["op"])
             results.append({
                 "index": idx,
                 "op": spec.get("op"),

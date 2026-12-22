@@ -207,12 +207,68 @@ def test_create_bin_parent_and_import_timeline_folders():
     with Serval() as s:
         s.do([{"op": "create_bin", "name": "RAW"}, {"op": "create_bin", "name": "Day1", "under": "Master/RAW"}, {"op": "create_bin", "name": "Cam A", "under": "current"}])
         assert s.exec("raw = mp.GetRootFolder().GetSubFolderList()\nresult = [len(raw), raw[0].GetSubFolderList()[0].GetSubFolderList()[0].GetName()]") == [1, "Cam A"]
-        s.fails({"op": "create_bin", "name": "X", "under": "Master/Nope"}, "FOLDER_NOT_FOUND")
         for flags in (["--dry-run"], []):
+            s.fails({"op": "create_bin", "name": "X", "under": "Master/Nope"}, "FOLDER_NOT_FOUND", *flags)
             for bad in (5, [5], {"a": 1}):
                 s.fails({"op": "import_timeline", "path": "a.otio", "sourceClipsFolders": bad}, "INVALID_PARAMS", *flags)
         s.op({"op": "import_timeline", "path": s.path("a.otio"), "sourceClipsFolders": "Master/RAW"})
         assert s.exec("result = [f.GetName() for f in mp.last_import[1]['sourceClipsFolders']]") == ["RAW"]
+
+
+def test_previews_fail_when_the_live_op_would():
+    with Serval() as s:
+        for spec, code in (
+            ({"op": "set_timeline", "name": "Nope"}, "TIMELINE_NOT_FOUND"),
+            ({"op": "delete_gaps", "timeline": "Nope"}, "TIMELINE_NOT_FOUND"),
+            ({"op": "add_marker", "frame": 5, "timeline": "Nope"}, "TIMELINE_NOT_FOUND"),
+            ({"op": "append_clips", "clips": ["Nope.mov"]}, "TARGET_NOT_FOUND"),
+            ({"op": "append_clips", "clips": ["A001_RAW.MOV"], "timeline": "Nope"}, "TIMELINE_NOT_FOUND"),
+            ({"op": "trim", "target": "V1:0", "start": 200, "end": 100}, "INVALID_PARAMS"),
+            ({"op": "trim", "target": "V1:0", "duration": -5}, "INVALID_PARAMS"),
+        ):
+            for flags in (["--dry-run"], []):
+                s.fails(spec, code, *flags)
+
+        track = {"trackType": "video", "trackIndex": 99}
+        for spec in (
+            {"op": "delete_track", **track},
+            {"op": "set_track_name", **track, "name": "X"},
+            {"op": "set_track_enabled", "tracks": [{**_TRACK, "enabled": True}, {**track, "enabled": True}]},
+            {"op": "compound_set_track_locked", "compound": "V2:1", **track, "locked": True},
+        ):
+            dry = s.op(spec, "--dry-run", expect_ok=False)
+            assert dry["wouldExecute"] is False and dry["failed"] == [{**track, "error": "track not found"}], dry
+            s.op(spec, expect_ok=False)
+
+        mapping = {"op": "set_clip_color", "mapping": {"v1-0": "Teal", "gone": "Teal"}}
+        dry = s.op(mapping, "--dry-run", expect_ok=False)
+        assert dry["wouldAffectCount"] == 1 and dry["failedCount"] == 1, dry
+        live = s.op(mapping, expect_ok=False)
+        assert dry["failed"] == live["failed"] == [{"id": "gone", "error": "not found"}] and live["missing"] == ["gone"], live
+
+        item = s.op({"op": "delete_clips", "targets": "V3:0"}, "--dry-run")
+        assert item["targets"] == [{"id": "v1-0", "name": "A001_PROXY.mov"}], item
+        comp = s.op({"op": "fusion_add_tool", "id": "Blur"}, "--dry-run", expect_ok=False)
+        assert comp["targets"] == [{"id": "v1-0", "name": "A001_PROXY.mov"}], comp
+
+
+def test_previews_allow_what_an_earlier_op_creates():
+    with Serval() as s:
+        for first, then, key in (
+            ({"op": "import_media", "paths": [s.path("new.mov")]}, {"op": "append_clips", "clips": ["new.mov"]}, "target"),
+            ({"op": "import_media", "paths": [s.path("new.mov")]}, {"op": "transcribe", "media": ["new.mov"]}, "target"),
+            ({"op": "add_track"}, {"op": "set_track_name", "trackType": "video", "trackIndex": 4, "name": "X"}, "track"),
+            ({"op": "create_bin", "name": "RAW"}, {"op": "create_bin", "name": "Day1", "under": "Master/RAW"}, "folder"),
+            ({"op": "append_clips", "clips": ["A001_RAW.MOV"]}, {"op": "set_clip_color", "target": "V1:5", "color": "Teal"}, "target"),
+            ({"op": "append_clips", "clips": ["A001_RAW.MOV"]}, {"op": "set_cdl", "target": "V1:5", "cdl": _FULL_CDL}, "target"),
+            ({"op": "exec", "code": "pass"}, {"op": "append_clips", "clips": ["new.mov"]}, "target"),
+        ):
+            dry = s.do([first, then], "--dry-run")["data"]
+            assert dry["failed"] == 0 and dry["results"][1]["result"][f"{key}DependsOnEarlierOp"] is True, dry
+            assert "targets" not in dry["results"][1]["result"], dry
+        for first in ({"op": "save_project"}, {"op": "add_track", "dryRun": True}):
+            dry = s.do([first, {"op": "set_track_name", "trackType": "video", "trackIndex": 4, "name": "X"}], "--dry-run")["data"]
+            assert dry["failed"] == 1, dry
 
 
 def test_edit_ops_reach_resolve_with_the_right_arguments():
