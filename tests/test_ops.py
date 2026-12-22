@@ -264,8 +264,9 @@ def test_import_media_payloads_and_media_already_in_the_pool():
         plate = {"FilePath": s.path("VFX_Plate.%04d.exr"), "StartIndex": 1, "EndIndex": 50}
         listed = s.op({"op": "import_media", "paths": [plate]})
         assert listed["alreadyInPool"] == [plate["FilePath"]] and listed["failed"] == [], listed
-        percent = {"FilePath": s.path("100%done/a.%04d.exr"), "StartIndex": 1, "EndIndex": 2}
-        s.exec(f"mp.GetRootFolder()._clips.append(type(project._mpis['raw'])('mpi-pct', 'a', {s.path('100%done/a.[0001-0002].exr')!r}))")
+        folder = s.path("100%done")
+        percent = {"FilePath": os.path.join(folder, "a.%04d.exr"), "StartIndex": 1, "EndIndex": 2}
+        s.exec(f"mp.GetRootFolder()._clips.append(type(project._mpis['raw'])('mpi-pct', 'a', {os.path.join(folder, 'a.[0001-0002].exr')!r}))")
         assert s.op({"op": "import_media", "paths": [percent]})["alreadyInPool"] == [percent["FilePath"]]
         other = s.op({"op": "import_media", "paths": [{**plate, "EndIndex": 60}]}, expect_ok=False)
         assert other["failed"] == [{"path": plate["FilePath"], "error": "not imported"}], other

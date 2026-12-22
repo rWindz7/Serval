@@ -110,6 +110,10 @@ def test_cold_start_and_kill_recover_with_one_daemon():
         first = s.pid
         assert sys.platform == "win32" or s.daemon_pids() == [first]
         os.kill(first, 9)
+        # Until the OS has closed the socket of the killed daemon, it accepts connections that nobody will answer.
+        deadline = time.monotonic() + 20
+        while s.call("daemon", "status").get("errorDetail", {}).get("code") != "DAEMON_NOT_RUNNING":
+            assert time.monotonic() < deadline, "the killed daemon must go away"
         statuses(s, 20)
         assert s.pid != first
         assert sys.platform == "win32" or s.daemon_pids() == [s.pid]
