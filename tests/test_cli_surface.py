@@ -31,9 +31,19 @@ def test_socket_hardening():
         big_payload = b'{"id":1,"cmd":"ping","args":{"pad":"' + (b"x" * (8 * 1024 * 1024 + 128)) + b'"}}\n'
         big = json.loads(raw_socket_send(s.env["SERVAL_SOCKET"], big_payload).decode("utf-8"))
         assert big["ok"] is False and big["errorDetail"]["code"] == "PAYLOAD_TOO_LARGE", big
-        res = s.err("SERIALIZATION_ERROR", "exec", "--code", r"result = '\ud800'")
-        assert res["errorDetail"]["retryable"] is False and "surrogates not allowed" in res["error"], res
+        s.exec("type(project._mpis['proxy']).GetTranscription = lambda self: {1, 2}")
+        res = s.do_err("SERIALIZATION_ERROR", [{"op": "get_transcription", "media": ["A001_PROXY.mov"]}])
+        assert res["errorDetail"]["retryable"] is False and "not JSON serializable" in res["error"], res
         assert s.pid == pid, "EOF, oversize and unserializable replies must not crash the daemon"
+
+
+def test_lone_surrogates_do_not_discard_the_reply():
+    with Serval() as s:
+        assert s.data("exec", "--code", r"print('a\ud83d'); result = 'b\ud83d'") == {"output": "a?\n", "result": "b?"}
+        assert "ValueError: c?" in s.err("EXEC_ERROR", "exec", "--code", r"raise ValueError('c\ud83d')")["error"]
+        res = s.data("do", "--ops", r'[{"op":"create_timeline","name":"Cut \ud83d"}]')
+        assert res["results"][0]["result"] == {"timeline": "Cut ?"} and "auditError" not in res, res
+        assert s.audited_batches()[-1]["timeline"] == "Cut ?"
 
 
 def test_inspect_track_ops_and_diff():

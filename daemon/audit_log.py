@@ -67,7 +67,7 @@ def append_audit_log(entry: Dict[str, Any]) -> Optional[str]:
         line = json.dumps(entry, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
-            _write_all(fd, line.encode("utf-8"))
+            _write_all(fd, line.encode("utf-8", "replace"))
         finally:
             os.close(fd)
     except (OSError, TypeError, ValueError) as exc:

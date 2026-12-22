@@ -46,23 +46,13 @@ def test_conflicting_dry_run_flags_rejected():
 def test_unexpected_handler_error_is_internal_error():
     with Serval() as s:
         s.exec(
-            "import sys\n"
-            "daemon_cls = sys.modules['__main__'].ServalDaemon\n"
-            "original = daemon_cls.handle_request\n"
-            "def handle_request(self, req):\n"
-            "    if req.get('cmd') == 'boom':\n"
-            "        raise RuntimeError('kaboom')\n"
-            "    return original(self, req)\n"
-            "daemon_cls.handle_request = handle_request\n"
-            "result = True"
+            "def broken(self):\n"
+            "    raise RuntimeError('kaboom')\n"
+            "type(resolve).GetExtrasPackages = broken"
         )
-        pid = s.pid
-        resp = raw_request(s, {"id": 42, "cmd": "boom"})
-        ed = resp["errorDetail"]
-        assert resp["id"] == 42 and resp["ok"] is False and ed["code"] == "INTERNAL_ERROR", resp
-        assert "RuntimeError" in ed["message"] and "kaboom" in ed["message"], resp
-        assert raw_request(s, {"id": 43, "cmd": "ping"})["ok"] is True
-        assert s.pid == pid
+        res = s.err("INTERNAL_ERROR", "extras")
+        assert res["error"] == res["errorDetail"]["message"] == "RuntimeError: kaboom", res
+        assert s.data("status")["connected"] is True
 
 
 def test_param_and_wire_validation():
@@ -74,9 +64,6 @@ def test_param_and_wire_validation():
         ):
             for extra in (["--dry-run"], []):
                 s.fails(spec, "INVALID_PARAMS", *extra)
-
-        r0 = s.do([{"op": "set_clip_color", "target": {"ids": 5}, "color": "Blue"}])["data"]["results"][0]
-        assert r0["ok"] is False and r0["errorDetail"]["code"], r0
 
         r0 = s.fails({"op": "set_clip_color", "target": {"ids": ["v1-1", "v1-typo"]}, "color": "Pink"}, "TARGET_NOT_FOUND")
         assert "v1-typo" in r0["error"], r0
@@ -117,6 +104,25 @@ def test_param_and_wire_validation():
         assert resp["ok"] is False and resp["errorDetail"]["code"] == "REQUEST_TIMEOUT", resp
         assert resp["errorDetail"]["retryable"] is True and elapsed < 3.0, (elapsed, resp)
         assert s.pid == pid, "a stalled client must not crash the daemon"
+
+
+def test_bad_selectors_are_invalid_params():
+    with Serval() as s:
+        for target in (
+            "",
+            " ",
+            {"name": ""},
+            {"track": "V1", "name": " "},
+            {"ids": 5},
+            {"ids": "v1-0"},
+            {"track": "V1", "index": "x"},
+            {"name": "A001", "index": [0]},
+        ):
+            for extra in (["--dry-run"], []):
+                s.fails({"op": "delete_clips", "target": target}, "INVALID_PARAMS", *extra)
+            if isinstance(target, dict):
+                s.err("INVALID_PARAMS", "grade", "--target", json.dumps(target))
+        assert s.exec("result = timeline.deleted_clips") == []
 
 
 def test_cli_ipc_error_detail():

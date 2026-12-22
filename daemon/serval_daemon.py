@@ -172,7 +172,14 @@ class ResolveSession:
                     sys.path.append(mod_dir)
                 if os.path.isfile(lib_path):
                     os.environ.setdefault("RESOLVE_SCRIPT_LIB", lib_path)
-            import DaVinciResolveScript as dvr  # type: ignore
+            try:
+                import DaVinciResolveScript as dvr  # type: ignore
+            except ImportError as exc:
+                raise ServalError(
+                    f"Cannot load Resolve's scripting module: {exc}",
+                    code="SCRIPTING_MODULE_MISSING",
+                    fix="Run `serval doctor` to check the Resolve paths, and set RESOLVE_SCRIPT_LIB if Resolve is installed elsewhere.",
+                ) from exc
         self._dvr = dvr
         return self._dvr
 
@@ -307,14 +314,13 @@ def _ms_since(t0: float) -> float:
 
 
 def _error_envelope(req_id: Any, exc: BaseException, ms: float) -> Dict[str, Any]:
-    payload: Dict[str, Any] = {"id": req_id, "ok": False, "ms": ms, "error": str(exc)}
-    if isinstance(exc, ServalError):
-        payload["errorDetail"] = exc.to_dict()
-    return payload
+    if not isinstance(exc, ServalError):
+        exc = ServalError(f"{type(exc).__name__}: {exc}", code="INTERNAL_ERROR")
+    return {"id": req_id, "ok": False, "ms": ms, "error": str(exc), "errorDetail": exc.to_dict()}
 
 
 def _encode(resp: Dict[str, Any]) -> bytes:
-    return (json.dumps(resp, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+    return (json.dumps(resp, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8", "replace")
 
 
 def _read_line(conn: socket.socket, conn_timeout: float) -> bytes:
@@ -643,7 +649,7 @@ class ServalDaemon:
             resp = self._respond(line)
             try:
                 wire = _encode(resp)
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, RecursionError) as exc:
                 failed = ServalError(f"Response serialization failed: {exc}", code="SERIALIZATION_ERROR")
                 wire = _encode(_error_envelope(resp.get("id"), failed, resp.get("ms", 0.0)))
             _send(conn, wire)
@@ -660,11 +666,7 @@ class ServalDaemon:
                     return _error_envelope(req.get("id"), unauthorized, 0.0)
         except Exception as exc:
             return _error_envelope(None, ServalError(f"Invalid JSON request: {exc}", code="INVALID_JSON"), 0.0)
-        try:
-            return self.handle_request(req)
-        except Exception as exc:
-            internal = ServalError(f"Internal error: {type(exc).__name__}: {exc}", code="INTERNAL_ERROR")
-            return _error_envelope(req.get("id"), internal, 0.0)
+        return self.handle_request(req)
 
 
 def main() -> int:

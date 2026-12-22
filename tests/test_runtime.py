@@ -25,6 +25,8 @@ def test_skill_sync_and_tc_math():
     assert core.tc_to_frames_or_none("00:10:00;00", 29.97) == 17982
     assert core.tc_to_frames_or_none("01:00:00;00", 59.94) == 215784
     assert core.tc_to_frames("01:00:00:00", 29.97) == 108000
+    assert core.tc_to_frames("01:59:59:23", 24) == 172799
+    assert [core.tc_to_frames_or_none(tc, 24) for tc in ("01:00:00:24", "01:00:60:00", "01:60:00:00")] == [None] * 3
 
 
 def test_daemon_stdlib_only():
@@ -109,6 +111,17 @@ def test_missing_param_fix_is_uniform():
         standard = s.fails({"op": "set_timeline"}, "INVALID_PARAMS")["errorDetail"]["fix"]
         workflow = s.fails({"op": "rename_bin", "path": "Master"}, "INVALID_PARAMS")["errorDetail"]["fix"]
         assert standard == workflow == "Provide parameter 'name'.", (standard, workflow)
+
+
+def test_missing_scripting_module_points_to_doctor():
+    import serval_daemon
+
+    with patch.dict(sys.modules, {"DaVinciResolveScript": None}), patch.dict(os.environ), patch.object(sys, "path", list(sys.path)):
+        try:
+            serval_daemon.ResolveSession()._load_dvr()
+            raise AssertionError("expected a ServalError")
+        except serval_daemon.ServalError as exc:
+            assert exc.code == "SCRIPTING_MODULE_MISSING" and "serval doctor" in exc.fix, exc.to_dict()
 
 
 def test_append_clips_rejects_ambiguous_media_name():
@@ -352,6 +365,7 @@ def test_inspect_edit_tracks_and_range():
             (("--tracks", "V9"), "TARGET_NOT_FOUND"),
             (("--tracks", "X1"), "INVALID_PARAMS"),
             (("--range", "86520"), "INVALID_PARAMS"),
+            (("--range", "01:00:99:00..01:02:00:00"), "INVALID_PARAMS"),
             (("--range", "86600..86500"), "INVALID_PARAMS"),
         ):
             s.err(code, "inspect", *args)
