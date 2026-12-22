@@ -564,7 +564,13 @@ def _timeline_offset(tl: Any, proj: Any, args: Dict[str, Any]) -> int:
     if args.get("offset") is not None:
         return int(args["offset"])
     record = _record_frame(tl, proj, args)
-    return max(0, record - int(safe(tl.GetStartFrame, 0) or 0)) if record is not None else 0
+    if record is None:
+        return 0
+    start = int(safe(tl.GetStartFrame, 0) or 0)
+    last = int(safe(tl.GetEndFrame, 0) or 0) - 1
+    if args.get("tc") and not start <= record <= last:
+        raise ServalError(f"{args['tc']} is timeline frame {record}, outside {start}..{last}", code="INVALID_PARAMS")
+    return max(0, record - start)
 
 
 def _item_offset(item: Any, tl: Any, proj: Any, args: Dict[str, Any]) -> int:

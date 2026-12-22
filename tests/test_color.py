@@ -56,6 +56,17 @@ timeline._tc = '{tc}'
         assert s.data("inspect")["timeline"]["playheadFrame"] is None
 
 
+def test_frame_rejects_a_timecode_outside_the_timeline():
+    with Serval() as s:
+        out = s.path("edge.jpg")
+        for tc in ("00:59:59:23", "01:00:25:00"):
+            s.err("INVALID_PARAMS", "frame", "--out", out, "--tc", tc)
+        assert s.data("frame", "--out", out, "--tc", "01:00:00:00")["frameOffset"] == 0
+        assert s.data("frame", "--out", out, "--tc", "01:00:24:23")["frameOffset"] == 599
+        s.exec("timeline._tc = '01:00:25:00'")
+        assert s.data("frame", "--out", out)["frameOffset"] == 600, "the playhead can sit one frame past the end"
+
+
 def test_frame_clip_and_photo_sources():
     with Serval() as s:
         out = s.path("ref.jpg")
