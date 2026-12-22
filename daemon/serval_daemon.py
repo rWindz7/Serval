@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import hmac
 import json
 import os
+import pathlib
 import re
 import secrets
 import signal
@@ -19,6 +21,7 @@ from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Se
 _DAEMON_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DAEMON_DIR not in sys.path:
     sys.path.insert(0, _DAEMON_DIR)
+_NEUTRAL_DIR = pathlib.Path(_DAEMON_DIR).anchor
 
 import do_cmd  # noqa: E402
 import exec_sandbox  # noqa: E402
@@ -397,6 +400,25 @@ def _name_crash_trigger(exc: ServalError, previous: Optional[Tuple[str, float, f
     )
 
 
+@contextlib.contextmanager
+def _working_dir(path: Any) -> Iterator[None]:
+    if path is not None:
+        try:
+            if not isinstance(path, str) or not os.path.isabs(path):
+                raise ValueError("not an absolute path")
+            os.chdir(path)
+        except (OSError, ValueError) as exc:
+            raise ServalError(
+                f"Cannot enter the caller's working directory {path!r}: {exc}",
+                code="INVALID_PARAMS",
+                fix="Run serval from a directory that exists and that the daemon can enter.",
+            ) from exc
+    try:
+        yield
+    finally:
+        os.chdir(_NEUTRAL_DIR)
+
+
 class ServalDaemon:
     def __init__(self, socket_path: str, pid_path: str, mock_module: Optional[str] = None) -> None:
         self.socket_path = socket_path
@@ -433,7 +455,8 @@ class ServalDaemon:
                 self.should_stop = True
                 data = {"stopping": True, "pid": os.getpid()}
             else:
-                data = self._dispatch_resolve(cmd, args)
+                with _working_dir(req.get("cwd")):
+                    data = self._dispatch_resolve(cmd, args)
         except Exception as exc:
             if isinstance(exc, ServalError) and exc.code == "TIMEOUT":
                 self.should_stop = True
@@ -684,7 +707,12 @@ def main() -> int:
     parser.add_argument("--mock", default=os.environ.get("SERVAL_MOCK_DVR"))
     args = parser.parse_args()
 
-    daemon = ServalDaemon(args.socket, args.pid_file, mock_module=args.mock)
+    daemon = ServalDaemon(
+        os.path.abspath(args.socket),
+        os.path.abspath(args.pid_file),
+        mock_module=os.path.abspath(args.mock) if args.mock else None,
+    )
+    os.chdir(_NEUTRAL_DIR)
     daemon.serve()
     return 0
 

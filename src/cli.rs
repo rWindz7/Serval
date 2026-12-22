@@ -296,21 +296,12 @@ fn do_payload_with(args: &[String], lut_dir: Option<String>) -> Result<String, C
         .build())
 }
 
-fn lut_dir() -> Result<Option<String>, CliError> {
-    let Some(raw) = env_nonempty("SERVAL_LUT_DIR") else {
-        return Ok(None);
-    };
-    if raw.starts_with('~') || std::path::Path::new(&raw).is_absolute() {
-        return Ok(Some(raw));
-    }
-    let path =
-        std::path::absolute(raw).map_err(|e| format!("Cannot resolve SERVAL_LUT_DIR: {e}"))?;
-    let path = path.to_str().ok_or("LUT directory is not valid UTF-8")?;
-    Ok(Some(path.to_owned()))
+fn lut_dir() -> Option<String> {
+    env_nonempty("SERVAL_LUT_DIR")
 }
 
 fn do_payload(args: &[String]) -> Result<String, CliError> {
-    do_payload_with(args, lut_dir()?)
+    do_payload_with(args, lut_dir())
 }
 
 fn diff_payload(args: &[String]) -> Result<String, CliError> {
@@ -450,7 +441,7 @@ pub fn run(sub: &str, args: &[String]) -> Result<Output, CliError> {
         "grade" => (parse_flags("grade", args, GRADE)?.build(), 60),
         "luts" => (
             parse_flags("luts", args, LUTS)?
-                .opt_str("lutDir", lut_dir()?)
+                .opt_str("lutDir", lut_dir())
                 .build(),
             30,
         ),

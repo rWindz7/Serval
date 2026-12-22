@@ -2,11 +2,20 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 from unittest.mock import patch
 
-from serval_harness import ROOT, Serval
+from serval_harness import BIN, ROOT, Serval
+from test_wire import raw_request
+
+
+def call_from(s, folder, *args):
+    out = subprocess.run([BIN, *args], cwd=folder, env=s.env, capture_output=True, encoding="utf-8", timeout=15).stdout
+    res = json.loads(out)
+    assert res["ok"], res
+    return res["data"]
 
 
 def test_skill_sync_and_tc_math():
@@ -104,6 +113,40 @@ def test_crash_after_a_command_names_that_command():
             detail = s.err("RESOLVE_NOT_RUNNING", cmd)["errorDetail"]
             assert "the previous command `exec`, so that command likely triggered it" in detail["message"], (cmd, detail)
             assert detail["details"]["afterCommand"]["cmd"] == "exec", (cmd, detail)
+
+
+def test_relative_paths_resolve_against_the_callers_directory():
+    with Serval(SERVAL_AUDIT_LOG="off") as s:
+        folders = [os.path.dirname(s.write(f"{name}/note.txt", name)) for name in ("first", "second")]
+        for folder in folders:
+            call_from(s, folder, "frame", "--out", "frame.jpg")
+            call_from(s, folder, "do", "--ops", '[{"op": "export_timeline", "path": "cut.otio"}]')
+            script = "import os\nresult = [open('note.txt').read(), os.getcwd()]"
+            note, cwd = call_from(s, folder, "exec", "--code", script)["result"]
+            assert note == os.path.basename(folder) and os.path.samefile(cwd, folder), (note, cwd)
+            assert sorted(os.listdir(folder)) == ["cut.otio", "frame.jpg", "note.txt"], os.listdir(folder)
+        assert s.data("daemon", "status")["requests"] == 7
+
+        cwd_req = {"id": 1, "cmd": "exec", "args": {"code": "import os\nresult = os.getcwd()"}}
+        neutral = raw_request(s, cwd_req)["data"]["result"]
+        assert neutral == os.path.dirname(neutral), neutral
+        for bad in (s.path("gone"), "first", s.path("first/note.txt"), 5):
+            detail = raw_request(s, {**cwd_req, "cwd": bad})["errorDetail"]
+            assert detail["code"] == "INVALID_PARAMS" and repr(bad) in detail["message"], detail
+        assert raw_request(s, {**cwd_req, "cwd": folders[0]})["ok"] is True
+
+
+def test_relative_socket_and_pid_paths_belong_to_the_starting_directory():
+    with Serval(SERVAL_AUDIT_LOG="off") as s:
+        absolute = dict(s.env)
+        s.env.update(SERVAL_SOCKET="rel.sock", SERVAL_PID="rel.pid", SERVAL_MOCK_DVR="mock_dvr.py")
+        try:
+            call_from(s, s.tmp, "status")
+            assert os.path.isfile(s.path("rel.pid"))
+            call_from(s, s.tmp, "daemon", "stop")
+            assert not os.path.exists(s.path("rel.pid")) and not os.path.exists(s.path("rel.sock"))
+        finally:
+            s.env.update({**absolute, "SERVAL_SOCKET": s.path("rel.sock"), "SERVAL_PID": s.path("rel.pid")})
 
 
 def test_missing_param_fix_is_uniform():
