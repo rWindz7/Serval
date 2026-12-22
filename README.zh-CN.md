@@ -251,7 +251,7 @@ serval exec --code "result = {'project': project.GetName(), 'timelines': project
 serval daemon status    # 也可以是 start、stop、restart、log
 ```
 
-`stop` 和 `restart` 不会打断正在执行的命令，此时返回 `DAEMON_BUSY`，守护进程在命令结束后退出。加 `--force` 会立即强制结束守护进程；命令可能只执行了一半，之后请用 `serval inspect` 检查时间线。
+`stop` 和 `restart` 不会打断正在执行的命令，此时返回 `DAEMON_BUSY`，守护进程在命令结束后退出。加 `--force` 后，如果命令约 8 秒内没有结束，就强制结束守护进程；命令可能只执行了一半，之后请用 `serval inspect` 检查时间线。
 
 ## 环境变量
 

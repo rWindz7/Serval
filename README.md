@@ -251,7 +251,7 @@ Manage the daemon:
 serval daemon status    # or: start, stop, restart, log
 ```
 
-`stop` and `restart` do not interrupt a running command; they return `DAEMON_BUSY`, and the daemon exits when the command ends. Add `--force` to kill the daemon at once, then check the timeline with `serval inspect`, because the command may be half done.
+`stop` and `restart` do not interrupt a running command; they return `DAEMON_BUSY`, and the daemon exits when the command ends. Add `--force` to kill the daemon if the command has not ended after about 8 seconds, then check the timeline with `serval inspect`, because the command may be half done.
 
 ## Environment variables
 
