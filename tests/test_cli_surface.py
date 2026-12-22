@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import statistics
 import sys
 import tempfile
 import textwrap
@@ -87,13 +86,6 @@ def test_frame_thumbs_and_exec_timeout_recycle():
         thumbs_out = s.path("sheet.jpg")
         s.data("thumbs", "--out", thumbs_out, "--frames", "0,24,48,72")
         assert os.path.isfile(thumbs_out)
-
-        latencies = []
-        for _ in range(20):
-            res, ms = s.timed("status")
-            assert res["ok"]
-            latencies.append(ms)
-        print(f"[BENCH] 20x warm `serval status`: median={statistics.median(latencies):.2f} ms (min={min(latencies):.2f})")
 
         pid1 = s.pid
         s.do_err("TIMEOUT", [

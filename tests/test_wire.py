@@ -131,7 +131,7 @@ def test_cli_ipc_error_detail():
 
         started = s.path("busy.started")
         busy = subprocess.Popen(
-            [BIN, "exec", "--timeout", "20", "--code", f"import time\nopen({started!r}, 'w').close()\ntime.sleep(8)\nresult = 'done'"],
+            [BIN, "exec", "--timeout", "20", "--code", f"import time\nopen({started!r}, 'w').close()\ntime.sleep(6)\nresult = 'done'"],
             env=s.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         deadline = time.monotonic() + 10

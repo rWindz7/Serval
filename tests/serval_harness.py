@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -78,8 +80,20 @@ class Serval:
         return self
 
     def __exit__(self, *exc):
-        run_cli(["daemon", "stop"], self.env)
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        try:
+            run_cli(["daemon", "stop"], self.env)
+        finally:
+            for pid in self.daemon_pids():
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+            shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def daemon_pids(self):
+        """Every live daemon of this instance, also one that its PID file no longer names (Unix only)."""
+        if sys.platform == "win32":
+            return []
+        ps = subprocess.run(["ps", "-axww", "-o", "pid=,args="], capture_output=True, encoding="utf-8", errors="replace")
+        return [int(p.split()[0]) for p in ps.stdout.splitlines() if self.tmp in p and "serval_daemon.py" in p]
 
     def path(self, name):
         return os.path.join(self.tmp, name)
