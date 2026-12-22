@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any, Callable, Dict, Tuple
 
 from item_ops import marker_args, optional
-from resolve_core import ServalError, get_project, get_timeline, obj_key, resolve_method, resolve_target_items, safe
+from resolve_core import ServalError, Unmet, get_project, get_timeline, obj_key, resolve_method, resolve_target_items, safe
 from timeline_ops import TrackApply, apply_tracks
 
 CompoundFn = Callable[[Any, Dict[str, Any]], Dict[str, Any]]
@@ -29,9 +29,11 @@ def compound_target(resolve: Any, spec: Dict[str, Any]) -> Tuple[Any, Any]:
             )
         cc = safe(getter)
         if cc is None:
-            raise ServalError(
+            raise Unmet(
                 f"{safe(item.GetName)!r} is not a compound clip",
                 code="NOT_COMPOUND_CLIP",
+                kind="clip",
+                target=spec["compound"],
                 fix="Select the outer compound clip on the timeline. Resolve also unlinks it after CompoundClip.SetStartTimecode.",
             )
         found.setdefault(safe(cc.GetUniqueId), (item, cc))

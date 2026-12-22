@@ -3,6 +3,9 @@ from __future__ import annotations
 from serval_harness import Serval
 
 SWITCH = {"op": "set_timeline", "name": "Secondary Cut"}
+_ITEM = "timeline.GetItemListInTrack('video', 1)[0]"
+_COMPOUND = "timeline.GetItemListInTrack('video', 2)[1].GetCompoundClip()"
+_COMP_ON_V3 = "timeline.GetItemListInTrack('video', 3)[0].AddFusionComp()"
 CDL = {"Slope": "1.1 1 1", "Offset": "0 0 0", "Power": "1 1 1", "Saturation": 0.9}
 
 
@@ -186,6 +189,8 @@ def test_previews_of_frames_wait_for_playhead_and_edits():
         assert previews(s, {"op": "set_timecode", "tc": "01:00:05:00"}, frame)[1] == waiting
         assert previews(s, {"op": "append_clips", "clips": ["A001_RAW.MOV"]}, later)[1] == waiting
         s.fails(later, "INVALID_PARAMS", "--dry-run")
+        elsewhere = previews(s, {"op": "set_timecode", "tc": "01:00:05:00"}, {**frame, "timeline": "Secondary Cut"})[1]
+        assert "targetDependsOnEarlierOp" not in elsewhere, elsewhere
         assert s.do([{"op": "add_track"}, later], "--dry-run")["data"]["failed"] == 1
 
 
@@ -223,3 +228,79 @@ def test_replace_preview_checks_media_before_the_timeline_exists():
         assert plan["timelineDependsOnEarlierOp"] is True and plan["plan"][0]["currentTimelineUsage"] is None, plan
         bad = {**replace, "replacements": [{"mediaName": "A002_REV.mov", "newPath": s.path("gone.mov")}]}
         assert s.do([copy, bad], "--dry-run")["data"]["results"][1]["errorDetail"]["code"] == "FILE_NOT_FOUND"
+
+
+def test_previews_agree_with_the_live_batch():
+    raw = {"mediaName": "A001_RAW.MOV", "startFrame": 0, "endFrame": 48, "mediaType": 1}
+    typo = "A001_RWA.MOV"
+    cut = {"op": "delete_clips", "target": "V1:0"}
+    trim = {"op": "trim", "target": "V1:0", "duration": 24}
+    append = {"op": "append_clips", "clips": ["A001_RAW.MOV"]}
+    label = {"op": "set_node_label", "target": "V1:0", "node": 1, "label": "Key"}
+
+    def place(*clips, **options):
+        return {"op": "batch_append", "clips": [{**raw, **clip} for clip in clips], **options}
+
+    def cdl(node, target="V1:0"):
+        return {"op": "set_cdl", "target": target, "node": node, "cdl": CDL}
+
+    with Serval(SERVAL_AUDIT_LOG="off") as s:
+        new = s.write("new.mov", b"media")
+        frame = {"op": "export_frame", "out": s.path("f.png")}
+        thumbs = {"op": "export_thumbnails", "out": s.path("t.png")}
+        render = {"op": "batch_render_ranges", "targetDir": s.path("r")}
+        comp = s.write("in.comp", "{}")
+        fails = (
+            [cut, place({"mediaName": typo})],
+            [cut, {"op": "append_clips", "clips": [typo]}],
+            [cut, {"op": "replace_clip_safe", "checkFfprobe": False, "replacements": [{"mediaName": typo, "newPath": new}]}],
+            [cut, {"op": "set_color_space_batch", "items": [{"mediaName": typo, "value": "Rec.709"}]}],
+            [cut, {"op": "transcribe", "media": [typo]}],
+            [cut, {**frame, "source": "clip", "clip": typo}],
+            [{"op": "create_timeline", "name": "New"}, place({"mediaName": typo})],
+            [{"op": "create_timeline", "name": "New"}, {"op": "append_clips", "clips": [typo]}],
+            [append, {**frame, "tc": "00:00:05:00"}],
+            [append, {**frame, "target": {"id": "v1-0"}, "offset": -1}],
+            [append, {**thumbs, "start": "01:00:05:00", "end": "01:00:01:00"}],
+            [append, {**thumbs, "source": "clip", "clip": "A001_RAW.MOV", "end": 99999}],
+            [append, {**thumbs, "source": "photo", "end": 99}],
+            [cut, place({"recordFrame": 90000}, {"recordFrame": 90010})],
+            [place({"recordFrame": 90000, "trackIndex": 0})],
+            [place({"recordFrame": 90000, "trackIndex": 1.5})],
+            [{"op": "append_clips", "clips": [{**raw, "trackIndex": 0}]}],
+            [place({"recordFrame": 90000}, chunkSize="x")],
+            [cut, place({"recordFrame": 86400, "trackIndex": 3}, {"recordFrame": 86410, "trackIndex": 3})],
+            [{"op": "compound_delete_clips", "compound": "V2:1", "target": "V1:0"}, place({"recordFrame": 86530})],
+            [{"op": "delete_gaps", "timeline": "Secondary Cut"}, place({"recordFrame": 86530})],
+            [place({}, {"recordFrame": 87000})],
+            [place({"recordFrame": 87000}, {}, {"recordFrame": 87048})],
+            [label, cdl(9)],
+            [label, cdl("Kye")],
+            [trim, cdl(9, {"id": "v1-1"})],
+            [trim, {"op": "load_fusion_comp", "target": {"id": "v1-1"}, "comp": 1}],
+            [trim, {"op": "compound_rename", "compound": {"id": "v1-0"}, "name": "X"}],
+            [{"op": "add_transition", "target": "V1:0"}, {"op": "compound_rename", "compound": {"id": "v1-0"}, "name": "X"}],
+            [append, {"op": "rename", "target": {"id": "gone"}, "name": "X"}],
+            [frame, {"op": "import_fusion_comp", "target": "V1:0", "path": s.path("typo.comp")}],
+            [append, {**render, "jobs": [{"markIn": 87000}, {"markIn": 10, "markOut": 5}]}],
+            [{"op": "set_timecode", "tc": "01:00:05:00"}, SWITCH, {"op": "set_clip_color", "color": "Blue"}],
+            [{"op": "add_render_job", "timeline": "Secondary Cut"}],
+        )
+        passes = (
+            [SWITCH, append, thumbs],
+            [{"op": "move", "target": {"id": "v1-2"}, "startFrame": 86410}, {**frame, "target": {"id": "v1-2"}, "tc": "01:00:00:20"}],
+            [cut, place({"recordFrame": 86400})],
+            [{"op": "exec", "code": f"{_ITEM}.AddFusionComp()"}, {"op": "load_fusion_comp", "timeline": "Main Cut", "target": {"id": "v1-0"}, "comp": 1}],
+            [{"op": "export_fusion_comp", "target": "V3:0", "path": s.path("out.comp")}, {"op": "import_fusion_comp", "target": "V1:0", "path": s.path("out.comp")}],
+            [append, {**render, "jobs": [{"markIn": 87000}]}],
+            [{"op": "exec", "code": f"{_COMPOUND}._tracks['video'][3] = []"}, {"op": "compound_set_track_name", "timeline": "Main Cut", "compound": "V2:1", "trackType": "video", "trackIndex": 3, "name": "X"}],
+            [{"op": "import_fusion_comp", "target": "V1:0", "path": comp}, {"op": "load_fusion_comp", "target": {"id": "v1-0"}, "comp": 1}],
+            [place({}, {}, {"recordFrame": 90000})],
+            [place({"recordFrame": 90000, "trackIndex": None}, chunkSize=None)],
+        )
+        for batches, ok in ((fails, False), (passes, True)):
+            for batch in batches:
+                for flags in (["--dry-run"], []):
+                    s.exec(f"vars(resolve).clear()\nresolve.__init__()\nproject = resolve.GetProjectManager().GetCurrentProject()\ntimeline = project.GetCurrentTimeline()\n{_COMP_ON_V3}")
+                    data = s.do(batch, *flags)["data"]
+                    assert (data["failed"] == 0) is ok and data["results"][-1]["index"] == len(batch) - 1, (flags, batch, data["results"][-1])

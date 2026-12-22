@@ -10,12 +10,12 @@ import subprocess
 import tempfile
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from batch_preview import out_of_range
 from media_pool import clip_frame_count, clip_prop, clip_props, compound_of, iter_clips, iter_folders, only_match
 from resolve_core import (
     ALL_TRACK_TYPES,
     ServalError,
     StaleHandleError,
+    Unmet,
     abs_path,
     get_project,
     get_project_manager,
@@ -584,7 +584,11 @@ def _timeline_offset(tl: Any, proj: Any, args: Dict[str, Any]) -> int:
     start = int(safe(tl.GetStartFrame, 0) or 0)
     last = int(safe(tl.GetEndFrame, 0) or 0) - 1
     if args.get("tc") and not start <= record <= last:
-        raise out_of_range(f"{args['tc']} is timeline frame {record}, outside {start}..{last}")
+        raise Unmet(
+            f"{args['tc']} is timeline frame {record}, outside {start}..{last}",
+            code="INVALID_PARAMS",
+            kind="project" if record < start else "range",
+        )
     return max(0, record - start)
 
 
@@ -601,8 +605,13 @@ def _item_offset(item: Any, tl: Any, proj: Any, args: Dict[str, Any]) -> int:
         offset = record - start
         where = f"timeline frame {record}"
     if not 0 <= offset < duration:
-        raise out_of_range(
-            f"{where} is outside item {safe(item.GetName)!r} (record frames {start}..{start + duration - 1}, item offsets 0..{duration - 1})",
+        message = f"{where} is outside item {safe(item.GetName)!r} (record frames {start}..{start + duration - 1}, item offsets 0..{duration - 1})"
+        if args.get("offset") is not None and offset < 0:
+            raise ServalError(message, code="INVALID_PARAMS")
+        raise Unmet(
+            message,
+            code="INVALID_PARAMS",
+            kind="range",
             fix="Move the playhead or --tc inside the item, or pass --offset relative to the item start.",
         )
     return offset
@@ -611,7 +620,7 @@ def _item_offset(item: Any, tl: Any, proj: Any, args: Dict[str, Any]) -> int:
 def _find_clip(proj: Any, ref: str) -> Any:
     clips = list(iter_clips(live(proj.GetMediaPool, "Project.GetMediaPool").GetRootFolder()))
     by_id = [c for c in clips if safe(c.GetUniqueId) == ref]
-    return only_match(by_id[:1] or [c for c in clips if safe(c.GetName) == ref], f"id or name {ref!r}")
+    return only_match(by_id[:1] or [c for c in clips if safe(c.GetName) == ref], f"id or name {ref!r}", ref)
 
 
 def _reject_position(args: Dict[str, Any], source: str, keys: Tuple[str, ...]) -> None:
@@ -649,7 +658,7 @@ def _frame_source(resolve: Any, args: Dict[str, Any]) -> Tuple[Callable[[Dict[st
         album = resolve_method(proj, "GetCurrentPhotoAlbum")()
         photo = resolve_method(album, "GetCurrentItem")() if album is not None else None
         if photo is None:
-            raise ServalError("No current photo album item", code="TARGET_NOT_FOUND")
+            raise Unmet("No current photo album item", code="TARGET_NOT_FOUND", kind="project")
         export_fn = resolve_method(photo, "ExportFrame")
         return export_fn, {"source": source, "id": safe(photo.GetUniqueId), "name": safe(photo.GetName)}, None
 
@@ -949,7 +958,7 @@ def _resolve_span_frames(
 ) -> List[int]:
     count = _int_arg(args, "count", 12)
     if duration <= 0:
-        raise ServalError(f"Thumbnail source {source!r} has no frames to sample", code="INVALID_PARAMS")
+        raise Unmet(f"Thumbnail source {source!r} has no frames to sample", code="INVALID_PARAMS", kind="range")
     last_offset = first_offset + duration - 1
     fps = timeline_fps(tl, proj) if tl is not None else 24.0
 
@@ -964,7 +973,10 @@ def _resolve_span_frames(
     first = _bound("start", first_offset)
     last = _bound("end", last_offset)
     if not first_offset <= first <= last <= last_offset:
-        raise out_of_range(f"Sampling range {first}..{last} must lie within {source} offsets {first_offset}..{last_offset}")
+        message = f"Sampling range {first}..{last} must lie within {source} offsets {first_offset}..{last_offset}"
+        if source in ("clip", "photo") or first > last:
+            raise ServalError(message, code="INVALID_PARAMS")
+        raise Unmet(message, code="INVALID_PARAMS", kind="project" if first < first_offset else "range")
     return _sample_span(first, last, count)
 
 
@@ -981,10 +993,10 @@ def cmd_thumbs(resolve: Any, args: Dict[str, Any], *, dry_run: bool = False) -> 
     if source == "photo":
         album = resolve_method(proj, "GetCurrentPhotoAlbum")()
         if album is None:
-            raise ServalError("No current photo album open", code="TARGET_NOT_FOUND")
+            raise Unmet("No current photo album open", code="TARGET_NOT_FOUND", kind="project")
         photos = iter_values(resolve_method(album, "GetPhotoList")())
         if not photos:
-            raise ServalError(f"Photo album {safe(album.GetName)!r} has no photos", code="TARGET_NOT_FOUND")
+            raise Unmet(f"Photo album {safe(album.GetName)!r} has no photos", code="TARGET_NOT_FOUND", kind="project")
         if frames is None:
             frames = _resolve_span_frames(args, first_offset=1, duration=len(photos), source=source)
         else:

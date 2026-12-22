@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List
 
-from resolve_core import ServalError, SettledNotFound, iter_values, resolve_method
+from resolve_core import ServalError, iter_values, resolve_method
 
 _IN_PROGRESS = ("downloading", "installing")
 _SKIP_STATUSES = ("installed", *_IN_PROGRESS)
@@ -36,7 +36,7 @@ def _find(resolve: Any, name: str) -> Dict[str, Any]:
     packages = _packages(resolve)
     match = next((p for p in packages if p["name"] == name), None)
     if match is None:
-        raise SettledNotFound(
+        raise ServalError(
             f"No Extras package named {name!r}",
             code="TARGET_NOT_FOUND",
             fix="Run `serval extras` for the exact names.",

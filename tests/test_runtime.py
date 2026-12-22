@@ -333,6 +333,16 @@ def test_exec_log_handlers_work_in_the_next_exec():
             assert out["stderr"] == f"run {run}\n", out
 
 
+def test_exec_drops_what_a_script_did_to_stdout():
+    with Serval() as s:
+        wrap = "import sys\nold = sys.stdout.write\nsys.stdout.write = lambda text: old('[job] ' + text)\nprint('a')"
+        assert s.data("exec", "--code", wrap)["output"].startswith("[job] a")
+        assert s.data("exec", "--code", "print('b')")["output"] == "b\n"
+        s.data("exec", "--code", wrap + "\nsys.stdout.write = old")
+        assert s.data("exec", "--code", "print('c')")["output"] == "c\n"
+        assert s.data("exec", "--code", "import sys\nwith sys.stdout as out:\n    out.write('d')")["output"] == "d"
+
+
 def test_exec_timeout_works_while_resolve_hangs():
     hang = "import time\ndef hang(self):\n    time.sleep(6)\n    return 'late'\ntype(timeline).GetName = type(project).GetName = hang\ntimeline.GetName()"
     with Serval() as s:
@@ -445,6 +455,8 @@ def test_audit_marks_ops_that_were_only_previewed():
         assert s.audited_batches()[-1]["dryRun"] == [1]
         s.do([blue])
         assert "dryRun" not in s.audited_batches()[-1]
+        s.do([blue, {"op": "delete_clips", "target": "V9:9", "dryRun": True}])
+        assert s.audited_batches()[-1]["dryRun"] == [1] and s.audited_batches()[-1]["failed"] == 1
 
 
 def test_aborted_batches_name_their_snapshots():

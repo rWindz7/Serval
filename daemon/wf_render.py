@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from typing import Any, Dict, List, Set
 
-from batch_preview import out_of_range
+from batch_preview import marker, may_appear
 from resolve_core import ServalError, abs_path, as_current_timeline, flag, get_project, get_timeline, obj_key, require, require_object, safe
 
 
@@ -57,11 +57,11 @@ def _strip_replace_in_place(settings: Dict[str, Any], warnings: List[str], where
 
 def _check_marks(job_idx: int, s: Dict[str, Any]) -> None:
     for key, api_key in (("markIn", "MarkIn"), ("markOut", "MarkOut")):
-        if api_key in s:
+        if s.get(api_key) is not None:
             s[api_key] = int(s[api_key])
             if s[api_key] < 0:
                 raise ServalError(f"Render job #{job_idx}: {key} must be >= 0 (got {s[api_key]})", code="INVALID_PARAMS")
-    if "MarkIn" in s and "MarkOut" in s and s["MarkIn"] > s["MarkOut"]:
+    if s.get("MarkIn") is not None and s.get("MarkOut") is not None and s["MarkIn"] > s["MarkOut"]:
         raise ServalError(
             f"Render job #{job_idx}: markIn ({s['MarkIn']}) > markOut ({s['MarkOut']})",
             code="INVALID_PARAMS",
@@ -111,6 +111,7 @@ def _render_job_settings(idx: int, job: Any, base_settings: Dict[str, Any], tl: 
         extra = dict(job["settings"])
         _strip_replace_in_place(extra, warnings, f"_from_job_{idx}")
         s.update(extra)
+    s = {key: val for key, val in s.items() if val is not None}
     marked = "MarkIn" in s or "MarkOut" in s
     # Resolve ignores the marks while SelectAllFrames is on.
     s.setdefault("SelectAllFrames", not marked)
@@ -120,7 +121,11 @@ def _render_job_settings(idx: int, job: Any, base_settings: Dict[str, Any], tl: 
         if "MarkOut" not in s:
             s["MarkOut"] = tl.GetEndFrame() - 1
             if int(s["MarkIn"]) > s["MarkOut"]:
-                raise out_of_range(f"Render job #{idx}: markIn ({s['MarkIn']}) is after the last timeline frame ({s['MarkOut']})")
+                if not may_appear("range"):
+                    raise ServalError(
+                        f"Render job #{idx}: markIn ({s['MarkIn']}) is after the last timeline frame ({s['MarkOut']})", code="INVALID_PARAMS"
+                    )
+                s["MarkOut"] = None  # The timeline end that an earlier op of the batch sets.
     _check_marks(idx, s)
     return s
 
@@ -171,8 +176,10 @@ def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool)
         export = {"exportTimeline": op_export_timeline(resolve, export_spec, dry_run=True)}
 
     if dry_run:
+        pending = any(s.get("MarkOut", 0) is None for s in normalized_jobs)
         return {
             "dryRun": True,
+            **(marker("range") if pending else {}),
             "timeline": safe(tl.GetName),
             "preset": preset,
             "renderMode": render_mode,

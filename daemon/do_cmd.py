@@ -123,11 +123,9 @@ def is_dry_run(args: Dict[str, Any]) -> bool:
 
 def _next_preview_state(state: PreviewState, spec: Dict[str, Any]) -> PreviewState:
     op = spec["op"]
-    state = state._replace(ops=state.ops | {op})
+    state = state._replace(done=state.done + ((spec, state.here),))
     if op == "load_project":
         return state._replace(other_project=True)
-    if op == "set_timecode":
-        return state._replace(playhead_moved=True)
     created = _created_timeline(spec)
     if created is not None:
         return state._replace(current=created, created=state.created + (created,))
@@ -158,7 +156,7 @@ def _run_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     previewed: List[int] = []
     failed = 0
 
-    names_at_start = {} if dry_run else _current_names(resolve)
+    names_at_start = _current_names(resolve)
 
     def _audit_batch(attempted: List[Any], aborted: Optional[str]) -> Optional[str]:
         if dry_run:
@@ -204,13 +202,14 @@ def _run_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         op = spec.get("op") if isinstance(spec, dict) else None
         try:
             obj_spec = require_object(spec, f"Operation #{idx}")
-            with preview_state(state):
-                res = run_op(resolve, obj_spec, dry_run=dry_run)
-            step_ok = not (isinstance(res, dict) and res.get("ok") is False)
             only_previewed = obj_spec.get("dryRun", obj_spec.get("dry_run", False))
             if only_previewed:
                 previewed.append(idx)
-            elif step_ok and dry_run:
+            state = state._replace(here=obj_spec.get("timeline") or state.current or names_at_start["timeline"])
+            with preview_state(state):
+                res = run_op(resolve, obj_spec, dry_run=dry_run)
+            step_ok = not (isinstance(res, dict) and res.get("ok") is False)
+            if step_ok and dry_run and not only_previewed:
                 state = _next_preview_state(state, obj_spec)
             outcome: Dict[str, Any] = {"result": res}
         except Exception as exc:

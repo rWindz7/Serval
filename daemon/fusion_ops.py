@@ -7,6 +7,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from resolve_core import (
     ServalError,
+    Unmet,
     abs_path,
     expose_ordered_dict_to_bridge,
     get_timeline,
@@ -254,7 +255,7 @@ def op_add_fusion_comp(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
 def check_import_file(op: str, spec: Dict[str, Any]) -> None:
     path = abs_path(spec["path"])
     if not os.path.isfile(path):
-        raise ServalError(f"{op}: file not found: {path}", code="FILE_NOT_FOUND")
+        raise Unmet(f"{op}: file not found: {path}", code="FILE_NOT_FOUND", kind="file", name=path)
 
 
 def op_import_fusion_comp(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:

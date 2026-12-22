@@ -8,12 +8,13 @@ from media_probe import ffprobe_info, mpi_probe_info, probe_mismatches
 from resolve_core import (
     DependsOnEarlierOp,
     ServalError,
+    Unmet,
     abs_path,
+    earlier_ops,
     flag,
     get_project,
     get_timeline,
     iter_tracks,
-    previewed_ops,
     require,
     require_list,
     require_object,
@@ -99,7 +100,7 @@ def _current_timeline(resolve: Any, proj: Any) -> Tuple[Any, Dict[str, Any]]:
     try:
         return get_timeline(resolve, proj=proj), {}
     except DependsOnEarlierOp as exc:
-        if "load_project" in previewed_ops():
+        if earlier_ops({"load_project"}):
             raise
         return None, exc.preview
     except ServalError as exc:
@@ -128,7 +129,7 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
         raw_new = require(r, "newPath", non_empty_str=True, fix="Provide 'newPath' pointing to an existing media file.")
         new_path = abs_path(raw_new)
         if not os.path.isfile(new_path):
-            raise ServalError(f"Replacement file does not exist: {new_path}", code="FILE_NOT_FOUND")
+            raise Unmet(f"Replacement file does not exist: {new_path}", code="FILE_NOT_FOUND", kind="file", name=abs_path(new_path))
 
         mpi = mp_index.find(
             media_id=r.get("mediaId"),

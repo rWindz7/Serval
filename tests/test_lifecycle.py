@@ -77,6 +77,14 @@ def test_threads_left_by_a_script_do_not_keep_a_stopped_daemon():
         assert not s.daemon_pids()
 
 
+def test_stop_runs_the_exit_handlers_of_scripts():
+    with Serval() as s:
+        done = s.path("exit.txt")
+        s.exec(f"import atexit\natexit.register(lambda: open({done!r}, 'w').close())")
+        s.data("daemon", "stop")
+        assert os.path.exists(done)
+
+
 def test_stop_leaves_a_daemon_of_another_socket_alone():
     with Serval() as s:
         s.call("status")

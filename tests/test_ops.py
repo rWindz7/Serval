@@ -258,12 +258,15 @@ def test_import_media_payloads_and_media_already_in_the_pool():
         res = s.op({"op": "import_media", "paths": [plain, {"FilePath": plain}, sequence]})
         assert res["imported"] == 3 and s.exec("result = mp.import_calls") == [[plain, plain], [sequence]], res
 
-        s.exec("real = mp.ImportMedia\nmp.ImportMedia = lambda items, real=real: real([i for i in items if str(i).endswith('/new.mov')])")
+        s.exec("real = mp.ImportMedia\nmp.ImportMedia = lambda items, real=real: real([i for i in items if str(i).endswith('new.mov')])")
         again = s.op({"op": "import_media", "paths": [{"FilePath": plain}]})
         assert again == {"ok": True, "imported": 0, "names": [], "alreadyInPool": [plain], "failedCount": 0, "failed": []}, again
         plate = {"FilePath": s.path("VFX_Plate.%04d.exr"), "StartIndex": 1, "EndIndex": 50}
         listed = s.op({"op": "import_media", "paths": [plate]})
         assert listed["alreadyInPool"] == [plate["FilePath"]] and listed["failed"] == [], listed
+        percent = {"FilePath": s.path("100%done/a.%04d.exr"), "StartIndex": 1, "EndIndex": 2}
+        s.exec(f"mp.GetRootFolder()._clips.append(type(project._mpis['raw'])('mpi-pct', 'a', {s.path('100%done/a.[0001-0002].exr')!r}))")
+        assert s.op({"op": "import_media", "paths": [percent]})["alreadyInPool"] == [percent["FilePath"]]
         other = s.op({"op": "import_media", "paths": [{**plate, "EndIndex": 60}]}, expect_ok=False)
         assert other["failed"] == [{"path": plate["FilePath"], "error": "not imported"}], other
         missing = s.path("missing.mov")
@@ -422,8 +425,9 @@ def test_previews_allow_what_an_earlier_op_creates():
             dry = s.do([first, then], "--dry-run")["data"]
             assert dry["failed"] == 0 and dry["results"][1]["result"][f"{key}DependsOnEarlierOp"] is True, dry
             assert key in ("comp", "node") or "targets" not in dry["results"][1]["result"], dry
-        for name in ("MOVES_CLIPS", "_MAKES_TARGET", "_MAKES_FOLDER", "_MAKES_FILE", "MAKES_TRACK", "MAKES_COMP", "MAKES_NODE"):
-            assert not getattr(batch_preview, name) - set(ops.OPS), name
+        named = {op for need in batch_preview._NEEDS.values() for op in need.everywhere | need.here}
+        named |= batch_preview._CHANGES_CLIP_ITSELF | {op for makers in batch_preview._MAKES_NAMED.values() for op in makers}
+        assert named <= set(ops.OPS), named - set(ops.OPS)
         for first in ({"op": "save_project"}, {"op": "add_track", "dryRun": True}):
             dry = s.do([first, {"op": "set_track_name", "trackType": "video", "trackIndex": 4, "name": "X"}], "--dry-run")["data"]
             assert dry["failed"] == 1, dry

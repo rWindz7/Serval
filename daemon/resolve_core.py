@@ -6,7 +6,7 @@ from contextvars import ContextVar
 import math
 import os
 import sys
-from typing import Any, Callable, Dict, FrozenSet, Iterator, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Callable, Collection, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
 from timed_call import call_with_timeout
 
@@ -53,8 +53,14 @@ class StaleHandleError(ServalError):
         )
 
 
-class SettledNotFound(ServalError):
-    """A failed lookup outside the project, which no earlier op of a batch can satisfy."""
+class Unmet(ServalError):
+    """The project lacks something that an earlier op of a batch may provide; `kind` is a key of batch_preview._NEEDS."""
+
+    def __init__(self, message: str, *, code: str, kind: str, target: Any = None, name: Any = None, fix: Optional[str] = None) -> None:
+        super().__init__(message, code=code, fix=fix)
+        self.kind = kind
+        self.target = target
+        self.name = name
 
 
 class DependsOnEarlierOp(ServalError):
@@ -273,11 +279,11 @@ UNKNOWN_TIMELINE: Any = object()
 class PreviewState(NamedTuple):
     """What the ops previewed so far in a dry run would have changed."""
 
-    current: Any = None
+    current: Any = None  # the timeline the batch switched to
+    here: Any = None  # the timeline of the op being previewed
     created: Tuple[Any, ...] = ()
     other_project: bool = False
-    playhead_moved: bool = False
-    ops: FrozenSet[str] = frozenset()
+    done: Tuple[Tuple[Dict[str, Any], Any], ...] = ()  # each earlier op and its timeline
 
 
 _PREVIEW_STATE: ContextVar[PreviewState] = ContextVar("serval_preview_state", default=PreviewState())
@@ -292,12 +298,19 @@ def preview_state(state: PreviewState) -> Iterator[None]:
         _PREVIEW_STATE.reset(token)
 
 
-def previewed_ops() -> FrozenSet[str]:
-    return _PREVIEW_STATE.get().ops
+def earlier_ops(everywhere: Collection[str], here: Collection[str] = ()) -> List[Dict[str, Any]]:
+    """The previewed ops named in `everywhere`, and those named in `here` that worked on the timeline of the current op."""
+    state = _PREVIEW_STATE.get()
+    return [
+        spec
+        for spec, timeline in state.done
+        if spec["op"] in everywhere
+        or (spec["op"] in here and (timeline == state.here or UNKNOWN_TIMELINE in (timeline, state.here)))
+    ]
 
 
 def require_known_playhead() -> None:
-    if _PREVIEW_STATE.get().playhead_moved:
+    if earlier_ops((), {"set_timecode"}):
         raise DependsOnEarlierOp(
             "The playhead position depends on an earlier operation",
             code="TARGET_NOT_FOUND",
@@ -324,10 +337,9 @@ def _find_timeline(proj: Any, name: str) -> Any:
 
 
 def require_free_timeline_name(resolve: Any, name: str) -> None:
-    state = _PREVIEW_STATE.get()
-    if state.ops & {"exec", "load_project"}:
+    if earlier_ops({"exec", "load_project"}):
         return
-    if name in state.created or _find_timeline(get_project(resolve), name) is not None:
+    if name in _PREVIEW_STATE.get().created or _find_timeline(get_project(resolve), name) is not None:
         raise ServalError(f"A timeline named {name!r} already exists", code="INVALID_PARAMS", fix="Pick another name.")
 
 
@@ -455,10 +467,7 @@ def find_folder_by_path(mp: Any, folder_path: str, *, create: bool = False) -> A
         match = next((s for s in subs if safe(s.GetName) == seg), None)
         if match is None:
             if not create:
-                raise ServalError(
-                    f"MediaPool folder not found: {folder_path!r} (missing {seg!r})",
-                    code="FOLDER_NOT_FOUND",
-                )
+                raise Unmet(f"MediaPool folder not found: {folder_path!r} (missing {seg!r})", code="FOLDER_NOT_FOUND", kind="folder")
             match = mp.AddSubFolder(cur, seg)
             if match is None:
                 raise ServalError(f"Failed to create MediaPool folder {seg!r} under {folder_path!r}", code="WORKFLOW_ERROR")
@@ -558,6 +567,10 @@ def _parse_string_selector(selector: str) -> Any:
     return {"name": selector}
 
 
+def _no_clip(message: str, target: Any = None) -> Unmet:
+    return Unmet(message, code="TARGET_NOT_FOUND", kind="clip", target=target)
+
+
 def _pick_index(items: List[Any], index: Any, out_of_range: str) -> List[Any]:
     try:
         idx = whole(index)
@@ -566,7 +579,7 @@ def _pick_index(items: List[Any], index: Any, out_of_range: str) -> List[Any]:
     if idx < 0:
         idx += len(items)
     if idx < 0 or idx >= len(items):
-        raise ServalError(out_of_range, code="TARGET_NOT_FOUND")
+        raise _no_clip(out_of_range)
     return [items[idx]]
 
 
@@ -575,19 +588,19 @@ def resolve_target_items(tl: Any, target: Any) -> List[Any]:
         require_known_playhead()
         cur = live(tl.GetCurrentVideoItem, "Timeline.GetCurrentVideoItem")
         if cur is None:
-            raise ServalError("No video item at playhead", code="TARGET_NOT_FOUND")
+            raise _no_clip("No video item at playhead")
         return [cur]
 
     if target == "selected":
         items = iter_values(live(tl.GetSelectedClips, "Timeline.GetSelectedClips"))
         if not items:
-            raise ServalError("No timeline items selected", code="TARGET_NOT_FOUND")
+            raise _no_clip("No timeline items selected")
         return items
 
     if target == "all":
         items = timeline_items(tl)
         if not items:
-            raise ServalError("Timeline has no items", code="TARGET_NOT_FOUND")
+            raise _no_clip("Timeline has no items")
         return items
 
     if isinstance(target, str):
@@ -625,7 +638,7 @@ def resolve_target_items(tl: Any, target: Any) -> List[Any]:
             )
         if "name" not in target and "id" not in target and "ids" not in target:
             if not items:
-                raise ServalError(f"No items on {track_type} track {track_index}", code="TARGET_NOT_FOUND")
+                raise _no_clip(f"No items on {track_type} track {track_index}")
             return items
     else:
         items = timeline_items(tl, [track_type] if track_type else ALL_TRACK_TYPES)
@@ -634,7 +647,7 @@ def resolve_target_items(tl: Any, target: Any) -> List[Any]:
         want = str(target["id"])
         matched = [it for it in items if safe(it.GetUniqueId) == want]
         if not matched:
-            raise ServalError(f"No timeline item with id={want!r}", code="TARGET_NOT_FOUND")
+            raise _no_clip(f"No timeline item with id={want!r}", target)
         return matched
 
     if "ids" in target:
@@ -648,7 +661,7 @@ def resolve_target_items(tl: Any, target: Any) -> List[Any]:
         matched = [it for it in items if safe(it.GetUniqueId) in wants]
         missing = wants - {safe(it.GetUniqueId) for it in matched}
         if not matched or missing:
-            raise ServalError(f"No timeline items matched ids={sorted(missing)}", code="TARGET_NOT_FOUND")
+            raise _no_clip(f"No timeline items matched ids={sorted(missing)}", target)
         return matched
 
     if "name" in target:
@@ -658,7 +671,7 @@ def resolve_target_items(tl: Any, target: Any) -> List[Any]:
         exact = [it for it in items if safe(it.GetName) == needle]
         matched = exact or [it for it in items if needle.lower() in str(safe(it.GetName, "")).lower()]
         if not matched:
-            raise ServalError(f"No timeline item matching name={needle!r}", code="TARGET_NOT_FOUND")
+            raise _no_clip(f"No timeline item matching name={needle!r}")
         if target.get("index") is not None:
             return _pick_index(
                 matched,

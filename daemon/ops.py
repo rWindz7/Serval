@@ -3,7 +3,7 @@ from __future__ import annotations
 import difflib
 import math
 from functools import partial
-from typing import Any, Callable, Dict, FrozenSet, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 import cdl
 import compound_ops
@@ -18,9 +18,9 @@ import wf_conform
 import wf_media
 import wf_render
 import wf_replace
-from batch_preview import MAKES_COMP, MAKES_TRACK, pending_marker
+from batch_preview import marker, may_appear, pending_marker
 from exec_sandbox import cmd_exec, exec_timeout
-from media_pool import MediaPoolIndex
+from media_pool import append_infos
 from resolve_core import (
     ServalError,
     abs_path,
@@ -29,7 +29,6 @@ from resolve_core import (
     get_timeline,
     items_by_id,
     page_guard,
-    previewed_ops,
     require,
     require_free_timeline_name,
     require_list,
@@ -267,11 +266,11 @@ def _preview_with(resolver: Callable[[Any, Dict[str, Any]], Optional[List[Any]]]
     return lambda resolve, spec: _preview_items(spec["op"], resolver(resolve, spec))
 
 
-def _would_fail(kind: str, failed_count: int, failed: List[Dict[str, Any]], makers: FrozenSet[str] = frozenset()) -> Dict[str, Any]:
+def _would_fail(kind: str, failed_count: int, failed: List[Dict[str, Any]], target: Any = None) -> Dict[str, Any]:
     if not failed_count:
         return {}
-    if previewed_ops() & makers:
-        return {f"{kind}DependsOnEarlierOp": True}
+    if may_appear(kind, target):
+        return marker(kind)
     return {"ok": False, "wouldExecute": False, "failedCount": failed_count, "failed": failed[:50]}
 
 
@@ -296,7 +295,7 @@ def _comp_preview(single_target: bool = False) -> Callable[..., Dict[str, Any]]:
     def preview(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
         items = lookup(resolve, spec)
         comps = fusion_ops.check_comp_refs(items, spec.get("comp"))
-        return {**_preview_items(spec["op"], items), **_would_fail("comp", comps["failedCount"], comps["failed"], MAKES_COMP)}
+        return {**_preview_items(spec["op"], items), **_would_fail("comp", comps["failedCount"], comps["failed"], spec.get("target"))}
 
     return preview
 
@@ -322,15 +321,15 @@ def _create_bin_preview(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _append_preview(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
+    infos = append_infos(get_project(resolve).GetMediaPool(), spec["clips"])
     if spec.get("timeline"):
         get_timeline(resolve, str(spec["timeline"]))
-    index = MediaPoolIndex(get_project(resolve).GetMediaPool())
-    return _preview_items(spec["op"], [index.find_entry(entry) for entry in spec["clips"]])
+    return _preview_items(spec["op"], [info["mediaPoolItem"] for info in infos])
 
 
 def _track_preview(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     missing = timeline_ops.missing_tracks(get_timeline(resolve, spec.get("timeline")), spec)
-    return {**_preview_items(spec["op"], None), **_would_fail("track", len(missing), missing, MAKES_TRACK)}
+    return {**_preview_items(spec["op"], None), **_would_fail("track", len(missing), missing)}
 
 
 def _clip_color_preview(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
@@ -339,7 +338,7 @@ def _clip_color_preview(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     found = items_by_id(get_timeline(resolve, spec.get("timeline")))
     missing = [{"id": cid, "error": "not found"} for cid in spec["mapping"] if cid not in found]
     out = _preview_items(spec["op"], [found[cid] for cid in spec["mapping"] if cid in found])
-    return {**out, **_would_fail("target", len(missing), missing)}
+    return {**out, **_would_fail("clip", len(missing), missing, {"ids": spec["mapping"]})}
 
 
 def _compound_preview(opens: bool, tracks: bool) -> Callable[..., Dict[str, Any]]:
@@ -351,7 +350,7 @@ def _compound_preview(opens: bool, tracks: bool) -> Callable[..., Dict[str, Any]
             **_preview_items(spec["op"], items),
             "compound": compound_ops.compound_ref(item, cc),
             "opensInTimeline": opens,
-            **_would_fail("track", len(missing), missing),
+            **_would_fail("compound_track", len(missing), missing),
         }
 
     return preview
@@ -586,7 +585,7 @@ OPS: Dict[str, Op] = {
         jobs.op_quick_export,
         required=(("preset", _TEXT),),
         flags=("enableUpload",),
-        check=jobs.check_quick_export,
+        check=jobs.check_renders_current,
         preview=jobs.preview_quick_export,
     ),
     "set_lut": _item_op(
@@ -647,7 +646,7 @@ OPS: Dict[str, Op] = {
     ),
     "load_render_preset": _standard(timeline_ops.proj_ok("LoadRenderPreset", lambda s: (s["name"],)), required=_NAME),
     "set_render_settings": _standard(timeline_ops.proj_ok("SetRenderSettings", lambda s: (s["settings"],)), required=(("settings", dict),)),
-    "add_render_job": _standard(timeline_ops.op_add_render_job),
+    "add_render_job": _standard(timeline_ops.op_add_render_job, check=jobs.check_renders_current),
     "start_render": _standard(timeline_ops.op_start_render, check=_check_optional_texts("jobIds")),
     "stop_render": _standard(timeline_ops.op_stop_render),
     "export_frame": _standard(

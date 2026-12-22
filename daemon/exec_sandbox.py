@@ -43,13 +43,20 @@ class _Stream:
         captured = buffer is not None and threading.current_thread() not in self._older_threads
         return getattr(buffer if captured else self._daemon_stream, name)
 
+    def __enter__(self) -> "_Stream":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        pass
+
     def close(self) -> None:
         pass
 
     @contextlib.contextmanager
     def capture(self) -> Iterator[io.StringIO]:
-        self._older_threads = frozenset(threading.enumerate())
-        self._buffer = buffer = io.StringIO()
+        buffer = io.StringIO()
+        # Replacing all attributes also drops those the last script set, such as its own `write`.
+        self.__dict__ = {"_daemon_stream": self._daemon_stream, "_buffer": buffer, "_older_threads": frozenset(threading.enumerate())}
         try:
             yield buffer
         finally:

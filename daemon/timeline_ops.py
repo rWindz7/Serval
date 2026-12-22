@@ -5,7 +5,7 @@ import re
 from typing import Any, Callable, Dict, List, Tuple
 
 from item_ops import optional
-from media_pool import MediaPoolIndex, append_info
+from media_pool import MediaPoolIndex, append_infos
 from resolve_core import (
     ServalError,
     abs_path,
@@ -106,7 +106,8 @@ def _pool_path(entry: Any) -> str:
     path, first, last = entry["FilePath"], entry.get("StartIndex"), entry.get("EndIndex")
     if type(first) is not int or type(last) is not int:
         return path
-    return re.sub(r"%0?(\d*)d", lambda m: f"[{first:0{m[1] or 1}d}-{last:0{m[1] or 1}d}]", path, count=1)
+    folder, name = os.path.split(path)
+    return os.path.join(folder, re.sub(r"%0?(\d*)d", lambda m: f"[{first:0{m[1] or 1}d}-{last:0{m[1] or 1}d}]", name, count=1))
 
 
 def op_import_media(resolve: Any, spec: Dict[str, Any]) -> Any:
@@ -171,12 +172,7 @@ def op_create_bin(resolve: Any, spec: Dict[str, Any]) -> Any:
 def op_append_clips(resolve: Any, spec: Dict[str, Any]) -> Any:
     proj = get_project(resolve)
     mp = proj.GetMediaPool()
-    mp_index = MediaPoolIndex(mp)
-    clip_infos = []
-    for entry in spec["clips"]:
-        if isinstance(entry, str):
-            entry = {"name": entry}
-        clip_infos.append(append_info(mp_index.find_entry(entry), entry))
+    clip_infos = append_infos(mp, spec["clips"])
 
     target_tl_name = spec.get("timeline")
     if target_tl_name:

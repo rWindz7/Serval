@@ -14,6 +14,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
 
@@ -706,8 +707,10 @@ def main() -> None:
     )
     os.chdir(_NEUTRAL_DIR)
     daemon.serve()
-    # A normal exit would wait for threads that scripts left behind, while still holding the daemon lock.
-    os._exit(0)
+    # Give exit handlers a moment, but do not wait for threads that scripts left behind: this process still holds the daemon lock.
+    deadline = threading.Timer(1.0, os._exit, (0,))
+    deadline.daemon = True
+    deadline.start()
 
 
 if __name__ == "__main__":

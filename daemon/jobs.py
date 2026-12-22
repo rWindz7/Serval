@@ -7,6 +7,7 @@ from item_ops import apply_to_items
 from media_pool import MediaPoolIndex
 from resolve_core import (
     ServalError,
+    Unmet,
     abs_path,
     get_project,
     get_timeline,
@@ -90,11 +91,11 @@ def media_items(resolve: Any, spec: Dict[str, Any]) -> List[Any]:
     items = resolve_target_items(get_timeline(resolve, spec.get("timeline")), spec.get("target"))
     mpis = {obj_key(mpi): mpi for mpi in (safe(it.GetMediaPoolItem) for it in items) if mpi is not None}
     if not mpis:
-        raise ServalError("Target timeline items have no media pool clips", code="TARGET_NOT_FOUND")
+        raise Unmet("Target timeline items have no media pool clips", code="TARGET_NOT_FOUND", kind="clip", target=spec.get("target"))
     return list(mpis.values())
 
 
-def check_quick_export(op: str, spec: Dict[str, Any]) -> None:
+def check_renders_current(op: str, spec: Dict[str, Any]) -> None:
     if spec.get("timeline") is not None:
         raise ServalError(
             f"{op} renders the current timeline and does not take 'timeline'",

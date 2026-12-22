@@ -3,10 +3,11 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
-from batch_preview import MOVES_CLIPS
-from media_pool import MediaPoolIndex, append_info, clip_frame_count, clip_prop, clip_props, compound_of, is_compound_clip, is_still_clip
+from batch_preview import marker, may_appear
+from media_pool import MediaPoolIndex, append_infos, clip_frame_count, clip_prop, clip_props, compound_of, is_compound_clip, is_still_clip
 from resolve_core import (
     ServalError,
+    Unmet,
     as_current_timeline,
     find_folder_by_path,
     flag,
@@ -15,7 +16,6 @@ from resolve_core import (
     iter_tracks,
     iter_values,
     parse_fps,
-    previewed_ops,
     require,
     require_list,
     require_object,
@@ -27,6 +27,10 @@ from resolve_core import (
 
 
 _UNKNOWN_LENGTH_FIX = "Set startFrame and endFrame on stills: Resolve picks their length otherwise, so the overlap cannot be ruled out."
+
+
+def _chunk_size(spec: Dict[str, Any], default: int, most: int) -> int:
+    return default if spec.get("chunkSize") is None else max(1, min(require(spec, "chunkSize", int), most))
 
 
 def _estimate_append_duration_tl(entry: Dict[str, Any], props: Dict[str, Any], tl_fps: float) -> float:
@@ -47,8 +51,11 @@ def _known(frame: float) -> Optional[float]:
     return frame if math.isfinite(frame) else None
 
 
-def _track_occupancy(tl: Any) -> Tuple[Dict[Tuple[str, int], List[Tuple[float, float]]], Dict[Tuple[str, int], Set[int]]]:
-    occupied: Dict[Tuple[str, int], List[Tuple[float, float]]] = {}
+_Interval = Tuple[float, float, bool]  # start, end, and whether this op places a clip there by recordFrame
+
+
+def _track_occupancy(tl: Any) -> Tuple[Dict[Tuple[str, int], List[_Interval]], Dict[Tuple[str, int], Set[int]]]:
+    occupied: Dict[Tuple[str, int], List[_Interval]] = {}
     existing_starts: Dict[Tuple[str, int], Set[int]] = {}
     for tt, ti, track_items in iter_tracks(tl, ("video", "audio")):
         ivals = []
@@ -57,7 +64,7 @@ def _track_occupancy(tl: Any) -> Tuple[Dict[Tuple[str, int], List[Tuple[float, f
             s = safe(it.GetStart)
             e = safe(it.GetEnd)
             if s is not None and e is not None:
-                ivals.append((float(s), float(e)))
+                ivals.append((float(s), float(e), False))
                 starts.add(int(round(float(s))))
         occupied[(tt, ti)] = ivals
         existing_starts[(tt, ti)] = starts
@@ -73,7 +80,7 @@ def _is_audio_only(props: Dict[str, Any]) -> bool:
 
 def _append_tracks(media_type: Any, props: Dict[str, Any], ti: int) -> List[Tuple[str, int]]:
     if media_type is not None:
-        return [("audio" if int(media_type) == 2 else "video", ti)]
+        return [("audio" if media_type == 2 else "video", ti)]
     if _is_audio_only(props):
         return [("audio", ti)]
     if is_still_clip(props) or str(props.get("Audio Ch")).strip() == "0":
@@ -122,90 +129,86 @@ def _append_chained(mp: Any, resolved_infos: List[Tuple[Dict[str, Any], List[Tup
 def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
     proj = get_project(resolve)
     mp = proj.GetMediaPool()
+    infos = append_infos(mp, require_list(spec, "clips", "batch_append"))
     tl = get_timeline(resolve, spec.get("timeline"), proj=proj)
     tl_fps = timeline_fps(tl, proj)
-    entries = require_list(spec, "clips", "batch_append")
 
     check_collisions = flag(spec, "checkCollisions", True)
     chain_from_end = flag(spec, "chainFromEnd", False)
     skip_existing_starts = flag(spec, "skipExistingStarts", False)
-    chunk_size = max(1, min(int(spec.get("chunkSize", 200)), 250))
-
-    mp_index = MediaPoolIndex(mp)
-
+    chunk_size = _chunk_size(spec, 200, 250)
     occupied, existing_starts = _track_occupancy(tl)
 
     tl_end_default = float(max(safe(tl.GetEndFrame, 0) or 0, safe(tl.GetStartFrame, 0) or 0))
     plan_cursors: Dict[Tuple[str, int], float] = {}
+    plan_end = tl_end_default
+    clash_in_op = False
 
     plan: List[Dict[str, Any]] = []
     collisions: List[Dict[str, Any]] = []
     skipped: List[Dict[str, Any]] = []
     resolved_infos: List[Tuple[Dict[str, Any], List[Tuple[str, int]]]] = []
 
-    for idx, entry in enumerate(entries):
-        if isinstance(entry, str):
-            entry = {"mediaName": entry}
-        if not isinstance(entry, dict):
-            raise ServalError(f"Clip entry #{idx} must be a JSON object or string", code="INVALID_PARAMS")
-        mpi = mp_index.find_entry(entry)
+    for idx, info in enumerate(infos):
+        mpi = info["mediaPoolItem"]
         props = clip_props(mpi)
-        ti = int(entry.get("trackIndex", 1))
-        tracks = _append_tracks(entry.get("mediaType"), props, ti)
+        tracks = _append_tracks(info.get("mediaType"), props, info.get("trackIndex", 1))
         track = track_label(*tracks[0])
-        rec = entry.get("recordFrame")
-        eff_rec: Optional[float] = None
+        rec = info.get("recordFrame")
         if rec is not None:
             eff_rec = float(rec)
         elif chain_from_end:
             eff_rec = max(plan_cursors.get(key, tl_end_default) for key in tracks)
-        start = int(round(eff_rec)) if eff_rec is not None and math.isfinite(eff_rec) else None
+        else:
+            eff_rec = plan_end  # Resolve puts it after everything else.
+        start = int(round(eff_rec)) if math.isfinite(eff_rec) else None
 
         if skip_existing_starts and start in existing_starts.get(tracks[0], set()):
             skipped.append({"index": idx, "track": track, "recordFrame": eff_rec, "reason": "start_already_present"})
             continue
 
-        est_dur = _estimate_append_duration_tl(entry, props, tl_fps)
-        if eff_rec is not None:
-            rec_end = eff_rec + est_dur
-            for key in tracks:
-                conflict = next((iv for iv in occupied.get(key, []) if eff_rec < iv[1] and rec_end > iv[0]), None)
-                if check_collisions and conflict:
-                    collision = {
-                        "index": idx,
-                        "mediaName": safe(mpi.GetName),
-                        "track": track_label(*key),
-                        "recordFrame": eff_rec,
-                        "estimatedEnd": _known(rec_end),
-                        "conflictsWith": [conflict[0], _known(conflict[1])],
-                    }
-                    if math.inf in (rec_end, conflict[1]):
-                        collision["fix"] = _UNKNOWN_LENGTH_FIX
-                    collisions.append(collision)
-            for key in tracks:
-                occupied.setdefault(key, []).append((eff_rec if start is not None else tl_end_default, rec_end))
-                if start is not None:
-                    existing_starts.setdefault(key, set()).add(start)
-                plan_cursors[key] = rec_end
+        est_dur = _estimate_append_duration_tl(info, props, tl_fps)
+        rec_end = eff_rec + est_dur
+        for key in tracks:
+            conflicts = [iv for iv in occupied.get(key, []) if eff_rec < iv[1] and rec_end > iv[0]]
+            if check_collisions and conflicts:
+                collision = {
+                    "index": idx,
+                    "mediaName": safe(mpi.GetName),
+                    "track": track_label(*key),
+                    "recordFrame": eff_rec,
+                    "estimatedEnd": _known(rec_end),
+                    "conflictsWith": [conflicts[0][0], _known(conflicts[0][1])],
+                }
+                if math.inf in (rec_end, conflicts[0][1]):
+                    collision["fix"] = _UNKNOWN_LENGTH_FIX
+                collisions.append(collision)
+                clash_in_op |= rec is not None and any(iv[2] for iv in conflicts)
+        for key in tracks:
+            occupied.setdefault(key, []).append((eff_rec if start is not None else tl_end_default, rec_end, rec is not None))
+            if start is not None:
+                existing_starts.setdefault(key, set()).add(start)
+            plan_cursors[key] = rec_end
+        plan_end = max(plan_end, rec_end)
 
-        resolved_infos.append((append_info(mpi, entry), tracks))
+        resolved_infos.append((info, tracks))
         plan.append({
             "index": idx,
             "mediaName": safe(mpi.GetName),
             "track": track,
             "recordFrame": _known(eff_rec) if chain_from_end else rec,
             "estimatedDuration": _known(round(est_dur, 2)),
-            "startFrame": entry.get("startFrame"),
-            "endFrame": entry.get("endFrame"),
-            "mediaType": entry.get("mediaType"),
+            "startFrame": info.get("startFrame"),
+            "endFrame": info.get("endFrame"),
+            "mediaType": info.get("mediaType"),
         })
 
     if dry_run:
-        pending = bool(collisions and previewed_ops() & MOVES_CLIPS)
+        pending = bool(collisions) and not clash_in_op and may_appear("slot")
         return {
             "dryRun": True,
             "ok": pending or not collisions,
-            **({"targetDependsOnEarlierOp": True} if pending else {}),
+            **(marker("slot") if pending else {}),
             "timeline": safe(tl.GetName),
             "wouldAppend": len(plan),
             "skippedCount": len(skipped),
@@ -256,7 +259,7 @@ def op_batch_move_clips(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
     mp = proj.GetMediaPool()
     moves = require_list(spec, "moves", "batch_move_clips")
 
-    chunk_size = max(1, min(int(spec.get("chunkSize", 60)), 60))
+    chunk_size = _chunk_size(spec, 60, 60)
     mp_index = MediaPoolIndex(mp)
 
     validated: List[_FolderMove] = []
@@ -280,9 +283,10 @@ def op_batch_move_clips(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
                 raise
             folder_exists = False
             if not create_folder:
-                raise ServalError(
+                raise Unmet(
                     f"Target MediaPool folder does not exist and createFolder=false: {target_path!r}",
                     code="FOLDER_NOT_FOUND",
+                    kind="folder",
                     fix="Set createFolder=true or create the target bin first.",
                 )
 

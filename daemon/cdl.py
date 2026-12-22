@@ -4,14 +4,13 @@ import math
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional, Tuple
 
-from batch_preview import MAKES_NODE
+from batch_preview import marker, may_appear
 from resolve_core import (
     ServalError,
-    SettledNotFound,
+    Unmet,
     abs_path,
     get_timeline,
     iter_values,
-    previewed_ops,
     resolve_method,
     resolve_target_items,
     safe,
@@ -64,6 +63,14 @@ def node_ref(spec: Dict[str, Any]) -> Any:
     return raw
 
 
+_NODE_NEEDS = {
+    "no_node_graph": "node",
+    "node_not_found": "node",
+    "node_label_not_found": "node_label",
+    "node_label_ambiguous": "unique_node_label",
+}
+
+
 def _find_node(item: Any, ref: Any) -> Tuple[Optional[int], Optional[str]]:
     graph = safe(item.GetNodeGraph)
     if graph is None:
@@ -114,13 +121,14 @@ def _execute(spec: Dict[str, Any], pairs: List[Tuple[Any, Dict[str, Any]]], skip
         ]
 
     if dry_run:
-        pending = bool(failed and previewed_ops() & MAKES_NODE) and all(p["error"] != "current_cdl_unreadable" for p in failed)
+        needs = {_NODE_NEEDS.get(p["error"]) for p in failed}
+        pending = bool(needs) and all(need and may_appear(need, spec.get("target"), node_ref(spec)) for need in needs)
         return {
             "ok": pending or not failed,
             "dryRun": True,
             "op": op,
             "wouldExecute": pending or not failed,
-            **({"nodeDependsOnEarlierOp": True} if pending else {}),
+            **(marker("node") if pending else {}),
             "wouldAffectCount": len(plans),
             "failedCount": len(failed),
             "skippedCount": len(skipped),
@@ -168,7 +176,13 @@ def _video_items(resolve: Any, spec: Dict[str, Any], default_target: Any = None)
         ]
         video = [it for it in video if safe(it.GetType) not in _UNGRADED_TYPES]
     if not video:
-        raise ServalError("CDL applies to video clips, and the target has none", code="TARGET_NOT_FOUND", fix="Target clips on a video track.")
+        raise Unmet(
+            "CDL applies to video clips, and the target has none",
+            code="TARGET_NOT_FOUND",
+            kind="clip",
+            target=spec.get("target"),
+            fix="Target clips on a video track.",
+        )
     return video, skipped
 
 
@@ -201,7 +215,7 @@ def parse_cdl_file(path: str) -> List[Tuple[Optional[str], Dict[str, Any]]]:
     try:
         root = ET.parse(path).getroot()
     except FileNotFoundError:
-        raise ServalError(f"CDL file not found: {path}", code="FILE_NOT_FOUND")
+        raise Unmet(f"CDL file not found: {path}", code="FILE_NOT_FOUND", kind="file", name=path)
     except (ET.ParseError, OSError) as exc:
         raise ServalError(f"Cannot read CDL file {path}: {exc}", code="INVALID_PARAMS", fix="Pass an ASC CDL .cc, .ccc or .cdl XML file.")
     out: List[Tuple[Optional[str], Dict[str, Any]]] = []
@@ -241,7 +255,7 @@ def op_apply_cdl_file(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> D
     if spec.get("id") is not None:
         hit = by_id.get(str(spec["id"]).lower())
         if hit is None:
-            raise SettledNotFound(f"No ColorCorrection with id {spec['id']!r} in {path}", code="TARGET_NOT_FOUND", details={"ids": sorted(c for c, _ in by_id.values())[:_REPORT_CAP]})
+            raise ServalError(f"No ColorCorrection with id {spec['id']!r} in {path}", code="TARGET_NOT_FOUND", details={"ids": sorted(c for c, _ in by_id.values())[:_REPORT_CAP]})
         chosen = [(it, hit[0], hit[1]) for it in items]
     elif len(corrections) == 1 and spec.get("target") is not None:
         cid, values = corrections[0]
