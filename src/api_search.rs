@@ -427,7 +427,9 @@ fn search_lines(
                 hit.push_str("\n  ");
                 hit.push_str(doc);
             }
-            if anchor_line.starts_with("class ") && anchor_line.contains("(TypedDict") {
+            if parse_toplevel_type(lines[anchor])
+                .is_some_and(|(_, functional)| functional || anchor_line.contains("(TypedDict"))
+            {
                 hit.push_str("\n  keys: ");
                 hit.push_str(&typed_dict_keys(&lines, anchor).join(", "));
             }
@@ -477,8 +479,12 @@ fn typed_dict_keys<'a>(lines: &[&'a str], start: usize) -> Vec<&'a str> {
         if t.is_empty() || update_docstring_state(t, &mut in_docstring) {
             continue;
         }
-        if let Some((key, _)) = t.split_once(':').filter(|(k, _)| is_ident(k.trim())) {
-            keys.push(key.trim());
+        let Some((key, _)) = t.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        if is_ident(key) || key.starts_with(['\'', '"']) {
+            keys.push(key.trim_matches(['\'', '"']));
         }
     }
     keys
@@ -1047,6 +1053,14 @@ class TimelineItem:
         assert_eq!(partial.lines().count(), 3, "{partial}");
         assert!(hits("Glow", "blu").contains("[fusion:Blur:2]"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn functional_typed_dict_hits_list_their_keys() {
+        let dir = make_temp_stub_dir(SAMPLE_PYI, None);
+        let res = run(&dir, "ClipProperties", None, None, None).unwrap();
+        assert!(res.ends_with("\n  keys: Alpha mode, Bit Depth"), "{res}");
         let _ = fs::remove_dir_all(&dir);
     }
 
