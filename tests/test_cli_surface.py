@@ -104,6 +104,16 @@ project.GetTimelineByIndex(2).ExportFrame = export
         assert diff["allBitExact"] is False and diff["restoredTimeline"] == "Main Cut", diff
 
 
+def test_inspect_media_marks_a_truncated_folder_list():
+    with Serval() as s:
+        s.exec("for i in range(39): mp.AddSubFolder(mp.GetRootFolder(), f'Bin {i}')")
+        full = s.data("inspect", "--media")
+        assert len(full["mediaPool"]) == 40 and "mediaPoolTruncated" not in full
+        s.exec("mp.AddSubFolder(mp.GetRootFolder(), 'One more')")
+        cut = s.data("inspect", "--media")
+        assert len(cut["mediaPool"]) == 40 and cut["mediaPoolTruncated"] is True
+
+
 def test_frame_thumbs_and_exec_timeout_recycle():
     with Serval() as s:
         frame_out = s.path("preview.jpg")

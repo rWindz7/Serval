@@ -460,16 +460,17 @@ def _media_summary(clip: Any) -> Dict[str, Any]:
     }
 
 
-def _media_pool_folders(mp: Any) -> List[Dict[str, Any]]:
+def _media_pool_folders(mp: Any) -> Tuple[List[Dict[str, Any]], bool]:
     folders: List[Dict[str, Any]] = []
-    for path, folder in itertools.islice(iter_folders(live(mp.GetRootFolder, "MediaPool.GetRootFolder")), 40):
+    tree = iter_folders(live(mp.GetRootFolder, "MediaPool.GetRootFolder"))
+    for path, folder in itertools.islice(tree, 40):
         fclips = iter_values(live(folder.GetClipList, "Folder.GetClipList"))
         folders.append({
             "path": path,
             "clipCount": len(fclips),
             "clips": [_media_summary(c) for c in fclips[:40]],
         })
-    return folders
+    return folders, next(tree, None) is not None
 
 
 def cmd_inspect(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -524,7 +525,9 @@ def cmd_inspect(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     if args.get("media"):
         mp = live(proj.GetMediaPool, "Project.GetMediaPool")
         if mp is not None:
-            out["mediaPool"] = _media_pool_folders(mp)
+            out["mediaPool"], truncated = _media_pool_folders(mp)
+            if truncated:
+                out["mediaPoolTruncated"] = True
 
     if args.get("render"):
         out["renderJobs"] = safe(proj.GetRenderJobList) or []
