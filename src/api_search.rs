@@ -340,6 +340,13 @@ fn search_lines(
     limit: Option<usize>,
     stubs: &[StubText],
 ) -> String {
+    let class_exists = class_lower.is_some_and(|want| {
+        stubs
+            .iter()
+            .filter(|(stub, _)| stub.is_python_stub())
+            .flat_map(|(_, text)| text.lines().filter_map(parse_toplevel_type))
+            .any(|(name, _)| name.eq_ignore_ascii_case(want))
+    });
     let mut hits: Vec<(u8, String)> = Vec::new();
 
     for (stub, text) in stubs {
@@ -376,7 +383,12 @@ fn search_lines(
             }
 
             if let Some(want_class) = class_lower {
-                if !current_class_lc.contains(want_class) {
+                let in_class = if class_exists && stub.is_python_stub() {
+                    current_class_lc == want_class
+                } else {
+                    current_class_lc.contains(want_class)
+                };
+                if !in_class {
                     continue;
                 }
             }
@@ -1008,6 +1020,32 @@ class Project:
             first("project")
         );
         assert!(first("project getname").contains("def GetName"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn class_filter_is_exact_when_a_stub_defines_the_class() {
+        let pyi = "\
+class Timeline:
+\tdef GetName(self) -> str: ...
+
+class TimelineItem:
+\tdef GetName(self) -> str: ...
+";
+        let dir = make_temp_stub_dir(pyi, Some(SAMPLE_FUSION));
+        fs::write(
+            dir.join("ui_api.pyi"),
+            "class TimelineView:\n\tdef GetName(self): ...\n",
+        )
+        .unwrap();
+        let hits = |query, class| run(&dir, query, Some(class), None, None).unwrap();
+
+        let exact = hits("GetName", "timeline");
+        assert_eq!(exact, "[resolve:Timeline:2] def GetName(self) -> str: ...");
+        let partial = hits("GetName", "line");
+        assert_eq!(partial.lines().count(), 3, "{partial}");
+        assert!(hits("Glow", "blu").contains("[fusion:Blur:2]"));
 
         let _ = fs::remove_dir_all(&dir);
     }
