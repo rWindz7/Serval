@@ -6,7 +6,7 @@ Serval lets an AI agent, a shell script, or a person edit DaVinci Resolve Studio
 
 ```text
 agent or terminal
-    │   serval  (Rust, one 510 KB binary, no crate dependencies)
+    │   serval  (Rust, one 590 KB binary, no crate dependencies)
     ▼
 Unix socket  /tmp/serval-<uid>.sock      Windows: 127.0.0.1 TCP + 256-bit token
     │
@@ -22,7 +22,7 @@ DaVinci Resolve Studio 21.2+
 - **One call reads the whole workspace.** `serval inspect` returns the project, the current timeline, per-track metadata, clips, and optional `--include-transcript` spoken text and speakers. `serval audit` returns a read-only conform health report: offline media, retimed and reversed clips, resolution and FPS mismatches, active takes, and compound clips. `serval fusion`, `serval grade` (timeline, clip, photo, node stack layers, or timecode/track lookup), `serval luts` (including `--read` for DCTL source files), and `serval jobs` read Fusion comps, node graphs with active color management, LUT/DCTL files, and the status of AI and render jobs.
 - **One call runs a batch of edits.** `serval do` takes a JSON list of operations and runs them in one round trip. It knows 95 operations, from trims, speed changes, fades, and transitions to CDL grades (including ASC `.cc`/`.ccc`/`.cdl` files), markers, edits inside compound clips, render jobs, take-based conform, Fusion comp edits, LUT/DCTL files, transcriptions, and Resolve's AI jobs. By default a batch stops on the first failing operation (including structured `ok: false` results); pass `--continue-on-error` to keep going.
 - **Every write can be previewed and backed up.** `--dry-run` reports what would change and writes nothing to Resolve. `--snapshot` duplicates the timeline first. Serval never calls `SaveProject()` on its own.
-- **The agent can see the result.** `serval frame` and `serval thumbs` export a frame or a labelled contact sheet with Resolve's native `ExportFrame` and `ExportThumbnails`, across timelines (including timecode bounds), timeline items, media pool clips, and photo albums, on any page. `serval diff` compares two timelines frame by frame with PSNR.
+- **The agent can see the result.** `serval frame` and `serval thumbs` export a frame or a labelled contact sheet with Resolve's native `ExportFrame` and `ExportThumbnails`, across timelines (including timecode bounds), timeline items, media pool clips, and photo albums, on any page. `serval diff` compares two timelines frame by frame with PSNR, on JPEGs scaled to `--max-dim` (640 by default).
 - **API lookup without Resolve.** `serval api` searches the local `DaVinciResolveScript.pyi`, `FusionTools.md`, and ResolveMCP's `fusion_api.pyi` and `ui_api.pyi` (`--stub resolve|fusion|ui|all`) in Rust, in about 6 ms. `serval api --doc` and `--changelog` read the local Developer README, the DCTL and Fusion tool references, and the scripting changelog.
 - **Errors an agent can act on.** Errors come back as `{code, message, fix, retryable}`. An unknown operation name returns the closest matches. Every live `serval do` writes an entry to a local JSONL audit log that `serval audit --history` reads back.
 
@@ -30,7 +30,7 @@ DaVinci Resolve Studio 21.2+
 
 An agent that drives Resolve through an MCP server usually loads one tool schema per API call it might make, and spends one model turn per call. Serval takes a different route:
 
-- The agent reads one 11.5 KB `SKILL.md` and then calls a single binary. There are no tool schemas to load.
+- The agent reads one `SKILL.md` (about 26 KB) and then calls a single binary. There are no tool schemas to load.
 - A typical edit takes two agent turns: `serval inspect` to read the state, then `serval do --dry-run` and `serval do --snapshot` to preview and apply the whole batch.
 - The daemon stays connected to Resolve. A call does not start a Python process or repeat the `scriptapp("Resolve")` handshake.
 - The daemon handles Resolve's scripting quirks, so the agent does not have to rediscover them. The [guardrails](#guardrails-for-real-resolve-behavior) section lists them.
@@ -84,14 +84,14 @@ Each row is a behavior of Resolve 21.2 that breaks naive scripts, and what Serva
 | Resolve behavior | What Serval does |
 | :--- | :--- |
 | `DuplicateTimeline()` switches the active timeline to the copy, so later edits land on the backup. | `--snapshot` switches back to the original timeline right after the copy. |
-| Localized Resolve UIs return a translated `ClipProperty("Type")`, such as `"静帧"` for a still. | Serval recognizes still and compound types in English, Chinese, Japanese, German, French, and Spanish, and falls back to the file extension for stills. |
+| Localized Resolve UIs return a translated `ClipProperty("Type")`, such as `"静帧"` for a still. | Serval recognizes still types in English, Chinese, Japanese, German, French, and Spanish and falls back to the file extension. It recognizes compound types in English, Chinese, and Japanese, and in any language through `GetCompoundClip` on 21.2.2 or later. |
 | `AddTake` and `SelectTakeByIndex` clamp a 1-frame still, and `AddTake` without a range truncates to 250 frames. | Serval passes an explicit range and restores the original start and end with `SetStart` and `SetEnd`, extending before shrinking. |
 | `AddTake` on a linked video and audio clip can overwrite or desync the audio. | Serval unlinks the whole link group first, returns `savedLinkGroups`, and relinks in `finalize_takes`. |
 | `AddTake` fails on transitions or corrupts them. | Serval skips transitions and compares per-track transition counts before and after. |
-| `ReplaceClipPreserveSubClip` replaces media everywhere it is used, including reversed clips and clips with a different frame rate. | `replace_clip_safe --dry-run` lists every timeline that uses the clip, flags reversed clips, and compares FPS and frame count with `ffprobe`. A live run compares video-track positions before and after. |
-| `AppendToTimeline` overwrites clips that already occupy the target slot. | `batch_append` checks the target track first and blocks a collision, or reports it in `--dry-run`. |
+| `ReplaceClipPreserveSubClip` replaces media everywhere it is used, including reversed clips and clips with a different frame rate. | `replace_clip_safe --dry-run` counts the uses in the project and in the current timeline, flags reversed clips in the current timeline, and compares FPS and frame count with `ffprobe`. A live run compares video-track positions before and after. |
+| `AppendToTimeline` overwrites clips that already occupy the target slot. | `batch_append` checks the target track first and blocks a collision, or reports it in `--dry-run`. Stills need an explicit frame range. |
 | `MoveClips` can drop items in large batches. | `batch_move_clips` moves at most 60 clips per call and reads back every clip's new folder. |
-| `SetRenderSettings` returns `False` when it receives `ReplaceExistingFilesInPlace`, and `MarkOut` is inclusive. | Serval removes that key with a warning and sets `MarkOut` to `endFrame - 1`. |
+| `SetRenderSettings` returns `False` when it receives `ReplaceExistingFilesInPlace`, `MarkOut` is inclusive, and settings of one job carry over to the next. | Serval removes that key with a warning, sets `MarkOut` to `endFrame - 1`, and rejects a job that omits a key an earlier job set. |
 | On a compound clip (21.2.2), `SetTrackLock`, `SetTrackEnable`, `DeleteClips` and `SetCurrentTimecode` only work after `OpenInTimeline` opens it in a timeline tab. | The `compound_*` ops that need it open the compound clip, then switch back to the original timeline and page and report `restored`. |
 | Some operations, such as `ApplyAutoColor`, do nothing outside the Color page. | Serval switches to the page the operation needs and switches back afterwards. |
 | Resolve's script objects return `None` for a method they do not have, so a typo surfaces later as `'NoneType' object is not callable`. | Operations fail with `UNSUPPORTED_API`, naming the class and method. `serval exec` adds a fix that points to `serval api`. |
@@ -162,6 +162,8 @@ serval status
 ```
 
 `serval doctor` checks the Resolve paths, both scripting preferences (External scripting and Automatic scripted actions), the daemon, and a live connection. Settings that work but loosen security, Network scripting or Allow all, are listed under `warnings`. `serval status` starts the daemon if it is not running. `serval launch` starts Resolve if it is not running and waits until Serval connects.
+
+After updating Serval, run `serval daemon restart` so that the new version takes over.
 
 ## Examples
 
@@ -249,21 +251,26 @@ Manage the daemon:
 serval daemon status    # or: start, stop, restart, log
 ```
 
+`stop` and `restart` do not interrupt a running command; they return `DAEMON_BUSY`. Add `--force` to kill the daemon anyway, then check the timeline with `serval inspect`, because the command may be half done.
+
 ## Environment variables
 
 | Variable | Purpose |
 | :--- | :--- |
 | `SERVAL_PYTHON` | Python interpreter for the daemon. Defaults to Resolve's bundled `ResolvePython`. |
-| `SERVAL_DAEMON` | Path to `daemon/serval_daemon.py`. |
-| `SERVAL_API_DIR` | Directory that contains `DaVinciResolveScript.pyi`, `FusionTools.md`, and the files `api --doc` and `--changelog` read. |
-| `SERVAL_LUT_DIR` | Resolve's LUT folder for `serval luts` and LUT file operations. Each call resolves relative paths against the CLI's working directory. |
-| `SERVAL_SOCKET`, `SERVAL_PID`, `SERVAL_LOG` | Daemon socket (the endpoint file on Windows), PID file, and log file. |
-| `SERVAL_AUDIT_LOG` | JSONL audit log path. Defaults to `~/.local/state/serval/audit.jsonl`, or `%LOCALAPPDATA%\serval\audit.jsonl` on Windows. Set it to `off` to turn the log off. |
+| `SERVAL_DAEMON` | Path to `daemon/serval_daemon.py`. The file must exist. |
+| `SERVAL_API_DIR` | Directory that contains `DaVinciResolveScript.pyi`, `FusionTools.md`, and the files `api --doc` and `--changelog` read. It replaces every default location, including the installed ResolveMCP. |
+| `SERVAL_RESOLVE_MCP` | Path to the ResolveMCP binary that `serval api` reads `fusion_api.pyi` and `ui_api.pyi` from. Defaults to the one in the Resolve installation. |
+| `SERVAL_LUT_DIR` | Resolve's LUT folder for `serval luts` and LUT file operations. |
+| `SERVAL_SOCKET`, `SERVAL_PID`, `SERVAL_LOG` | Daemon socket (the endpoint file on Windows), PID file, and log file. With only `SERVAL_SOCKET` set, the PID file is `<SERVAL_SOCKET>.pid`. |
+| `SERVAL_AUDIT_LOG` | JSONL audit log path. Defaults to `~/.local/state/serval/audit.jsonl`, or `%LOCALAPPDATA%\serval\audit.jsonl` on Windows. Set it to `off` to turn the log off. Each call reads it, so a change needs no daemon restart. |
 | `RESOLVE_SCRIPT_LIB` | Path to Resolve's `fusionscript.so` or `fusionscript.dll`. |
+
+Relative paths in flags, operations, and scripts resolve against the directory you run `serval` in.
 
 ## Tests
 
-The tests do not need Resolve. They run the compiled binary against a mock Resolve that reproduces the behaviors in the guardrails table: 25 Rust unit tests and 33 end-to-end cases. All of them pass on macOS. On Windows 11 the two Unix-only unit tests are skipped and the other 23 pass, along with all 33 end-to-end cases.
+The tests do not need Resolve. They run the compiled binary against a mock Resolve that reproduces the behaviors in the guardrails table. CI runs them on macOS, Windows, and Linux.
 
 ```bash
 cargo build --release

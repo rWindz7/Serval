@@ -52,13 +52,13 @@ COMMANDS:
                                           List LUT/DCTL files under Resolve's LUT folder, or read a DCTL source file
   extras                                  List Extras packages (AI models) and their install status
   diff --a TL1 [--b TL2] --frames 0,24,48 [--max-dim N] [--quality 1-100] [--out-dir DIR]
-                                          Compare two timelines frame-by-frame (ExportFrame + PSNR, restores active timeline)
+                                          Compare two timelines frame-by-frame (PSNR of JPEGs scaled to --max-dim, default 640; restores active timeline)
   fusion [--target SEL] [--comp NAME|N] [--timeline NAME]
                                           Read Fusion comps (tools, non-default inputs, links, keyframes) on timeline items
   jobs                                    Status of Resolve async jobs (scene cuts, subtitles, transcription,
                                           quick export, smart reframe, slate analysis, clone, render queue)
   exec [--code PY | --file PATH | --stdin] [--timeout SEC]
-                                          Run arbitrary Python in resident ResolvePython (zero cold start)
+                                          Run arbitrary Python in resident ResolvePython (zero cold start; timeout 0.5-300 s, default 30)
   api [QUERY] [--class NAME] [--stub resolve|fusion|ui|all] [--limit N]
                                           Pure-Rust local search over Resolve 21.2 API stubs (~4–5 ms)
   api --doc readme|dctl|fusion-ref [--section HEADING]
@@ -73,9 +73,10 @@ ENV:
   SERVAL_LOG          Daemon log file path (default: /tmp/serval-<uid>.log)
   SERVAL_PYTHON       Python interpreter for daemon (default: ResolvePython)
   SERVAL_DAEMON       Override path to daemon/serval_daemon.py
-  SERVAL_API_DIR      Override directory containing DaVinciResolveScript.pyi, FusionTools.md and the --doc/--changelog files
+  SERVAL_API_DIR      Directory with DaVinciResolveScript.pyi, FusionTools.md and the --doc/--changelog files; replaces all default locations
+  SERVAL_RESOLVE_MCP  ResolveMCP binary that api reads the fusion and ui stubs from (default: the installed one)
   SERVAL_LUT_DIR      Override Resolve's LUT folder used by luts and the LUT file ops
-  SERVAL_AUDIT_LOG    JSONL write audit log path (default: ~/.local/state/serval/audit.jsonl; 'off' to disable)
+  SERVAL_AUDIT_LOG    JSONL write audit log path (default: ~/.local/state/serval/audit.jsonl; 'off' to disable), read on every call
   RESOLVE_SCRIPT_LIB  Override path to fusionscript.so
 ";
 
