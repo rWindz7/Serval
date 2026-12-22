@@ -4,12 +4,13 @@ import math
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional, Tuple
 
-from resolve_core import ServalError, abs_path, get_timeline, iter_values, require, resolve_target_items, safe
+from resolve_core import ServalError, abs_path, get_timeline, iter_values, require, resolve_method, resolve_target_items, safe
 
 KEYS = ("Slope", "Offset", "Power", "Saturation")
 _TRIPLES = ("Slope", "Offset", "Power")
 _IDENTITY = {"Slope": "1.0 1.0 1.0", "Offset": "0.0 0.0 0.0", "Power": "1.0 1.0 1.0", "Saturation": 1.0}
 _REPORT_CAP = 50
+_UNGRADED_TYPES = ("transition", "generator")
 
 
 def _triple(key: str, val: Any, where: str) -> str:
@@ -72,7 +73,7 @@ def read_cdl(item: Any, index: int) -> Optional[Dict[str, Any]]:
     return {k: raw[k] for k in KEYS}
 
 
-def _plan(item: Any, ref: Any, values: Dict[str, Any], fill_missing: bool) -> Dict[str, Any]:
+def _plan(item: Any, ref: Any, values: Dict[str, Any]) -> Dict[str, Any]:
     entry: Dict[str, Any] = {"id": safe(item.GetUniqueId), "name": safe(item.GetName)}
     index, error = _find_node(item, ref)
     if error:
@@ -87,7 +88,8 @@ def _plan(item: Any, ref: Any, values: Dict[str, Any], fill_missing: bool) -> Di
     return entry
 
 
-def _execute(op: str, spec: Dict[str, Any], pairs: List[Tuple[Any, Dict[str, Any]]], dry_run: bool) -> Dict[str, Any]:
+def _execute(spec: Dict[str, Any], pairs: List[Tuple[Any, Dict[str, Any]]], skipped: List[Dict[str, Any]], dry_run: bool) -> Dict[str, Any]:
+    op = spec["op"]
     items = [it for it, _ in pairs]
     plans = [plan for _, plan in pairs]
     failed = [p for p in plans if "error" in p]
@@ -102,11 +104,14 @@ def _execute(op: str, spec: Dict[str, Any], pairs: List[Tuple[Any, Dict[str, Any
 
     if dry_run:
         return {
+            "ok": not failed,
             "dryRun": True,
             "op": op,
             "wouldExecute": not failed,
             "wouldAffectCount": len(plans),
             "failedCount": len(failed),
+            "skippedCount": len(skipped),
+            "skipped": skipped[:_REPORT_CAP],
             "targets": plans[:_REPORT_CAP],
             "undo": undo_for([p for p in plans if "error" not in p]),
         }
@@ -119,7 +124,8 @@ def _execute(op: str, spec: Dict[str, Any], pairs: List[Tuple[Any, Dict[str, Any
         )
     written: List[Dict[str, Any]] = []
     for item, plan in zip(items, plans):
-        if safe(lambda: item.SetCDL({"NodeIndex": plan["node"], **plan["after"]})):
+        set_cdl = resolve_method(item, "SetCDL")
+        if safe(lambda: set_cdl({"NodeIndex": plan["node"], **plan["after"]})):
             written.append(plan)
         else:
             plan["error"] = "Resolve call returned False"
@@ -130,17 +136,27 @@ def _execute(op: str, spec: Dict[str, Any], pairs: List[Tuple[Any, Dict[str, Any
         "applied": len(written),
         "failedCount": len(errors),
         "failed": errors[:_REPORT_CAP],
+        "skippedCount": len(skipped),
+        "skipped": skipped[:_REPORT_CAP],
         "targets": plans[:_REPORT_CAP],
         "undo": undo_for(written),
     }
 
 
-def _video_items(resolve: Any, spec: Dict[str, Any], default_target: Any = None) -> List[Any]:
+def _video_items(resolve: Any, spec: Dict[str, Any], default_target: Any = None) -> Tuple[List[Any], List[Dict[str, Any]]]:
     items = resolve_target_items(get_timeline(resolve, spec.get("timeline")), spec.get("target", default_target))
     video = [it for it in items if (iter_values(safe(it.GetTrackTypeAndIndex)) or ["video"])[0] == "video"]
+    skipped: List[Dict[str, Any]] = []
+    if len(items) > 1:
+        skipped = [
+            {"id": safe(it.GetUniqueId), "name": safe(it.GetName), "reason": "no_node_graph"}
+            for it in video
+            if safe(it.GetType) in _UNGRADED_TYPES
+        ]
+        video = [it for it in video if safe(it.GetType) not in _UNGRADED_TYPES]
     if not video:
         raise ServalError("CDL applies to video clips, and the target has none", code="TARGET_NOT_FOUND", fix="Target clips on a video track.")
-    return video
+    return video, skipped
 
 
 def op_set_cdl(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
@@ -154,8 +170,8 @@ def op_set_cdl(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str
             fix='Pass Slope, Offset, Power and Saturation, or set "fillMissing": true to keep the node\'s current values for the missing ones.',
         )
     ref = node_ref(spec)
-    items = _video_items(resolve, spec)
-    return _execute(spec["op"], spec, [(it, _plan(it, ref, values, fill_missing)) for it in items], dry_run)
+    items, skipped = _video_items(resolve, spec)
+    return _execute(spec, [(it, _plan(it, ref, values)) for it in items], skipped, dry_run)
 
 
 def _local(tag: Any) -> str:
@@ -206,7 +222,7 @@ def op_apply_cdl_file(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> D
     path = abs_path(spec["path"])
     corrections = parse_cdl_file(path)
     ref = node_ref(spec)
-    items = _video_items(resolve, spec, "all")
+    items, skipped = _video_items(resolve, spec, "all")
     by_id = {cid.lower(): (cid, values) for cid, values in corrections if cid}
     chosen: List[Tuple[Any, Optional[str], Dict[str, Any]]] = []
     unmatched: List[Dict[str, Any]] = []
@@ -233,8 +249,8 @@ def op_apply_cdl_file(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> D
                 fix="Clip names are matched with and without their extension, ignoring case. Pass 'id' to apply one correction to the targets.",
                 details={"ids": sorted(c for c, _ in by_id.values())[:_REPORT_CAP]},
             )
-    pairs = [(it, {**_plan(it, ref, values, False), "cdlId": cid}) for it, cid, values in chosen]
-    out = _execute(spec["op"], spec, pairs, dry_run)
+    pairs = [(it, {**_plan(it, ref, values), "cdlId": cid}) for it, cid, values in chosen]
+    out = _execute(spec, pairs, skipped, dry_run)
     used = {cid.lower() for _, cid, _ in chosen if cid}
     out["file"] = path
     out["unmatchedCount"] = len(unmatched)

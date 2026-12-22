@@ -412,7 +412,7 @@ class MockItem(MockFusionHost):
         if layer is None or layer == 1:
             return self._graph
         return self._layer_graphs.get(layer)
-    def GetTrackTypeAndIndex(self): return [self._tt, self._ti]
+    def GetTrackTypeAndIndex(self): return ["video" if self._tt in ("transition", "generator") else self._tt, self._ti]
     def GetCDL(self, idx):
         if self._cdl.get("NodeIndex") == idx:
             return dict(self._cdl)
