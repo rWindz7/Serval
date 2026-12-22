@@ -14,7 +14,6 @@ import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import time
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
 
@@ -32,6 +31,7 @@ import fusion_ops  # noqa: E402
 import jobs  # noqa: E402
 import read_cmds  # noqa: E402
 import wf_conform  # noqa: E402
+from audit_log import audit_log_context  # noqa: E402
 from file_lock import acquire_lock, release_lock  # noqa: E402
 from resolve_core import ServalError, resolve_answers, resolve_crash  # noqa: E402
 from timed_call import call_with_timeout  # noqa: E402
@@ -455,7 +455,7 @@ class ServalDaemon:
                 self.should_stop = True
                 data = {"stopping": True, "pid": os.getpid()}
             else:
-                with _working_dir(req.get("cwd")):
+                with _working_dir(req.get("cwd")), audit_log_context(args.get("auditLog")):
                     data = self._dispatch_resolve(cmd, args)
         except Exception as exc:
             if isinstance(exc, ServalError) and exc.code == "TIMEOUT":
@@ -693,17 +693,9 @@ class ServalDaemon:
 
 
 def main() -> int:
-    if sys.platform == "win32":
-        state_dir = os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "serval")
-        default_sock = os.path.join(state_dir, "serval.endpoint")
-        default_pid = os.path.join(state_dir, "serval.pid")
-    else:
-        uid = os.getuid()
-        default_sock = f"/tmp/serval-{uid}.sock"
-        default_pid = f"/tmp/serval-{uid}.pid"
     parser = argparse.ArgumentParser(prog="serval-daemon")
-    parser.add_argument("--socket", default=os.environ.get("SERVAL_SOCKET", default_sock))
-    parser.add_argument("--pid-file", default=os.environ.get("SERVAL_PID", default_pid))
+    parser.add_argument("--socket", required=True)
+    parser.add_argument("--pid-file", required=True)
     parser.add_argument("--mock", default=os.environ.get("SERVAL_MOCK_DVR"))
     args = parser.parse_args()
 

@@ -1,29 +1,31 @@
 from __future__ import annotations
 
+import contextlib
+from contextvars import ContextVar
 import json
 import os
-import sys
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterator, Optional
 
 from file_lock import acquire_lock, release_lock
+from resolve_core import ServalError
 
 
 AUDIT_ROTATE_BYTES = 10 * 1024 * 1024
 AUDIT_KEEP_ARCHIVES = 5
 
 
-def _audit_log_path() -> Optional[str]:
-    override = os.environ.get("SERVAL_AUDIT_LOG")
-    if override is not None:
-        v = override.strip()
-        if not v or v.lower() in ("off", "none", "0", "false"):
-            return None
-        return os.path.abspath(os.path.expanduser(v))
-    if sys.platform == "win32":
-        state_home = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-        return os.path.join(state_home, "serval", "audit.jsonl")
-    state_home = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
-    return os.path.join(state_home, "serval", "audit.jsonl")
+_AUDIT_LOG: ContextVar[Optional[str]] = ContextVar("serval_audit_log", default=None)
+
+
+@contextlib.contextmanager
+def audit_log_context(path: Any) -> Iterator[None]:
+    if path is not None and not (isinstance(path, str) and os.path.isabs(path)):
+        raise ServalError("'auditLog' must be an absolute path or null", code="INVALID_PARAMS")
+    token = _AUDIT_LOG.set(path)
+    try:
+        yield
+    finally:
+        _AUDIT_LOG.reset(token)
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -37,8 +39,8 @@ def _write_all(fd: int, data: bytes) -> None:
 
 
 def append_audit_log(entry: Dict[str, Any]) -> Optional[str]:
-    path = _audit_log_path()
-    if not path:
+    path = _AUDIT_LOG.get()
+    if path is None:
         return None
     lock_fd: Optional[int] = None
     rotate_error: Optional[str] = None

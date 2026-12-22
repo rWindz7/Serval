@@ -376,6 +376,28 @@ def test_snapshot_and_audit_integrity():
         assert last["snapshot"].startswith("Main Cut_serval_snap_"), last
 
 
+def test_audit_log_path_applies_to_each_call():
+    with Serval() as s:
+        blue = {"op": "set_clip_color", "target": "V1:0", "color": "Blue"}
+        s.op(blue)
+        first = s.audited("do")
+        s.env["SERVAL_AUDIT_LOG"] = s.path("other.jsonl")
+        s.op({"op": "exec", "code": "result = 1"})
+        s.exec("result = 1")
+        assert len(s.audited("do")) == 1 and len(s.audited("exec")) == 2
+        other = s.read(s.path("other.jsonl"))
+        s.env["SERVAL_AUDIT_LOG"] = "off"
+        s.op(blue)
+        s.exec("result = 1")
+        assert raw_request(s, {"id": 1, "cmd": "do", "args": {"ops": [blue]}})["ok"] is True
+        assert s.read(s.path("other.jsonl")) == other
+        s.env["SERVAL_AUDIT_LOG"] = s.path("audit.jsonl")
+        assert s.audited("do") == first and s.audited("exec") == []
+        for bad in (5, "", "audit.jsonl"):
+            bad_path = raw_request(s, {"id": 1, "cmd": "do", "args": {"ops": [blue], "auditLog": bad}})
+            assert bad_path["errorDetail"]["code"] == "INVALID_PARAMS" and "auditLog" in bad_path["error"], bad_path
+
+
 def test_audit_rotation():
     import audit_log
 
@@ -412,7 +434,7 @@ def test_audit_rotation():
                     out[n] = fh.readline().strip()
             return out
 
-        with patch.dict(os.environ, {"SERVAL_AUDIT_LOG": rot_path}), patch("os.replace", side_effect=flaky_replace):
+        with audit_log.audit_log_context(rot_path), patch("os.replace", side_effect=flaky_replace):
             for i in range(3):
                 err = audit_log.append_audit_log({"cmd": "do", "i": i})
                 assert err and "in use" in err, err

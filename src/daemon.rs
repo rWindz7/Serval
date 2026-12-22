@@ -17,7 +17,6 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::audit::audit_log_path;
 use crate::config::env_nonempty;
 use crate::error::CliError;
 use crate::ipc::{self, connect_endpoint, ClientConn};
@@ -379,10 +378,6 @@ fn spawn_daemon(sock: &Path, pid: &Path, log: &Path) -> Result<ClientConn, CliEr
         .arg(sock)
         .arg("--pid-file")
         .arg(pid)
-        .env(
-            "SERVAL_AUDIT_LOG",
-            audit_log_path().map_or_else(|| OsString::from("off"), PathBuf::into_os_string),
-        )
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err));
