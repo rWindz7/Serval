@@ -1,231 +1,187 @@
-from __future__ import annotations
-
+import json
 import os
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+import re
+import shutil
+import subprocess
 
-from media_pool import MediaPoolIndex, clip_prop, clip_props
-from media_probe import ffprobe_info, mpi_probe_info, probe_mismatches
-from resolve_core import (
-    DependsOnEarlierOp,
-    ServalError,
-    Unmet,
-    abs_path,
-    earlier_ops,
-    flag,
-    get_project,
-    get_timeline,
-    iter_tracks,
-    require,
-    require_list,
-    require_object,
-    safe,
-    track_label,
-)
+from bridge import NAMES
+from errors import ServalError
+from item_ops import outcome
+from media_pool import clip_frame_count, clip_props
+from resolve_core import earlier_ops, get_timeline, parse_fps, read_tracks, safe, track_label
+from step import read_entries
+
+_SOURCE = {"sourceStart": "GetSourceStartFrame", "sourceEnd": "GetSourceEndFrame"}
+_PLACED = NAMES | {"start": "GetStart", "end": "GetEnd", "leftOffset": "GetLeftOffset"} | _SOURCE
+_FRAMING = {"ZoomX", "ZoomY", "Pan", "Tilt"}
+_PROBED = "stream=width,height,avg_frame_rate,r_frame_rate,nb_frames,duration:format=duration"
+_NOTE = "ReplaceClip modifies the MediaPoolItem across ALL timelines referencing it; use add_take_conform to affect only one timeline."
 
 
-def _video_track_snapshot(tl: Any) -> Dict[str, Dict[str, Any]]:
-    snap: Dict[str, Dict[str, Any]] = {}
-    for tt, ti, items in iter_tracks(tl, ("video",)):
-        for it in items:
-            uid = safe(it.GetUniqueId)
-            if not uid:
-                continue
-            props = safe(it.GetProperties) or {}
-            snap[str(uid)] = {
-                "track": track_label(tt, ti),
-                "name": safe(it.GetName),
-                "start": safe(it.GetStart),
-                "end": safe(it.GetEnd),
-                "leftOffset": safe(it.GetLeftOffset),
-                "sourceStart": safe(it.GetSourceStartFrame),
-                "sourceEnd": safe(it.GetSourceEndFrame),
-                "ZoomX": props.get("ZoomX"),
-                "ZoomY": props.get("ZoomY"),
-                "Pan": props.get("Pan"),
-                "Tilt": props.get("Tilt"),
-            }
-    return snap
+def replace_clip_safe(s):
+    tl, pending = _current_timeline(s)
+    index, usage = s.media_index, None if pending else _usage(tl)
+    timelines = int(safe(s.project.GetTimelineCount) or 0)
+    plans = []
+    for entry in read_entries(s, "replacements", "newPath:path preserveSubClip?bool=true"):
+        if not os.path.isfile(entry["newPath"]):
+            message = f"Replacement file does not exist: {entry['newPath']}"
+            raise ServalError(message, "FILE_NOT_FOUND", need=("file", None, entry["newPath"]))
+        row = index.find(entry.get("mediaId"), entry.get("mediaName"), entry.get("oldPath"))
+        plans.append((row["clip"], _plan(s, entry, row, usage) | {"totalTimelinesInProject": timelines}))
+    if s.dry:
+        blocked = sum("blocked" in plan for _, plan in plans)
+        count = {"wouldReplace": 0 if blocked else len(plans), "wouldBlock": blocked}
+        return {"dryRun": True, "ok": not blocked, **pending, "note": _NOTE, **count, "plan": [plan for _, plan in plans]}
+
+    before, results = _snapshot(tl), []
+    for clip, plan in plans:
+        replace = clip.ReplaceClipPreserveSubClip if plan["preserveSubClip"] else clip.ReplaceClip
+        ok = bool(replace(plan["newPath"]))
+        results.append(plan | {"ok": ok, "pathAfter": clip_props(clip).get("File Path")})
+    failed = [
+        {key: row[key] for key in ("mediaId", "name", "newPath")} | {"error": "ReplaceClip returned False"}
+        for row in results
+        if not row["ok"]
+    ]
+    drifts = _drifts(before, _snapshot(tl))
+    out = outcome(failed, dryRun=False, replaced=len(results) - len(failed), results=results, videoTrackDrifts=drifts)
+    return out | {"failed": failed}
 
 
-def _media_usage(tl: Any) -> Tuple[Dict[str, int], Dict[str, List[Dict[str, Any]]]]:
-    usage: Dict[str, int] = {}
-    reversed_clips: Dict[str, List[Dict[str, Any]]] = {}
-    if tl is None:
-        return usage, reversed_clips
-    for tt, ti, track_items in iter_tracks(tl, ("video", "audio")):
-        for it in track_items:
-            m = safe(it.GetMediaPoolItem)
-            mid = str(safe(m.GetUniqueId) or "") if m is not None else ""
-            if not mid:
-                continue
-            usage[mid] = usage.get(mid, 0) + 1
-            src_s = safe(it.GetSourceStartFrame)
-            src_e = safe(it.GetSourceEndFrame)
-            if src_s is not None and src_e is not None and src_s > src_e:
-                reversed_clips.setdefault(mid, []).append({
-                    "id": safe(it.GetUniqueId),
-                    "track": track_label(tt, ti),
-                    "sourceStart": src_s,
-                    "sourceEnd": src_e,
-                })
-    return usage, reversed_clips
-
-
-def _snapshot_drifts(before_snap: Dict[str, Dict[str, Any]], after_snap: Dict[str, Dict[str, Any]]) -> List[Dict[str, Any]]:
-    drifts: List[Dict[str, Any]] = []
-    for uid, before in before_snap.items():
-        after = after_snap.get(uid)
-        if after is None:
-            drifts.append({"id": uid, "kind": "missing_after"})
-            continue
-        diffs = {
-            k: (before[k], after[k])
-            for k in ("start", "end", "leftOffset", "sourceStart", "sourceEnd", "ZoomX", "ZoomY", "Pan", "Tilt")
-            if before.get(k) != after.get(k)
-        }
-        if diffs:
-            drifts.append({"id": uid, "name": before.get("name"), "diffs": diffs})
-    return drifts
-
-
-class _Replacement(NamedTuple):
-    mpi: Any
-    new_path: str
-    preserve: bool
-    report: Dict[str, Any]
-
-
-def _current_timeline(resolve: Any, proj: Any) -> Tuple[Any, Dict[str, Any]]:
-    """The timeline to count uses on, and the marker to report when an earlier op of the batch still has to create it."""
+def _current_timeline(s):
     try:
-        return get_timeline(resolve, proj=proj), {}
-    except DependsOnEarlierOp as exc:
-        if earlier_ops({"load_project"}):
-            raise
-        return None, exc.preview
+        return get_timeline(s), {}
     except ServalError as exc:
+        if exc.preview and not earlier_ops({"load_project"}):
+            return None, exc.preview
         if exc.code != "NO_TIMELINE":
             raise
         return None, {}
 
 
-def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
-    proj = get_project(resolve)
-    mp = proj.GetMediaPool()
-    cur_tl, pending = _current_timeline(resolve, proj)
+def _usage(tl):
+    used = {}
+    tree = {"id": "GetUniqueId", "media": ("GetMediaPoolItem", {"id": "GetUniqueId"})} | _SOURCE
+    for track, rows in ({} if tl is None else read_tracks(tl, tree, ("video", "audio"))).items():
+        for row in rows:
+            media = row.pop("media")
+            if media:
+                used.setdefault(media["id"], []).append(row | {"track": track_label(*track)})
+    return used
 
-    replacements = require_list(spec, "replacements", "replace_clip_safe")
 
-    check_ffprobe = flag(spec, "checkFfprobe", True)
-    allow_mismatch = flag(spec, "allowMismatch", False)
-    mp_index = MediaPoolIndex(mp)
+def _plan(s, entry, row, usage):
+    props, warnings = clip_props(row["clip"]), []
+    old_path, compared, mismatches = props.get("File Path") or "", None, []
+    if s["checkFfprobe"]:
+        old = (ffprobe_info(old_path) if old_path else None) or listed_info(props)
+        new = ffprobe_info(entry["newPath"])
+        compared = {"old": old, "new": new}
+        mismatches = probe_mismatches(old, new) if old and new else []
+        warnings += mismatches if old and new else ["new_media_not_probed"]
 
-    usage_by_mpi_id, reversed_by_mpi_id = _media_usage(cur_tl)
+    clips = (usage or {}).get(row["id"], [])
+    here = None if usage is None else len(clips)
+    everywhere = str(props.get("Usage")).strip()
+    everywhere = int(everywhere) if everywhere.isdigit() else None
+    if None not in (here, everywhere) and everywhere > here:
+        warnings.append(f"used_in_other_timelines(globalUsage={everywhere},currentTimelineUsage={here})")
+    backwards = [clip for clip in clips if None not in clip.values() and clip["sourceStart"] > clip["sourceEnd"]]
+    if backwards:
+        warnings.append(f"has_{len(backwards)}_reversed_clips_verify_head_tail_frames")
 
-    total_timelines = int(safe(proj.GetTimelineCount, 0) or 0)
-    validated: List[_Replacement] = []
-    for idx, r in enumerate(replacements):
-        require_object(r, f"Replacement #{idx}")
-        raw_new = require(r, "newPath", non_empty_str=True, fix="Provide 'newPath' pointing to an existing media file.")
-        new_path = abs_path(raw_new)
-        if not os.path.isfile(new_path):
-            raise Unmet(f"Replacement file does not exist: {new_path}", code="FILE_NOT_FOUND", kind="file", name=abs_path(new_path))
-
-        mpi = mp_index.find(
-            media_id=r.get("mediaId"),
-            media_name=r.get("mediaName"),
-            media_path=r.get("oldPath"),
+    blocked = bool(mismatches) and not s["allowMismatch"]
+    if blocked and not s.dry:
+        raise ServalError(
+            f"Blocked replace_clip_safe on {row['name']!r}: {mismatches} (pass allowMismatch=true to override)",
+            "REPLACE_MISMATCH_BLOCKED",
+            "Verify replacement clip FPS/frame count/duration matches original, or pass allowMismatch=true to override.",
+            details={"mediaId": row["id"], "name": row["name"], "mismatches": mismatches},
         )
-        mid = str(safe(mpi.GetUniqueId) or "")
-        props = clip_props(mpi)
-        old_path = props.get("File Path") or ""
-        preserve = flag(r, "preserveSubClip", True)
-
-        warnings: List[str] = []
-        mismatches: List[str] = []
-        probe_cmp = None
-        if check_ffprobe:
-            old_info = ffprobe_info(old_path) if old_path else None
-            if old_info is None:
-                old_info = mpi_probe_info(mpi, props=props)
-            new_info = ffprobe_info(new_path)
-            probe_cmp = {"old": old_info, "new": new_info}
-            if old_info and new_info:
-                mismatches = probe_mismatches(old_info, new_info)
-                warnings.extend(mismatches)
-            else:
-                warnings.append("new_media_not_probed")
-
-        cur_usage = None if pending else usage_by_mpi_id.get(mid, 0)
-        raw_usage = props.get("Usage")
-        global_usage: Optional[int] = None
-        if raw_usage is not None and str(raw_usage).strip().isdigit():
-            global_usage = int(str(raw_usage).strip())
-            if cur_usage is not None and global_usage > cur_usage:
-                warnings.append(f"used_in_other_timelines(globalUsage={global_usage},currentTimelineUsage={cur_usage})")
-
-        revs = reversed_by_mpi_id.get(mid, [])
-        if revs:
-            warnings.append(f"has_{len(revs)}_reversed_clips_verify_head_tail_frames")
-
-        item_report = {
-            "mediaId": mid,
-            "name": safe(mpi.GetName),
-            "oldPath": old_path,
-            "newPath": new_path,
-            "preserveSubClip": preserve,
-            "currentTimelineUsage": cur_usage,
-            "globalUsage": global_usage,
-            "totalTimelinesInProject": total_timelines,
-            "reversedClips": revs,
-            "ffprobe": probe_cmp,
-            "warnings": warnings,
-        }
-
-        if mismatches and not allow_mismatch:
-            if not dry_run:
-                raise ServalError(
-                    f"Blocked replace_clip_safe on {item_report['name']!r}: {mismatches} (pass allowMismatch=true to override)",
-                    code="REPLACE_MISMATCH_BLOCKED",
-                    fix="Verify replacement clip FPS/frame count/duration matches original, or pass allowMismatch=true to override.",
-                    details={"mediaId": mid, "name": item_report["name"], "mismatches": mismatches},
-                )
-            item_report["blocked"] = True
-
-        validated.append(_Replacement(mpi, new_path, preserve, item_report))
-
-    if dry_run:
-        blocked = sum("blocked" in v.report for v in validated)
-        return {
-            "dryRun": True,
-            "ok": not blocked,
-            **pending,
-            "note": "ReplaceClip modifies the MediaPoolItem across ALL timelines referencing it; use add_take_conform to affect only one timeline.",
-            "wouldReplace": 0 if blocked else len(validated),
-            "wouldBlock": blocked,
-            "plan": [v.report for v in validated],
-        }
-
-    snap_before = _video_track_snapshot(cur_tl) if cur_tl is not None else {}
-    results: List[Dict[str, Any]] = []
-    for v in validated:
-        ok = bool(v.mpi.ReplaceClipPreserveSubClip(v.new_path) if v.preserve else v.mpi.ReplaceClip(v.new_path))
-        results.append({**v.report, "ok": ok, "pathAfter": clip_prop(v.mpi, "File Path")})
-
-    snap_after = _video_track_snapshot(cur_tl) if cur_tl is not None else {}
-    drifts = _snapshot_drifts(snap_before, snap_after)
-
-    failed = [
-        {"mediaId": r["mediaId"], "name": r["name"], "newPath": r["newPath"], "error": "ReplaceClip returned False"}
-        for r in results
-        if not r["ok"]
-    ]
     return {
-        "dryRun": False,
-        "ok": not failed,
-        "replaced": len(results) - len(failed),
-        "failedCount": len(failed),
-        "failed": failed,
-        "results": results,
-        "videoTrackDrifts": drifts,
+        "mediaId": row["id"],
+        "name": row["name"],
+        "oldPath": old_path,
+        "newPath": entry["newPath"],
+        "preserveSubClip": entry["preserveSubClip"],
+        "currentTimelineUsage": here,
+        "globalUsage": everywhere,
+        "reversedClips": backwards,
+        "ffprobe": compared,
+        "warnings": warnings,
+        **({"blocked": True} if blocked else {}),
     }
+
+
+def _snapshot(tl):
+    rows = () if tl is None else read_tracks(tl, _PLACED | {"props": ("GetProperties", _FRAMING)}, ("video",)).values()
+    return {row["id"]: (row.pop("props") or {}) | row for track in rows for row in track}
+
+
+def _drifts(before, after):
+    drifts = []
+    for uid, old in before.items():
+        if uid not in after:
+            drifts.append({"id": uid, "kind": "missing_after"})
+            continue
+        pairs = {key: (old.get(key), after[uid].get(key)) for key in (*_PLACED, *sorted(_FRAMING)) if key not in NAMES}
+        diffs = {key: pair for key, pair in pairs.items() if pair[0] != pair[1]}
+        if diffs:
+            drifts.append({"id": uid, "name": old["name"], "diffs": diffs})
+    return drifts
+
+
+def _rate(text):
+    """A frame rate such as 25 or 24000/1001; ffprobe writes an unknown one as 0/0."""
+    top, _, bottom = str(text).partition("/")
+    return round(safe(lambda: float(top) / float(bottom or 1), 0), 4) or None
+
+
+def ffprobe_info(path):
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe or not os.path.isfile(path):
+        return None
+    command = [ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", _PROBED, "-of", "json", path]
+    try:
+        run = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, check=True)
+        data = json.loads(run.stdout)
+        stream = data["streams"][0]
+    except Exception:
+        return None
+    return {
+        "width": stream.get("width"),
+        "height": stream.get("height"),
+        # Media with a variable frame rate may list 90000/1 as r_frame_rate.
+        "fps": _rate(stream.get("avg_frame_rate")) or _rate(stream.get("r_frame_rate")),
+        "nbFrames": safe(lambda: int(stream["nb_frames"])),
+        "duration": safe(lambda: float(stream.get("duration") or data["format"]["duration"])),
+    }
+
+
+def listed_info(props):
+    fps = parse_fps(props.get("FPS"), 0.0) or None
+    frames = clip_frame_count(props, fps)
+    if fps is None and frames is None:
+        return None
+    size = re.fullmatch(r"\s*(\d+)\s*x\s*(\d+)\s*", str(props.get("Resolution")).lower())
+    return {
+        "source": "resolve_metadata",
+        "width": size and int(size[1]),
+        "height": size and int(size[2]),
+        "fps": fps and round(fps, 4),
+        "nbFrames": frames,
+        "duration": round(frames / fps, 4) if frames and fps else None,
+    }
+
+
+def probe_mismatches(old, new):
+    out = []
+    if old.get("fps") and new.get("fps") and abs(old["fps"] - new["fps"]) > 0.01:
+        out.append(f"fps_mismatch:{old['fps']}->{new['fps']}")
+    before, after = old.get("duration"), new.get("duration")
+    if old.get("nbFrames") and new.get("nbFrames") and old["nbFrames"] != new["nbFrames"]:
+        out.append(f"frame_count_mismatch:{old['nbFrames']}->{new['nbFrames']}")
+    elif None not in (before, after) and abs(before - after) > 0.1:
+        out.append(f"duration_mismatch:{round(before, 3)}s->{round(after, 3)}s")
+    return out

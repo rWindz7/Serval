@@ -267,6 +267,9 @@ def test_apply_cdl_file_matches_clip_names():
         assert dry["unusedIds"] == ["Z999"] and dry["unmatchedCount"] > 0 and len(dry["undo"]) == 2, dry
         assert "a1-0" not in {u["id"] for u in dry["unmatched"]} and "tr-0" not in {u["id"] for u in dry["unmatched"]}, dry
 
+        here = s.op({"op": "apply_cdl_file", "path": ccc, "target": None}, "--dry-run")["targets"]
+        assert [clip["id"] for clip in here] == [s.exec("result = timeline.GetCurrentVideoItem().GetUniqueId()")], here
+
         res = s.op({"op": "apply_cdl_file", "path": ccc, "target": {"track": "V1"}})
         assert res["applied"] == 2 and stored_cdl(s) == {"NodeIndex": 1, **FULL}, res
 
@@ -400,7 +403,8 @@ def test_luts_listing_and_lut_file_ops():
         assert wrote == {"ok": True, "path": "Serval/show/look.cube", "replaced": False, "refreshed": True}, wrote
         assert s.read(os.path.join(root, "Serval", "show", "look.cube")) == cube
         assert s.op({"op": "write_lut_file", "name": "show/look.cube", "content": cube})["replaced"] is True
-        assert s.op({"op": "write_lut_file", "name": "fx.dctl", "content": "DEFINE_DCTL"})["path"] == "Serval/fx.dctl"
+        assert s.op({"op": "write_lut_file", "name": "fx.dctl", "content": "DEFINE_DCTL", "lutDir": s.path("other")})["path"] == "Serval/fx.dctl"
+        assert not os.path.exists(s.path("other"))
         bad_dctl = s.fails({"op": "write_lut_file", "name": "bad.dctl", "content": "nope"}, "INVALID_PARAMS")
         assert "syntax error" in bad_dctl["error"] and not os.path.exists(os.path.join(root, "Serval", "bad.dctl"))
 

@@ -1,0 +1,59 @@
+Serval — Fast CLI & Resident Daemon for DaVinci Resolve 21.2+
+
+USAGE:
+  serval [--pretty | -p] <command> [options]
+  serval --version
+
+COMMANDS:
+  status                                  Check Resolve connection, version, page, project, timeline
+  doctor [--no-probe]                     Diagnose Resolve paths, scripting prefs, daemon, and live connectivity
+  launch [--timeout SEC]                  Start Resolve if it is not running, then wait until the daemon connects (default 60 s)
+  inspect [--window SEC] [--max-clips N] [--all-clips] [--rich] [--edit] [--include-transcript]
+          [--tracks V1,A2] [--range A..B] [--media] [--markers] [--render] [--all] [--timeline NAME]
+                                          One-shot compact workspace snapshot (includes per-track metadata);
+                                          --edit adds source range, speed, fades, clip markers, flags and compound clip contents;
+                                          --include-transcript adds clip-mapped spoken words and speakers;
+                                          --range takes frames or timecodes and keeps overlapping clips
+  audit [--timeline NAME | --history [N]] Read-only conform health check, or tail local JSONL write audit log
+  do [--ops JSON | --file PATH | --stdin] [--dry-run] [--snapshot] [--continue-on-error]
+                                          Execute (or dry-run preview) a batch of Resolve 21.2 ops in one turn
+  frame --out PATH [--offset N | --tc TC] [--max-dim N] [--quality 1-100] [--roi x,y,w,h] [--target SEL] [--timeline NAME]
+        [--source timeline|item|clip|photo] [--clip NAME|ID]
+                                          Export frame via Resolve 21.2 native ExportFrame (any page)
+  thumbs --out PATH [--frames 0,24,48 | --count N [--start F|TC] [--end F|TC]] [--max-dim N] [--quality 1-100]
+         [--target SEL] [--source timeline|item|clip|photo] [--clip NAME|ID] [--timeline NAME]
+                                          Export labelled thumbnail sheet via native ExportThumbnails
+  grade [--target SEL] [--source item|timeline|photo] [--layer N] [--tc TC] [--track N] [--timeline NAME]
+                                          Read a node graph (tools, labels, LUTs, CDL) and color management
+  luts [--kind lut|dctl|all | --read PATH]
+                                          List LUT/DCTL files under Resolve's LUT folder, or read a DCTL source file
+  extras                                  List Extras packages (AI models) and their install status
+  diff --a TL1 [--b TL2] --frames 0,24,48 [--max-dim N] [--quality 1-100] [--out-dir DIR]
+                                          Compare two timelines frame-by-frame (PSNR of JPEGs scaled to --max-dim, default 640; restores active timeline)
+  fusion [--target SEL] [--comp NAME|N] [--timeline NAME]
+                                          Read Fusion comps (tools, non-default inputs, links, keyframes) on timeline items
+  jobs                                    Status of Resolve async jobs (scene cuts, subtitles, transcription,
+                                          quick export, smart reframe, slate analysis, clone, render queue)
+  exec [--code PY | --file PATH | --stdin] [--timeout SEC]
+                                          Run arbitrary Python in resident ResolvePython (zero cold start; timeout 0.5-300 s, default 30)
+  api [QUERY] [--class NAME] [--stub resolve|fusion|ui|all] [--limit N]
+                                          Local search over Resolve 21.2 API stubs
+  api --doc readme|dctl|fusion-ref [--section HEADING]
+                                          Heading outline of a Developer doc, or one section of it
+  api --changelog [--since VERSION]       Scripting API changelog sections, newest first
+  daemon <status|start|stop|restart|log>  Manage resident background daemon
+  daemon <stop|restart> --force           Kill the daemon if a running command keeps it from exiting
+
+ENV:
+  SERVAL_SOCKET       Unix socket path (default: /tmp/serval-<uid>.sock)
+  SERVAL_PID          Daemon PID file path (default: /tmp/serval-<uid>.pid, or <SERVAL_SOCKET>.pid if that is set)
+  SERVAL_LOG          Daemon log file path (default: /tmp/serval-<uid>.log)
+  SERVAL_PYTHON       Python interpreter for daemon (default: ResolvePython)
+  SERVAL_DAEMON       Override path to daemon/serval_daemon.py
+  SERVAL_API_DIR      Directory with DaVinciResolveScript.pyi, FusionTools.md and the --doc/--changelog files; replaces all default locations
+  SERVAL_RESOLVE_MCP  ResolveMCP binary that api reads the fusion and ui stubs from (default: the installed one)
+  SERVAL_LUT_DIR      Override Resolve's LUT folder used by luts and the LUT file ops
+  SERVAL_AUDIT_LOG    JSONL write audit log path (default: ~/.local/state/serval/audit.jsonl; 'off' to disable), read on every call
+  SERVAL_IDLE_TIMEOUT Seconds without a request after which the daemon exits (default: 600; 0 keeps it running)
+  SERVAL_LUA          Read many values at once with one Lua script inside Resolve (1) or call by call (0) (default: 1 where tested)
+  RESOLVE_SCRIPT_LIB  Override path to fusionscript.so

@@ -6,12 +6,15 @@ import sys
 import traceback
 from concurrent.futures import ProcessPoolExecutor
 
+import test_api
 import test_cli_surface
 import test_color
 import test_dry_run
 import test_fusion
+import test_idle
 import test_lifecycle
 import test_ops
+import test_reads
 import test_runtime
 import test_wire
 import test_workflows
@@ -38,10 +41,13 @@ def main():
             test_workflows,
             test_cli_surface,
             test_lifecycle,
+            test_idle,
             test_fusion,
             test_color,
             test_dry_run,
             test_ops,
+            test_api,
+            test_reads,
         )
         for name, f in vars(module).items()
         if name.startswith("test_") and (not wanted or any(arg in name for arg in wanted))

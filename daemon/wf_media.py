@@ -1,466 +1,281 @@
-from __future__ import annotations
-
 import math
-from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
+from collections import defaultdict
 
 from batch_preview import marker, may_appear
-from media_pool import MediaPoolIndex, append_infos, clip_frame_count, clip_prop, clip_props, compound_of, is_compound_clip, is_still_clip
-from resolve_core import (
-    ServalError,
-    Unmet,
-    as_current_timeline,
-    find_folder_by_path,
-    flag,
-    get_project,
-    get_timeline,
-    iter_tracks,
-    iter_values,
-    parse_fps,
-    require,
-    require_list,
-    require_object,
-    resolve_target_items,
-    safe,
-    timeline_fps,
-    track_label,
-)
+from bridge import NAMES, read
+from errors import ServalError, bad
+from item_ops import outcome
+from media_pool import append_infos, clip_frame_count, is_compound_clip, is_still_clip
+from resolve_core import Clock, as_current_timeline, find_folder_by_path, parse_fps, read_tracks, safe, track_label, values
+from step import read_entries
+
+_SPAN = {"start": "GetStart", "end": "GetEnd"}
 
 
-_UNKNOWN_LENGTH_FIX = "Set startFrame and endFrame on stills: Resolve picks their length otherwise, so the overlap cannot be ruled out."
+_PROPS = {"Type", "File Path", "Frames", "FPS", "Duration", "Resolution", "Video Codec", "Audio Ch"}
+_LENGTH_FIX = "Set startFrame and endFrame on stills: Resolve picks their length otherwise, so the overlap cannot be ruled out."
 
 
-def _chunk_size(spec: Dict[str, Any], default: int, most: int) -> int:
-    return default if spec.get("chunkSize") is None else max(1, min(require(spec, "chunkSize", int), most))
-
-
-def _estimate_append_duration_tl(entry: Dict[str, Any], props: Dict[str, Any], tl_fps: float) -> float:
-    """Timeline frames the clip will take, or infinity when only Resolve knows."""
-    start, end = entry.get("startFrame"), entry.get("endFrame")
-    if (start is None or end is None) and is_still_clip(props):
+def _length(info, props, fps):
+    start, end = info.get("startFrame"), info.get("endFrame")
+    if None in (start, end) and is_still_clip(props):
         return math.inf
-    clip_fps = parse_fps(props.get("FPS"), tl_fps)
-    if end is None:
-        end = clip_frame_count(props, clip_fps)
+    clip_fps = parse_fps(props.get("FPS"), fps)
+    end = clip_frame_count(props, clip_fps) if end is None else end
     if end is None:
         return math.inf
     # Clips sit on whole frames. Halves round up, so that a clip that may be a frame longer still counts as a collision.
-    return max(1.0, float(math.floor((float(end) - float(start or 0)) * (tl_fps / clip_fps) + 0.5)))
+    return max(1.0, float(math.floor((float(end) - float(start or 0)) * (fps / clip_fps) + 0.5)))
 
 
-def _known(frame: float) -> Optional[float]:
+def _tracks(info, props):
+    """The tracks that the clip will take: without a mediaType Resolve appends its picture and its sound."""
+    number, media_type = info.get("trackIndex", 1), info.get("mediaType")
+    if media_type is not None:
+        return [("audio" if media_type == 2 else "video", number)]
+    if "Resolution" in props and "Video Codec" in props:  # Type is localized.
+        only_audio = not props["Resolution"] and not props["Video Codec"]
+    else:
+        only_audio = str(props.get("Type") or "").strip().lower() == "audio"
+    if only_audio:
+        return [("audio", number)]
+    silent = is_still_clip(props) or str(props.get("Audio Ch")).strip() == "0"
+    return [("video", number)] if silent else [("video", number), ("audio", number)]
+
+
+def _known(frame):
     return frame if math.isfinite(frame) else None
 
 
-_Interval = Tuple[float, float, Optional[str]]  # start, end, and the need (see batch_preview) that an earlier op must meet to change them
+def _lay_out(s, clips):
+    """Finds the place of each (name, info, properties, tracks), and the clips it would overlap there.
 
+    Returns the infos to append with their tracks, the end of the timeline, and the report of a dry run."""
+    tl, chain = s.timeline, s["chainFromEnd"]
+    fps = Clock(tl, s.project).fps
+    used = {track for *_, on in clips for track in on}
+    rows = read_tracks(tl, _SPAN, only=used) if s["checkCollisions"] or s["skipExistingStarts"] else {}
+    # Per track (start, end, need), where an earlier op that provides `need` (see batch_preview) may free the place.
+    taken = defaultdict(list)
+    for track, found in rows.items():
+        taken[track] = [(float(row["start"]), float(row["end"]), "slot") for row in found if None not in row.values()]
+    starts = {(track, round(start)) for track, spans in taken.items() for start, _, _ in spans}
+    span = read(tl, {"start": "GetStartFrame", "end": "GetEndFrame"})
+    tail = last = float(max(span["start"] or 0, span["end"] or 0))
+    ends = {}
+    chosen, plan, skipped, collisions, needs = [], [], [], [], set()
+    for i, (name, info, props, on) in enumerate(clips):
+        record, label = info.get("recordFrame"), track_label(*on[0])
+        if record is not None:
+            start = float(record)
+        else:  # Unless told otherwise, Resolve puts it after everything else.
+            start = max(ends.get(track, tail) for track in on) if chain else last
+        frame = round(start) if math.isfinite(start) else None
+        if s["skipExistingStarts"] and (on[0], frame) in starts:
+            skipped.append({"index": i, "track": label, "recordFrame": start, "reason": "start_already_present"})
+            continue
 
-def _track_occupancy(tl: Any) -> Tuple[Dict[Tuple[str, int], List[_Interval]], Dict[Tuple[str, int], Set[int]]]:
-    occupied: Dict[Tuple[str, int], List[_Interval]] = {}
-    existing_starts: Dict[Tuple[str, int], Set[int]] = {}
-    for tt, ti, track_items in iter_tracks(tl, ("video", "audio")):
-        ivals = []
-        starts = set()
-        for it in track_items:
-            s = safe(it.GetStart)
-            e = safe(it.GetEnd)
-            if s is not None and e is not None:
-                ivals.append((float(s), float(e), "slot"))
-                starts.add(int(round(float(s))))
-        occupied[(tt, ti)] = ivals
-        existing_starts[(tt, ti)] = starts
-    return occupied, existing_starts
-
-
-def _is_audio_only(props: Dict[str, Any]) -> bool:
-    # Type is localized, so read it only when the language-independent properties are missing.
-    if "Resolution" in props and "Video Codec" in props:
-        return not props["Resolution"] and not props["Video Codec"]
-    return str(props.get("Type") or "").strip().lower() == "audio"
-
-
-def _append_tracks(media_type: Any, props: Dict[str, Any], ti: int) -> List[Tuple[str, int]]:
-    if media_type is not None:
-        return [("audio" if media_type == 2 else "video", ti)]
-    if _is_audio_only(props):
-        return [("audio", ti)]
-    if is_still_clip(props) or str(props.get("Audio Ch")).strip() == "0":
-        return [("video", ti)]
-    # Resolve appends both video and audio when mediaType is unset.
-    return [("video", ti), ("audio", ti)]
-
-
-def _appended_row(it: Any) -> Dict[str, Any]:
-    return {
-        "id": safe(it.GetUniqueId),
-        "name": safe(it.GetName),
-        "start": safe(it.GetStart),
-        "end": safe(it.GetEnd),
-        "duration": safe(it.GetDuration),
+        length = _length(info, props, fps)
+        end = start + length
+        last = max(last, end)
+        need = "range" if record is None else None
+        for track in on:
+            hit = [other for other in taken[track] if start < other[1] and end > other[0]]
+            if s["checkCollisions"] and hit:
+                needs |= {need or other[2] for other in hit}
+                collisions.append({
+                    "index": i,
+                    "mediaName": name,
+                    "track": track_label(*track),
+                    "recordFrame": start,
+                    "estimatedEnd": _known(end),
+                    "conflictsWith": [hit[0][0], _known(hit[0][1])],
+                    **({"fix": _LENGTH_FIX} if math.inf in (end, hit[0][1]) else {}),
+                })
+            taken[track].append((tail if frame is None else start, end, need))
+            ends[track] = end
+            if frame is not None:
+                starts.add((track, frame))
+        chosen.append((info, on))
+        plan.append({
+            "index": i,
+            "mediaName": name,
+            "track": label,
+            "recordFrame": _known(start) if chain else record,
+            "estimatedDuration": _known(round(length, 2)),
+            **{key: info.get(key) for key in ("startFrame", "endFrame", "mediaType")},
+        })
+    pending = bool(needs) and all(need and may_appear(need) for need in needs)
+    return chosen, tail, {
+        "dryRun": True,
+        "ok": pending or not collisions,
+        **(marker("slot") if pending else {}),
+        "wouldAppend": len(chosen),
+        "skippedCount": len(skipped),
+        "skipped": skipped,
+        "collisions": collisions,
+        "plan": plan[:100],
     }
 
 
-def _append(mp: Any, infos: List[Dict[str, Any]], requested: int, done: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    rows = [_appended_row(it) for it in iter_values(mp.AppendToTimeline(infos)) if it is not None]
-    if len(rows) < len(infos):
-        done = done + rows
+def batch_append(s):
+    found = append_infos(s.media_index, s["clips"])
+    size, tl, chain = max(1, min(s["chunkSize"], 250)), s.timeline, s["chainFromEnd"]
+    rows = read([row["clip"] for row, _ in found], {"props": ("GetClipProperty", _PROPS)})
+    clips = []
+    for (row, info), got in zip(found, rows):
+        props = got["props"] or {}
+        clips.append((row["name"], info, props, _tracks(info, props)))
+    chosen, tail, report = _lay_out(s, clips)
+    if s.dry:
+        return report | {"timeline": safe(tl.GetName)}
+    collisions = report["collisions"]
+    if collisions:
         raise ServalError(
-            f"AppendToTimeline placed {len(rows)} of {len(infos)} clip(s)",
-            code="WORKFLOW_ERROR",
-            fix="The clips in details.items are already on the timeline; leave them out when you retry.",
-            details={"requested": requested, "appended": len(done), "items": done[:100]},
-        )
-    return rows
-
-
-def _append_chained(mp: Any, resolved_infos: List[Tuple[Dict[str, Any], List[Tuple[str, int]]]], tl_end: float) -> List[Dict[str, Any]]:
-    rows: List[Dict[str, Any]] = []
-    live_cursors: Dict[Tuple[str, int], float] = {}
-    for info, tracks in resolved_infos:
-        cur_info = dict(info)
-        if cur_info.get("recordFrame") is None:
-            cur_info["recordFrame"] = max(live_cursors.get(key, tl_end) for key in tracks)
-        row = _append(mp, [cur_info], len(resolved_infos), rows)[0]
-        if row["end"] is not None:
-            live_cursors.update(dict.fromkeys(tracks, float(row["end"])))
-        rows.append(row)
-    return rows
-
-
-def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
-    proj = get_project(resolve)
-    mp = proj.GetMediaPool()
-    infos = append_infos(mp, require_list(spec, "clips", "batch_append"))
-    tl = get_timeline(resolve, spec.get("timeline"), proj=proj)
-    tl_fps = timeline_fps(tl, proj)
-
-    check_collisions = flag(spec, "checkCollisions", True)
-    chain_from_end = flag(spec, "chainFromEnd", False)
-    skip_existing_starts = flag(spec, "skipExistingStarts", False)
-    chunk_size = _chunk_size(spec, 200, 250)
-    occupied, existing_starts = _track_occupancy(tl)
-
-    tl_end_default = float(max(safe(tl.GetEndFrame, 0) or 0, safe(tl.GetStartFrame, 0) or 0))
-    plan_cursors: Dict[Tuple[str, int], float] = {}
-    plan_end = tl_end_default
-    needs: Set[Optional[str]] = set()
-
-    plan: List[Dict[str, Any]] = []
-    collisions: List[Dict[str, Any]] = []
-    skipped: List[Dict[str, Any]] = []
-    resolved_infos: List[Tuple[Dict[str, Any], List[Tuple[str, int]]]] = []
-
-    for idx, info in enumerate(infos):
-        mpi = info["mediaPoolItem"]
-        props = clip_props(mpi)
-        tracks = _append_tracks(info.get("mediaType"), props, info.get("trackIndex", 1))
-        track = track_label(*tracks[0])
-        rec = info.get("recordFrame")
-        need = "range" if rec is None else None
-        if rec is not None:
-            eff_rec = float(rec)
-        elif chain_from_end:
-            eff_rec = max(plan_cursors.get(key, tl_end_default) for key in tracks)
-        else:
-            eff_rec = plan_end  # Resolve puts it after everything else.
-        start = int(round(eff_rec)) if math.isfinite(eff_rec) else None
-
-        if skip_existing_starts and start in existing_starts.get(tracks[0], set()):
-            skipped.append({"index": idx, "track": track, "recordFrame": eff_rec, "reason": "start_already_present"})
-            continue
-
-        est_dur = _estimate_append_duration_tl(info, props, tl_fps)
-        rec_end = eff_rec + est_dur
-        for key in tracks:
-            conflicts = [iv for iv in occupied.get(key, []) if eff_rec < iv[1] and rec_end > iv[0]]
-            if check_collisions and conflicts:
-                collision = {
-                    "index": idx,
-                    "mediaName": safe(mpi.GetName),
-                    "track": track_label(*key),
-                    "recordFrame": eff_rec,
-                    "estimatedEnd": _known(rec_end),
-                    "conflictsWith": [conflicts[0][0], _known(conflicts[0][1])],
-                }
-                if math.inf in (rec_end, conflicts[0][1]):
-                    collision["fix"] = _UNKNOWN_LENGTH_FIX
-                collisions.append(collision)
-                needs.update(need or iv[2] for iv in conflicts)
-        for key in tracks:
-            occupied.setdefault(key, []).append((eff_rec if start is not None else tl_end_default, rec_end, need))
-            if start is not None:
-                existing_starts.setdefault(key, set()).add(start)
-            plan_cursors[key] = rec_end
-        plan_end = max(plan_end, rec_end)
-
-        resolved_infos.append((info, tracks))
-        plan.append({
-            "index": idx,
-            "mediaName": safe(mpi.GetName),
-            "track": track,
-            "recordFrame": _known(eff_rec) if chain_from_end else rec,
-            "estimatedDuration": _known(round(est_dur, 2)),
-            "startFrame": info.get("startFrame"),
-            "endFrame": info.get("endFrame"),
-            "mediaType": info.get("mediaType"),
-        })
-
-    if dry_run:
-        pending = bool(needs) and all(n and may_appear(n) for n in needs)
-        return {
-            "dryRun": True,
-            "ok": pending or not collisions,
-            **(marker("slot") if pending else {}),
-            "timeline": safe(tl.GetName),
-            "wouldAppend": len(plan),
-            "skippedCount": len(skipped),
-            "skipped": skipped,
-            "collisions": collisions,
-            "plan": plan[:100],
-        }
-
-    if check_collisions and collisions:
-        raise ServalError(
-            f"Aborted batch_append: {len(collisions)} target-track collision(s) detected "
-            f"(first: {collisions[0]}). Pass checkCollisions=false to override.",
-            code="TRACK_COLLISION",
-            fix=next((c["fix"] for c in collisions if "fix" in c), None),
+            f"Nothing was appended, because clips would overlap in {len(collisions)} place(s) (first: {collisions[0]}). "
+            "Pass checkCollisions=false to override.",
+            "TRACK_COLLISION",
+            next((hit["fix"] for hit in collisions if "fix" in hit), None),
             details={"collisions": collisions[:25]},
         )
 
-    with as_current_timeline(proj, tl):
-        if chain_from_end:
-            appended_report = _append_chained(mp, resolved_infos, tl_end_default)
-        else:
-            raw_infos = [info for info, _ in resolved_infos]
-            appended_report = []
-            for i in range(0, len(raw_infos), chunk_size):
-                appended_report += _append(mp, raw_infos[i : i + chunk_size], len(raw_infos), appended_report)
-
+    done, ends = [], {}
+    with as_current_timeline(s.project, tl):
+        for i in range(0, len(chosen), 1 if chain else size):
+            infos, on = [info for info, _ in chosen[i:i + size]], chosen[i][1]
+            if chain:
+                infos = [{"recordFrame": max(ends.get(track, tail) for track in on)} | infos[0]]
+            placed = [clip for clip in values(s.pool.AppendToTimeline(infos)) if clip is not None]
+            done += read(placed, NAMES | _SPAN | {"duration": "GetDuration"})
+            if len(placed) < len(infos):
+                raise ServalError(
+                    f"AppendToTimeline placed {len(placed)} of {len(infos)} clip(s)",
+                    "WORKFLOW_ERROR",
+                    "The clips in details.items are already on the timeline; leave them out when you retry.",
+                    details={"requested": len(chosen), "appended": len(done), "items": done[:100]},
+                )
+            if done[-1]["end"] is not None:
+                ends |= dict.fromkeys(on, float(done[-1]["end"]))
     return {
         "dryRun": False,
         "timeline": safe(tl.GetName),
-        "appended": len(appended_report),
-        "skippedCount": len(skipped),
-        "skipped": skipped,
-        "items": appended_report[:100],
+        "appended": len(done),
+        "skippedCount": report["skippedCount"],
+        "skipped": report["skipped"],
+        "items": done[:100],
     }
 
 
-class _FolderMove(NamedTuple):
-    target_path: str
-    create_folder: bool
-    folder_exists: bool
-    clips: List[Any]
-    wanted_ids: Set[str]
-    unverifiable: int
-
-
-def op_batch_move_clips(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
-    proj = get_project(resolve)
-    mp = proj.GetMediaPool()
-    moves = require_list(spec, "moves", "batch_move_clips")
-
-    chunk_size = _chunk_size(spec, 60, 60)
-    mp_index = MediaPoolIndex(mp)
-
-    validated: List[_FolderMove] = []
-    for idx, m in enumerate(moves):
-        require_object(m, f"Move entry #{idx}")
-        target_path = require(m, "targetFolder", non_empty_str=True)
-        create_folder = flag(m, "createFolder", True)
-        clip_objs = []
-        for cid in m.get("clipIds") or []:
-            clip_objs.append(mp_index.find(media_id=str(cid)))
-        for cname in m.get("clipNames") or []:
-            clip_objs.append(mp_index.find(media_name=str(cname)))
-        if not clip_objs:
-            raise ServalError(f"No clips specified for move to {target_path!r}", code="INVALID_PARAMS")
-
-        folder_exists = True
-        try:
-            find_folder_by_path(mp, target_path, create=False)
-        except ServalError as exc:
-            if exc.code != "FOLDER_NOT_FOUND":
-                raise
-            folder_exists = False
-            if not create_folder:
-                raise Unmet(
-                    f"Target MediaPool folder does not exist and createFolder=false: {target_path!r}",
-                    code="FOLDER_NOT_FOUND",
-                    kind="folder",
-                    fix="Set createFolder=true or create the target bin first.",
-                )
-
-        uids = [safe(c.GetUniqueId) for c in clip_objs]
-        validated.append(
-            _FolderMove(target_path, create_folder, folder_exists, clip_objs, {str(u) for u in uids if u}, sum(1 for u in uids if not u))
-        )
-
-    if dry_run:
-        return {
-            "dryRun": True,
-            "moves": [
-                {
-                    "targetFolder": mv.target_path,
-                    "folderExists": mv.folder_exists,
-                    "wouldCreate": (not mv.folder_exists) and mv.create_folder,
-                    "clipCount": len(mv.clips),
-                    "chunks": (len(mv.clips) + chunk_size - 1) // chunk_size,
-                }
-                for mv in validated
-            ],
-        }
+def batch_move_clips(s):
+    size, index = max(1, min(s["chunkSize"], 60)), s.media_index
+    moves = []
+    for move in read_entries(s, "moves", "targetFolder:text createFolder?bool=true"):
+        rows = [index.find(media_id=str(uid)) for uid in move.get("clipIds") or ()]
+        rows += [index.find(media_name=str(name)) for name in move.get("clipNames") or ()]
+        if not rows:
+            raise bad(f"No clips specified for move to {move['targetFolder']!r}")
+        moves.append((move, rows, _folder_exists(s.pool, move)))
+    if s.dry:
+        plan = [
+            {
+                "targetFolder": move["targetFolder"],
+                "folderExists": exists,
+                "wouldCreate": not exists,
+                "clipCount": len(rows),
+                "chunks": math.ceil(len(rows) / size),
+            }
+            for move, rows, exists in moves
+        ]
+        return {"dryRun": True, "moves": plan}
 
     report = []
-    for mv in validated:
-        target_folder = find_folder_by_path(mp, mv.target_path, create=mv.create_folder)
-        for i in range(0, len(mv.clips), chunk_size):
-            mp.MoveClips(mv.clips[i : i + chunk_size], target_folder)
-
-        # MoveClips can silently skip items.
-        landed_ids = {str(u) for c in iter_values(safe(target_folder.GetClipList)) if (u := safe(c.GetUniqueId))}
-        missing = sorted(mv.wanted_ids - landed_ids)
-        row: Dict[str, Any] = {
-            "targetFolder": mv.target_path,
-            "requested": len(mv.clips),
-            "verifiedLanded": len(mv.wanted_ids) - len(missing),
-            "missingIds": missing,
-            "verified": (len(missing) == 0) and (mv.unverifiable == 0),
-        }
-        if mv.unverifiable:
-            row["unverifiableCount"] = mv.unverifiable
-        report.append(row)
-
+    for move, rows, _ in moves:
+        folder = find_folder_by_path(s.pool, move["targetFolder"], create=move["createFolder"])
+        for i in range(0, len(rows), size):
+            s.pool.MoveClips([row["clip"] for row in rows[i:i + size]], folder)
+        # MoveClips can skip clips without a word.
+        there = {row["id"] for row in read(folder, {"clips": ("GetClipList", {"id": "GetUniqueId"})})["clips"] or ()}
+        wanted = {row["id"] for row in rows}
+        missing = sorted(wanted - there)
+        landed = {"requested": len(rows), "verifiedLanded": len(wanted) - len(missing), "missingIds": missing}
+        report.append({"targetFolder": move["targetFolder"], **landed, "verified": not missing})
     return {"dryRun": False, "ok": all(row["verified"] for row in report), "moves": report}
 
 
-def op_set_color_space_batch(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
-    proj = get_project(resolve)
-    mp = proj.GetMediaPool()
-    prop = str(spec.get("property", "Input Color Space"))
-    if prop not in ("Input Color Space", "IDT"):
-        raise ServalError("property must be 'Input Color Space' or 'IDT'", code="INVALID_PARAMS")
-
-    items = require_list(spec, "items", "set_color_space_batch")
-
-    mp_index = MediaPoolIndex(mp)
-
-    validated: List[Tuple[Any, str, Dict[str, Any]]] = []
-    for idx, entry in enumerate(items):
-        require_object(entry, f"Item #{idx}")
-        want = require(entry, "value", str)
-        mpi = mp_index.find_entry(entry)
-        before = clip_prop(mpi, prop)
-        row = {
-            "mediaId": safe(mpi.GetUniqueId),
-            "name": safe(mpi.GetName),
-            "property": prop,
-            "before": before,
-            "target": want,
-        }
-        validated.append((mpi, want, row))
-
-    if dry_run:
-        return {"dryRun": True, "property": prop, "wouldUpdate": len(validated), "plan": [row for _, _, row in validated]}
-
-    results = []
-    mismatches = 0
-    for mpi, want, row in validated:
-        ok = bool(mpi.SetClipProperty(prop, want))
-        after = clip_prop(mpi, prop)
-        verified = ok and (after == want)
-        if not verified:
-            mismatches += 1
-        results.append({**row, "ok": ok, "after": after, "verified": verified})
-
-    return {
-        "dryRun": False,
-        "ok": not mismatches,
-        "property": prop,
-        "updated": len(results) - mismatches,
-        "mismatches": mismatches,
-        "results": results,
-    }
+def _folder_exists(pool, move):
+    try:
+        return find_folder_by_path(pool, move["targetFolder"]) is not None
+    except ServalError as exc:
+        if exc.code != "FOLDER_NOT_FOUND":
+            raise
+        if not move["createFolder"]:
+            exc.fix = "Set createFolder=true or create the target bin first."
+            raise
+        return False
 
 
-def op_rename_bin(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
-    proj = get_project(resolve)
-    mp = proj.GetMediaPool()
-    folder_path = require(spec, "path", non_empty_str=True)
-    new_name = require(spec, "name", non_empty_str=True).strip()
-    if "/" in new_name or "\\" in new_name:
-        raise ServalError(
-            f"Folder name {new_name!r} must not contain path separators ('/' or '\\\\')",
-            code="INVALID_PARAMS",
-        )
-    parts = [p for p in folder_path.strip("/").split("/") if p]
-    if not parts or (len(parts) == 1 and parts[0].lower() == "master"):
-        raise ServalError("Cannot rename the root 'Master' MediaPool folder", code="INVALID_PARAMS")
+def set_color_space_batch(s):
+    name = str(s["property"])
+    if name not in ("Input Color Space", "IDT"):
+        raise bad("property must be 'Input Color Space' or 'IDT'")
+    rows = [s.media_index.find_entry(entry) for entry in read_entries(s, "items", "value:str")]
+    clips = [row["clip"] for row in rows]
 
-    folder = find_folder_by_path(mp, folder_path, create=False)
-    old_name = safe(folder.GetName)
-    base: Dict[str, Any] = {"dryRun": dry_run, "path": folder_path, "oldName": old_name, "newName": new_name}
-    if dry_run:
-        return base
-    ok = bool(folder.SetName(new_name))
+    def current():
+        return [(got["props"] or {}).get(name) for got in read(clips, {"props": ("GetClipProperty", {name})})]
+
+    plan = [
+        {"mediaId": row["id"], "name": row["name"], "property": name, "before": before, "target": entry["value"]}
+        for row, before, entry in zip(rows, current(), s["items"])
+    ]
+    if s.dry:
+        return {"dryRun": True, "property": name, "wouldUpdate": len(plan), "plan": plan}
+    done = [bool(clip.SetClipProperty(name, row["target"])) for clip, row in zip(clips, plan)]
+    results = [
+        row | {"ok": ok, "after": after, "verified": ok and after == row["target"]} for row, ok, after in zip(plan, done, current())
+    ]
+    updated = sum(row["verified"] for row in results)
+    counts = {"updated": updated, "mismatches": len(results) - updated}
+    return {"dryRun": False, "ok": updated == len(results), "property": name, **counts, "results": results}
+
+
+def rename_bin(s):
+    path, name = s["path"], s["name"].strip()
+    if "/" in name or "\\" in name or path.strip("/").lower() in ("", "master"):
+        raise bad(f"Cannot rename {path!r} to {name!r}: the root 'Master' keeps its name, and a name has no path separators")
+    folder = find_folder_by_path(s.pool, path)
+    out = {"dryRun": s.dry, "path": path, "oldName": safe(folder.GetName), "newName": name}
+    if s.dry:
+        return out
+    ok = bool(folder.SetName(name))
     after = safe(folder.GetName)
-    return {**base, "ok": ok, "after": after, "verified": ok and (after == new_name)}
+    return out | {"ok": ok, "after": after, "verified": ok and after == name}
 
 
-def op_decompose_compound(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
-    tl = get_timeline(resolve, spec.get("timeline"))
-    raw_items = resolve_target_items(tl, spec.get("target"))
-    decompose_linked = flag(spec, "decomposeLinked", False)
-
-    compounds: List[Tuple[Any, Any, Any]] = []
-    linked_uids: Set[Any] = set()
-    skipped_non_compounds: List[Dict[str, Any]] = []
-    for it in raw_items:
-        uid = safe(it.GetUniqueId)
-        name = safe(it.GetName)
-        if compound_of(it) is None:
-            mpi = safe(it.GetMediaPoolItem)
-            clip_type = clip_prop(mpi, "Type") if mpi is not None else None
-            if not is_compound_clip(clip_type):
-                skipped_non_compounds.append({
-                    "id": uid,
-                    "name": name,
-                    "type": clip_type or safe(it.GetType),
-                    "reason": "not_compound_clip",
-                })
-                continue
-        if uid in linked_uids:
-            continue
-        if decompose_linked:
-            linked_uids.update(u for lk in iter_values(safe(it.GetLinkedItems)) if (u := safe(lk.GetUniqueId)))
-        compounds.append((it, uid, name))
-
-    skipped_report: Dict[str, Any] = {}
-    if skipped_non_compounds:
-        skipped_report = {
-            "skippedNonCompounds": skipped_non_compounds,
-            "warnings": [f"skipped_{len(skipped_non_compounds)}_non_compound_items"],
-        }
-
-    if dry_run:
-        return {
-            "dryRun": True,
-            "timeline": safe(tl.GetName),
-            "decomposeLinked": decompose_linked,
-            "wouldDecompose": len(compounds),
-            "targets": [{"id": uid, "name": name} for _, uid, name in compounds],
-            **skipped_report,
-        }
-
-    results = [{"id": uid, "name": name, "ok": bool(it.DecomposeInPlace(decompose_linked))} for it, uid, name in compounds]
-    failed = [{"id": r["id"], "name": r["name"], "error": "DecomposeInPlace returned False"} for r in results if not r["ok"]]
-    return {
-        "dryRun": False,
-        "ok": not failed,
-        "timeline": safe(tl.GetName),
-        "decomposed": len(results) - len(failed),
-        "failedCount": len(failed),
-        "failed": failed,
-        "results": results,
-        **skipped_report,
-    }
+def decompose_compound(s):
+    tl, clips = s.timeline, s.targets
+    rows = read(clips, NAMES | {
+        "type": "GetType",
+        "compound": ("GetCompoundClip", {}),
+        "media": ("GetMediaPoolItem", {"props": ("GetClipProperty", {"Type"})}),
+        "linked": ("GetLinkedItems", {"id": "GetUniqueId"}),
+    })
+    compounds, others, linked = [], [], set()
+    for clip, row in zip(clips, rows):
+        names = {"id": row["id"], "name": row["name"]}
+        media_type = ((row["media"] or {}).get("props") or {}).get("Type")
+        if row["compound"] is None and not is_compound_clip(media_type):
+            others.append(names | {"type": media_type or row["type"], "reason": "not_compound_clip"})
+        elif row["id"] not in linked:
+            if s["decomposeLinked"]:
+                linked |= {other["id"] for other in row["linked"] or ()}
+            compounds.append((clip, names))
+    out = {"dryRun": s.dry, "timeline": safe(tl.GetName)}
+    if others:
+        out |= {"skippedNonCompounds": others, "warnings": [f"skipped_{len(others)}_non_compound_items"]}
+    if s.dry:
+        plan = {"wouldDecompose": len(compounds), "targets": [names for _, names in compounds]}
+        return out | {"decomposeLinked": s["decomposeLinked"], **plan}
+    results = [names | {"ok": bool(clip.DecomposeInPlace(s["decomposeLinked"]))} for clip, names in compounds]
+    failed = [names | {"error": "DecomposeInPlace returned False"} for (_, names), row in zip(compounds, results) if not row["ok"]]
+    return out | outcome(failed, decomposed=len(results) - len(failed), results=results) | {"failed": failed}

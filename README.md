@@ -6,7 +6,7 @@ Serval lets an AI agent, a shell script, or a person edit DaVinci Resolve Studio
 
 ```text
 agent or terminal
-    │   serval  (Rust, one 590 KB binary, no crate dependencies)
+    │   serval  (Rust, one 540 KB binary, no crate dependencies)
     ▼
 Unix socket  /tmp/serval-<uid>.sock      Windows: 127.0.0.1 TCP + 256-bit token
     │
@@ -23,7 +23,7 @@ DaVinci Resolve Studio 21.2+
 - **One call runs a batch of edits.** `serval do` takes a JSON list of operations and runs them in one round trip. It knows 95 operations, from trims, speed changes, fades, and transitions to CDL grades (including ASC `.cc`/`.ccc`/`.cdl` files), markers, edits inside compound clips, render jobs, take-based conform, Fusion comp edits, LUT/DCTL files, transcriptions, and Resolve's AI jobs. By default a batch stops on the first failing operation (including structured `ok: false` results); pass `--continue-on-error` to keep going.
 - **Every write can be previewed and backed up.** `--dry-run` reports what would change and writes nothing to Resolve. `--snapshot` duplicates the timeline first. Serval never calls `SaveProject()` on its own.
 - **The agent can see the result.** `serval frame` and `serval thumbs` export a frame or a labelled contact sheet with Resolve's native `ExportFrame` and `ExportThumbnails`, across timelines (including timecode bounds), timeline items, media pool clips, and photo albums, on any page. `serval diff` compares two timelines frame by frame with PSNR, on JPEGs scaled to `--max-dim` (640 by default).
-- **API lookup without Resolve.** `serval api` searches the local `DaVinciResolveScript.pyi`, `FusionTools.md`, and ResolveMCP's `fusion_api.pyi` and `ui_api.pyi` (`--stub resolve|fusion|ui|all`) in Rust, in about 6 ms. `serval api --doc` and `--changelog` read the local Developer README, the DCTL and Fusion tool references, and the scripting changelog.
+- **API lookup without Resolve.** `serval api` searches the local `DaVinciResolveScript.pyi`, `FusionTools.md`, and ResolveMCP's `fusion_api.pyi` and `ui_api.pyi` (`--stub resolve|fusion|ui|all`). It needs no running Resolve, and it does not start the daemon. `serval api --doc` and `--changelog` read the local Developer README, the DCTL and Fusion tool references, and the scripting changelog.
 - **Errors an agent can act on.** Errors come back as `{code, message, fix, retryable}`. An unknown operation name returns the closest matches. Every live `serval do` writes an entry to a local JSONL audit log that `serval audit --history` reads back.
 
 ## Why a CLI instead of an MCP server
@@ -32,7 +32,7 @@ An agent that drives Resolve through an MCP server usually loads one tool schema
 
 - The agent reads one `SKILL.md` (about 26 KB) and then calls a single binary. There are no tool schemas to load.
 - A typical edit takes two agent turns: `serval inspect` to read the state, then `serval do --dry-run` and `serval do --snapshot` to preview and apply the whole batch.
-- The daemon stays connected to Resolve. A call does not start a Python process or repeat the `scriptapp("Resolve")` handshake.
+- The daemon stays connected to Resolve. A command that needs Resolve does not start a Python process or repeat the `scriptapp("Resolve")` handshake.
 - The daemon handles Resolve's scripting quirks, so the agent does not have to rediscover them. The [guardrails](#guardrails-for-real-resolve-behavior) section lists them.
 
 Serval works with any agent that can run a shell command, such as Claude Code, Codex, Cursor, and Antigravity.
@@ -41,19 +41,19 @@ Serval works with any agent that can run a shell command, such as Claude Code, C
 
 ### macOS
 
-Apple M2 Ultra, macOS 27.3, DaVinci Resolve Studio 21.2.1.7, measured on 2026-12-11. The project is in a network project library and the current timeline has 30 tracks and 677 clips. End-to-end times include starting the `serval` process. Commands were run 20 times (cold start 10 times) and the table shows the median.
+Apple M2 Ultra, macOS 27.3, DaVinci Resolve Studio 21.2.1.7, measured with Serval 0.0.1 on 2026-12-11. The project is in a network project library and the current timeline has 30 tracks and 677 clips. End-to-end times include starting the `serval` process. Commands were run 20 times (cold start 10 times) and the table shows the median.
 
 ![Bar chart of end-to-end time per call on macOS](assets/bench/macos-latency.en.svg)
 
 | Command | End-to-end median | Notes |
 | :--- | ---: | :--- |
 | `serval daemon status` | 5.0 ms | Does not call Resolve. |
-| `serval api ExportFrame` | 6.2 ms | Rust search of local stub files. Does not use the daemon. |
+| `serval api ExportFrame` | 6.2 ms | A search in Rust at that time. Now a running daemon searches, or else a new Python process. |
 | `serval status` | 14.5 ms | |
 | `serval exec` (one-line script) | 13.5 ms | |
 | A new `ResolvePython` process that connects and reads the same status | 65.5 ms | What each call costs without the daemon. |
 
-Commands that read every clip spend their time in Resolve's API. Each API call takes about 0.2 ms, so these commands grow with the size of the timeline. Daemon-side medians on the same 677-clip timeline, 15 runs each:
+Commands that read every clip spend their time in Resolve's API, so they grow with the size of the timeline. In 0.0.1 every value was an API call of its own, at about 0.2 ms each. Daemon-side medians on the same 677-clip timeline, 15 runs each:
 
 ![Bar chart of daemon-side time for commands that read every clip on macOS](assets/bench/macos-full-timeline.en.svg)
 
@@ -62,6 +62,34 @@ Commands that read every clip spend their time in Resolve's API. Each API call t
 | `serval inspect` | 287 ms |
 | `serval audit` | 597 ms |
 | `serval inspect --all-clips --rich` | 1,788 ms |
+
+#### Fewer calls to Resolve
+
+Later versions than 0.0.3 read many values with one Lua script inside Resolve, and the operations of a batch share what was looked up. On Resolve 21.2.2.9 a value takes about 0.12 ms as a call of its own and about 0.025 ms inside a script, both at best. The table counts the calls for a mock timeline with 677 clips on 30 tracks, in a project with 21 timelines and 1,000 clips in the media pool:
+
+| Command | Calls before | Calls now |
+| :--- | ---: | ---: |
+| `serval status` | 11 | 1 script |
+| `serval inspect` | 1,492 | 1 and 3 scripts |
+| `serval audit` | 4,373 | 3 and 4 scripts |
+| `serval inspect --all-clips --rich --edit` | 14,077 | 1 and 8 scripts |
+| One operation on a clip by id | 747 | 8 |
+| 50 operations on clips by id | 36,860 | 155 |
+| 50 `append_clips` operations | 152,010 | 355 and 1 script |
+
+A script still reads every value, but an operation that names a clip by id no longer searches the timeline for it. Both versions were also run in turns on a real timeline of this size (Resolve 21.2.2.9 on macOS, a local project library, 200 clips in the media pool, 2 to 12 runs each). The Mac was very busy with other work, so only the ratios of the best times are given:
+
+| Command | Times faster |
+| :--- | ---: |
+| `serval inspect` | 4 |
+| `serval inspect --all-clips --rich` | 9 |
+| `serval audit` | 17 |
+| One operation on a clip by id | 157 |
+| 50 operations on clips by id | 137 |
+| 50 operations on clips by name | 52 |
+| 50 `append_clips` operations | 53 |
+
+On a small timeline the gain is small: with 11 clips `serval inspect` is about 2 times faster, and `serval status` hardly changes, because most of its time goes into starting the `serval` process.
 
 ### Windows 11
 
@@ -251,19 +279,23 @@ Manage the daemon:
 serval daemon status    # or: start, stop, restart, log
 ```
 
+The daemon exits by itself after 10 minutes without a request, and the next command starts a new one. What `serval exec` scripts kept in Python modules is gone then. Set `SERVAL_IDLE_TIMEOUT` to change the time.
+
 `stop` and `restart` do not interrupt a running command; they return `DAEMON_BUSY`, and the daemon exits when the command ends. Add `--force` to kill the daemon if the command has not ended after about 8 seconds, then check the timeline with `serval inspect`, because the command may be half done.
 
 ## Environment variables
 
 | Variable | Purpose |
 | :--- | :--- |
-| `SERVAL_PYTHON` | Python interpreter for the daemon. Defaults to Resolve's bundled `ResolvePython`. |
+| `SERVAL_PYTHON` | Python interpreter for the daemon, 3.9 or later. Defaults to Resolve's bundled `ResolvePython`. |
 | `SERVAL_DAEMON` | Path to `daemon/serval_daemon.py`. The file must exist. |
 | `SERVAL_API_DIR` | Directory that contains `DaVinciResolveScript.pyi`, `FusionTools.md`, and the files `api --doc` and `--changelog` read. It replaces every default location, including the installed ResolveMCP. |
 | `SERVAL_RESOLVE_MCP` | Path to the ResolveMCP binary that `serval api` reads `fusion_api.pyi` and `ui_api.pyi` from. Defaults to the one in the Resolve installation. |
 | `SERVAL_LUT_DIR` | Resolve's LUT folder for `serval luts` and LUT file operations. |
 | `SERVAL_SOCKET`, `SERVAL_PID`, `SERVAL_LOG` | Daemon socket (the endpoint file on Windows), PID file, and log file. With only `SERVAL_SOCKET` set, the PID file is `<SERVAL_SOCKET>.pid`. |
 | `SERVAL_AUDIT_LOG` | JSONL audit log path. Defaults to `~/.local/state/serval/audit.jsonl`, or `%LOCALAPPDATA%\serval\audit.jsonl` on Windows. Set it to `off` to turn the log off. Each call reads it, so a change needs no daemon restart. |
+| `SERVAL_IDLE_TIMEOUT` | Seconds without a request after which the daemon exits. Defaults to 600; `0` keeps it running. The daemon reads it when it starts. |
+| `SERVAL_LUA` | How the daemon reads many values at once: with one Lua script inside Resolve (`1`) or with a call for each value (`0`). By default it uses the script on macOS with Resolve 21.2.x, where this was tested. The daemon reads it when it connects to Resolve. |
 | `RESOLVE_SCRIPT_LIB` | Path to Resolve's `fusionscript.so` or `fusionscript.dll`. |
 
 Relative paths in flags, operations, and scripts resolve against the directory you run `serval` in.

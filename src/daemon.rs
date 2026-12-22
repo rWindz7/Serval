@@ -1,631 +1,392 @@
-use std::env;
-use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{ErrorKind, Write};
 #[cfg(unix)]
-use std::os::fd::AsRawFd;
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
-#[cfg(windows)]
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::unix::{fs::OpenOptionsExt, process::CommandExt};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread;
 use std::time::{Duration, Instant};
+use std::{path::Path, thread};
 
-use crate::config::env_nonempty;
-use crate::error::CliError;
-use crate::ipc::{self, connect_endpoint, ClientConn, BUSY_FIX};
-use crate::json::{self, Obj};
-use crate::output::Reply;
-
-#[cfg(unix)]
-const DEFAULT_RESOLVE_PYTHONS: &[&str] = &[
-    "/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Applications/ResolvePython",
-    "/opt/resolve/bin/ResolvePython",
-];
-
-#[cfg(unix)]
-const LOCK_EX: i32 = 2;
-#[cfg(unix)]
-const SIGTERM: i32 = 15;
-#[cfg(unix)]
-const SIGKILL: i32 = 9;
-#[cfg(unix)]
-const EPERM: i32 = 1;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-#[cfg(windows)]
-const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-#[cfg(windows)]
-const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
-#[cfg(windows)]
-const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
-#[cfg(windows)]
-const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
-#[cfg(windows)]
-const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
-#[cfg(windows)]
-const ERROR_SHARING_VIOLATION: i32 = 32;
+use crate::ipc::{self, Connection};
+use crate::json::find;
+use crate::output::{ensure, CliError, Output};
+use crate::paths;
 
 /// How long a daemon that should accept a connection, or exit, may take to do it.
 const GRACE: Duration = Duration::from_secs(3);
-
-#[cfg(windows)]
-extern "system" {
-    fn GetStdHandle(n_std_handle: u32) -> isize;
-    fn SetHandleInformation(h_object: isize, dw_mask: u32, dw_flags: u32) -> i32;
-}
-
-#[cfg(windows)]
-fn disable_std_handle_inheritance() {
-    for h_id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-        let h = unsafe { GetStdHandle(h_id) };
-        if h != 0 && h != -1 {
-            unsafe {
-                SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-fn strip_win_verbatim(p: PathBuf) -> PathBuf {
-    let s = p.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\") {
-        if !rest.starts_with("UNC\\") {
-            return PathBuf::from(rest);
-        }
-    }
-    p
-}
-
-#[cfg(target_os = "macos")]
-const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-const O_NOFOLLOW: i32 = 0x8000;
-#[cfg(all(
-    target_os = "linux",
-    not(any(target_arch = "aarch64", target_arch = "arm"))
-))]
-const O_NOFOLLOW: i32 = 0x20000;
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
-const O_NOFOLLOW: i32 = 0;
-
 #[cfg(unix)]
-extern "C" {
-    fn flock(fd: i32, operation: i32) -> i32;
-    fn kill(pid: i32, sig: i32) -> i32;
-}
+const O_NOFOLLOW: i32 = match (
+    cfg!(target_os = "macos"),
+    cfg!(any(target_arch = "aarch64", target_arch = "arm")),
+) {
+    (true, _) => 0x100,
+    (_, true) => 0x8000,
+    _ => 0x20000,
+};
 
-#[cfg(unix)]
-const SOCKET_EXT: &str = "sock";
 #[cfg(windows)]
-const SOCKET_EXT: &str = "endpoint";
+unsafe extern "system" {
+    safe fn GetStdHandle(id: u32) -> isize;
+    safe fn SetHandleInformation(handle: isize, mask: u32, flags: u32) -> i32;
+}
 
-fn default_state_path(ext: &str) -> PathBuf {
+/// /tmp is shared, so a link that someone else put there is not followed.
+fn open_private(path: &Path) -> Result<File, CliError> {
+    let _ = path.parent().map(fs::create_dir_all);
+    let mut options = OpenOptions::new();
+    options.read(true).create(true).append(true); // Windows locks no file that is open for appending only.
     #[cfg(unix)]
-    {
-        PathBuf::from(format!("/tmp/serval-{}.{ext}", ipc::uid()))
-    }
-    #[cfg(windows)]
-    {
-        env_nonempty("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(env::temp_dir)
-            .join("serval")
-            .join(format!("serval.{ext}"))
-    }
-}
-
-fn state_path(var: &str, ext: &str) -> PathBuf {
-    env_nonempty(var).map_or_else(|| default_state_path(ext), PathBuf::from)
-}
-
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut os = OsString::from(path.as_os_str());
-    os.push(suffix);
-    PathBuf::from(os)
-}
-
-pub fn socket_path() -> PathBuf {
-    state_path("SERVAL_SOCKET", SOCKET_EXT)
-}
-
-/// A daemon on its own socket gets its own PID file, never the default daemon's.
-fn pid_path_from(pid_file: Option<String>, sock: Option<String>) -> PathBuf {
-    match (pid_file, sock) {
-        (Some(path), _) => PathBuf::from(path),
-        (None, Some(sock)) => with_suffix(Path::new(&sock), ".pid"),
-        (None, None) => default_state_path("pid"),
-    }
-}
-
-fn pid_path() -> PathBuf {
-    pid_path_from(env_nonempty("SERVAL_PID"), env_nonempty("SERVAL_SOCKET"))
-}
-
-pub fn log_path() -> PathBuf {
-    state_path("SERVAL_LOG", "log")
-}
-
-fn create_parent_dir(path: &Path) {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let _ = fs::create_dir_all(parent);
-    }
-}
-
-pub fn find_daemon_script() -> Result<PathBuf, String> {
-    if let Some(p) = env_nonempty("SERVAL_DAEMON").map(PathBuf::from) {
-        return if p.is_file() {
-            Ok(p)
-        } else {
-            Err(format!("SERVAL_DAEMON is not a file: {}", p.display()))
-        };
-    }
-    if let Ok(exe) = env::current_exe() {
-        let resolved = fs::canonicalize(&exe).unwrap_or(exe);
-        #[cfg(windows)]
-        let resolved = strip_win_verbatim(resolved);
-        for dir in resolved.ancestors().skip(1).take(6) {
-            let candidate = dir.join("daemon").join("serval_daemon.py");
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-    #[cfg(debug_assertions)]
-    {
-        let compiled_fallback = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("daemon")
-            .join("serval_daemon.py");
-        if compiled_fallback.is_file() {
-            return Ok(compiled_fallback);
-        }
-    }
-    Err("Cannot locate daemon/serval_daemon.py (set SERVAL_DAEMON)".into())
-}
-
-pub fn find_python() -> String {
-    if let Some(p) = env_nonempty("SERVAL_PYTHON") {
-        return p;
-    }
-    #[cfg(windows)]
-    {
-        [
-            crate::config::win_resolve_dir()
-                .join("ResolvePython")
-                .join("ResolvePython.exe"),
-            PathBuf::from(
-                r"C:\Program Files\Blackmagic Design\DaVinci Resolve\ResolvePython\ResolvePython.exe",
-            ),
-        ]
-        .into_iter()
-        .find(|p| p.exists())
-        .map_or_else(|| "python".to_string(), |p| p.display().to_string())
-    }
-    #[cfg(unix)]
-    {
-        DEFAULT_RESOLVE_PYTHONS
-            .iter()
-            .copied()
-            .find(|p| Path::new(p).exists())
-            .unwrap_or("python3")
-            .to_string()
-    }
+    options.mode(0o600).custom_flags(O_NOFOLLOW);
+    options
+        .open(path)
+        .map_err(|e| spawn_failed(format!("Cannot open {}: {e}", path.display())))
 }
 
 /// The OS releases the lock when this process ends, however it ends.
-struct FlockGuard {
-    _file: File,
+fn lock(sock: &Path) -> Result<File, CliError> {
+    let file = open_private(Path::new(&format!("{}.lock", sock.display())))?;
+    file.lock()
+        .map_err(|e| spawn_failed(format!("Cannot lock {}.lock: {e}", sock.display())))?;
+    Ok(file)
 }
 
-impl FlockGuard {
-    #[cfg(unix)]
-    fn acquire(sock: &Path) -> Result<Self, String> {
-        let lock_path = with_suffix(sock, ".lock");
-        create_parent_dir(&lock_path);
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(O_NOFOLLOW)
-            .open(&lock_path)
-            .map_err(|e| format!("Failed to open lockfile {}: {e}", lock_path.display()))?;
-        let fd = file.as_raw_fd();
-        loop {
-            let rc = unsafe { flock(fd, LOCK_EX) };
-            if rc == 0 {
-                return Ok(Self { _file: file });
-            }
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(format!("Failed to lock {}: {err}", lock_path.display()));
+pub fn poll<T>(
+    deadline: Instant,
+    pause_ms: u64,
+    mut attempt: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    loop {
+        if let Some(answer) = attempt() {
+            return Some(answer);
         }
-    }
-
-    #[cfg(windows)]
-    fn acquire(sock: &Path) -> Result<Self, String> {
-        let lock_path = with_suffix(sock, ".lock");
-        create_parent_dir(&lock_path);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let opened = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .share_mode(0)
-                .open(&lock_path);
-            match opened {
-                Ok(file) => return Ok(Self { _file: file }),
-                Err(e)
-                    if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
-                        && Instant::now() < deadline =>
-                {
-                    thread::sleep(Duration::from_millis(20));
-                }
-                Err(e) => return Err(format!("Failed to lock {}: {e}", lock_path.display())),
-            }
+        thread::sleep(left(deadline).min(Duration::from_millis(pause_ms)));
+        if left(deadline).is_zero() {
+            return None;
         }
     }
 }
 
-fn read_pid_file(path: &Path) -> Option<i32> {
-    let text = fs::read_to_string(path).ok()?;
-    text.trim().parse::<i32>().ok().filter(|pid| *pid > 1)
+pub fn left(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
 }
 
+pub fn output_of(tool: &str, args: &[&str]) -> Option<String> {
+    let output = Command::new(tool)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(unix)]
 fn process_alive(pid: i32) -> bool {
-    if pid <= 1 {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        let rc = unsafe { kill(pid, 0) };
-        if rc == 0 {
-            return true;
-        }
-        io::Error::last_os_error().raw_os_error() == Some(EPERM)
-    }
-    #[cfg(windows)]
-    {
-        Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .map(|o| {
-                o.status.success()
-                    && String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\""))
-            })
-            .unwrap_or(false)
-    }
+    ipc::kill(pid, 0) == 0 || std::io::Error::last_os_error().kind() == ErrorKind::PermissionDenied
 }
 
-fn kill_process(pid: i32) {
+#[cfg(windows)]
+fn process_alive(pid: i32) -> bool {
+    let listed = output_of(
+        "tasklist",
+        &["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"],
+    );
+    listed.is_some_and(|out| out.contains(&format!("\"{pid}\"")))
+}
+
+/// Another program may have got the PID of a daemon that is gone, so this looks at what is running.
+fn is_daemon_process(pid: i32, sock: &Path) -> bool {
     #[cfg(unix)]
-    unsafe {
-        kill(pid, SIGKILL);
+    let command = output_of("ps", &["-ww", "-p", &pid.to_string(), "-o", "args="]);
+    #[cfg(windows)]
+    let query = format!(
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; (Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\").CommandLine"
+    );
+    #[cfg(windows)]
+    let command = output_of("powershell", &["-NoProfile", "-Command", &query]);
+    let script = paths::env_path("SERVAL_DAEMON")
+        .and_then(|path| Some(path.file_name()?.to_string_lossy().into_owned()));
+    command.is_some_and(|command| is_daemon_command(&command, script.as_deref(), sock))
+}
+
+fn is_daemon_command(command: &str, script: Option<&str>, sock: &Path) -> bool {
+    let socket = command
+        .split_once("--socket ")
+        .map(|(_, socket)| socket.trim_start_matches('"'));
+    let rest = socket.and_then(|socket| socket.strip_prefix(&*sock.to_string_lossy()));
+    let is_ours = rest.is_some_and(|rest| {
+        rest.is_empty() || rest.starts_with(|c: char| c == '"' || c.is_whitespace())
+    });
+    is_ours
+        && (command.contains("serval_daemon.py")
+            || script.is_some_and(|script| command.contains(script)))
+}
+
+fn parse_pid(text: &str) -> Option<i32> {
+    text.trim().parse().ok().filter(|pid| *pid > 1)
+}
+
+fn live_daemon_pid(sock: &Path) -> Option<i32> {
+    let filed = parse_pid(&fs::read_to_string(paths::pid_path()).ok()?);
+    filed.filter(|pid| process_alive(*pid) && is_daemon_process(*pid, sock))
+}
+
+/// Keeps a process that outlives this one clear of our process group and output pipes. A caller such as Python, Node or an agent
+/// shell would otherwise wait for it to close them.
+pub fn detach(cmd: &mut Command) {
+    #[cfg(unix)]
+    cmd.process_group(0);
+    // Clears HANDLE_FLAG_INHERIT of stdin, stdout and stderr. This fails for a handle that is missing, which then needs nothing done.
+    #[cfg(windows)]
+    for id in [-10_i32, -11, -12] {
+        SetHandleInformation(GetStdHandle(id as u32), 1, 0);
     }
     #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
+    cmd.creation_flags(0x0800_0200); // CREATE_NO_WINDOW and CREATE_NEW_PROCESS_GROUP
 }
 
 fn spawn_failed(message: String) -> CliError {
-    CliError::new("DAEMON_SPAWN_FAILED", message, false, None)
+    CliError::new("DAEMON_SPAWN_FAILED", message)
 }
 
-/// Keeps a process that outlives this one clear of our process group and output pipes. A caller
-/// such as Python, Node or an agent shell would otherwise wait for it to close them.
-pub fn detach(cmd: &mut Command) {
-    #[cfg(unix)]
-    {
-        cmd.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        disable_std_handle_inheritance();
-        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
-    }
+fn late(what: &str) -> CliError {
+    CliError::new(
+        "DAEMON_BUSY",
+        format!("The running Serval daemon is busy and did not {what} in time"),
+    )
 }
 
-fn spawn_daemon(sock: &Path, pid: &Path, log: &Path) -> Result<ClientConn, CliError> {
-    let script = find_daemon_script().map_err(spawn_failed)?;
-    let python = find_python();
-    create_parent_dir(log);
-    let mut log_opts = OpenOptions::new();
-    log_opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        log_opts.mode(0o600).custom_flags(O_NOFOLLOW);
+fn spawn_daemon(sock: &Path) -> Result<Connection, CliError> {
+    let _lock = lock(sock)?;
+    if let Some(conn) = connect_if_running(sock)? {
+        return Ok(conn);
     }
-    let log_file = log_opts
-        .open(log)
-        .map_err(|e| spawn_failed(format!("Failed to open log {}: {e}", log.display())))?;
-    let log_err = log_file
-        .try_clone()
-        .map_err(|e| spawn_failed(format!("Failed to clone log fd: {e}")))?;
-
+    let script = paths::daemon_script().map_err(spawn_failed)?;
+    let (python, log) = (paths::python(), paths::state_path("SERVAL_LOG", "log"));
     let mut cmd = Command::new(&python);
     cmd.arg("-u")
-        .arg(&script)
+        .arg(script)
         .arg("--socket")
         .arg(sock)
         .arg("--pid-file")
-        .arg(pid)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log_file))
-        .stderr(Stdio::from(log_err));
+        .arg(paths::pid_path());
+    cmd.envs(paths::fusionscript().map(|lib| ("RESOLVE_SCRIPT_LIB", lib)));
+    cmd.stdin(Stdio::null())
+        .stdout(open_private(&log)?)
+        .stderr(open_private(&log)?);
     detach(&mut cmd);
-
     let mut child = cmd
         .spawn()
         .map_err(|e| spawn_failed(format!("Failed to spawn daemon with '{python}': {e}")))?;
 
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while Instant::now() < deadline {
-        if let Ok(conn) = connect_endpoint(sock) {
-            return Ok(conn);
+    let (place, log) = (sock.display(), log.display());
+    let ready = poll(Instant::now() + Duration::from_secs(8), 2, || {
+        match (ipc::connect(sock), child.try_wait()) {
+            (Ok(conn), _) => Some(Ok(conn)),
+            (_, Ok(Some(status))) => Some(Err(spawn_failed(format!(
+                "Serval daemon ended ({status}), see {log}"
+            )))),
+            _ => None,
         }
-        if let Ok(Some(status)) = child.try_wait() {
-            return Err(spawn_failed(format!(
-                "Serval daemon exited prematurely ({status}) before binding {} (see {})",
-                sock.display(),
-                log.display()
-            )));
+    });
+    ready.unwrap_or_else(|| {
+        let _ = child.kill();
+        let _ = child.wait();
+        let not_ready = || {
+            CliError::new(
+                "DAEMON_NOT_RUNNING",
+                format!("Serval daemon not ready at {place} within 8s (see {log})"),
+            )
+        };
+        Err(live_daemon_pid(sock).map_or_else(not_ready, |_| late("make way for a new one")))
+    })
+}
+
+/// A live daemon also refuses connections while its queue is full or while it shuts down.
+fn connect_if_running(sock: &Path) -> Result<Option<Connection>, CliError> {
+    let answer = poll(Instant::now() + GRACE, 25, || match ipc::connect(sock) {
+        Ok(conn) => Some(Ok(Some(conn))),
+        Err(e) if e.kind() == ErrorKind::NotFound => Some(Ok(None)),
+        // InvalidData is a damaged endpoint file on Windows.
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::ConnectionRefused | ErrorKind::InvalidData
+            ) =>
+        {
+            live_daemon_pid(sock).is_none().then_some(Ok(None))
         }
-        thread::sleep(Duration::from_millis(15));
-    }
-
-    let _ = child.kill();
-    let _ = child.wait();
-    if let Some(running) = live_daemon_pid(sock) {
-        return Err(daemon_busy(running, "make way for a new one"));
-    }
-    Err(CliError::new(
-        "DAEMON_NOT_RUNNING",
-        format!(
-            "Serval daemon did not become ready at {} within 8s (see {})",
-            sock.display(),
-            log.display()
-        ),
-        true,
-        None,
-    ))
+        Err(e) => Some(Err(CliError::new(
+            "DAEMON_CONNECTION_FAILED",
+            format!("Failed to connect to {}: {e}", sock.display()),
+        ))),
+    });
+    answer.unwrap_or_else(|| Err(late("accept the connection")))
 }
 
-pub fn rpc(cmd: &str, args_json: &str, timeout_secs: u64) -> Result<Reply, CliError> {
-    ipc::call(connect_or_spawn()?, cmd, args_json, timeout_secs)
-}
-
-pub fn rpc_no_spawn(cmd: &str, args_json: &str, timeout_secs: u64) -> Result<Reply, CliError> {
-    let sock = socket_path();
-    let conn = connect_if_running(&sock)?.ok_or_else(|| {
-        CliError::new(
-            "DAEMON_NOT_RUNNING",
-            format!("Serval daemon is not running at {}", sock.display()),
-            true,
-            None,
-        )
-    })?;
-    ipc::call(conn, cmd, args_json, timeout_secs)
-}
-
-fn daemon_busy(pid: i32, what: &str) -> CliError {
-    CliError::new(
-        "DAEMON_BUSY",
-        format!("Serval daemon (pid {pid}) is busy and did not {what} in time"),
-        true,
-        Some(BUSY_FIX),
-    )
-}
-
-/// `None` means that no daemon serves `sock`. A live daemon also refuses connections while its
-/// queue is full or while it shuts down.
-fn connect_if_running(sock: &Path) -> Result<Option<ClientConn>, CliError> {
-    let deadline = Instant::now() + GRACE;
-    loop {
-        match connect_endpoint(sock).map_err(|e| (e.kind(), e)) {
-            Ok(conn) => return Ok(Some(conn)),
-            Err((io::ErrorKind::NotFound, _)) => return Ok(None),
-            // On Windows the endpoint file is empty for a moment while the daemon starts.
-            Err((io::ErrorKind::ConnectionRefused | io::ErrorKind::InvalidData, _)) => {}
-            Err((_, e)) => {
+pub fn rpc(cmd: &str, args: &str, timeout_secs: u64, may_start: bool) -> Result<Output, CliError> {
+    let sock = paths::socket_path();
+    let ask_once = || {
+        let conn = match connect_if_running(&sock)? {
+            Some(conn) => conn,
+            None if may_start => spawn_daemon(&sock)?,
+            None => {
                 return Err(CliError::new(
-                    "DAEMON_CONNECTION_FAILED",
-                    e.to_string(),
-                    false,
-                    None,
+                    "DAEMON_NOT_RUNNING",
+                    format!("Serval daemon is not running at {}", sock.display()),
                 ))
             }
-        }
-        let Some(pid) = live_daemon_pid(sock) else {
-            return Ok(None);
         };
-        if Instant::now() >= deadline {
-            return Err(daemon_busy(pid, "accept the connection"));
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-}
-
-fn connect_or_spawn() -> Result<ClientConn, CliError> {
-    let sock = socket_path();
-    if let Some(conn) = connect_if_running(&sock)? {
-        return Ok(conn);
-    }
-    let _guard = FlockGuard::acquire(&sock).map_err(spawn_failed)?;
-    if let Some(conn) = connect_if_running(&sock)? {
-        return Ok(conn);
-    }
-    spawn_daemon(&sock, &pid_path(), &log_path())
-}
-
-fn is_daemon_cmdline(cmdline: &str, custom_script_name: &str, sock: &Path) -> bool {
-    let has_script = cmdline.contains("serval_daemon.py")
-        || (!custom_script_name.is_empty() && cmdline.contains(custom_script_name));
-    let serves_sock = cmdline.split_once("--socket ").is_some_and(|(_, rest)| {
-        rest.trim_start_matches('"')
-            .strip_prefix(&*sock.to_string_lossy())
-            .is_some_and(|tail| !tail.starts_with(|c: char| c != '"' && !c.is_whitespace()))
-    });
-    has_script && serves_sock
-}
-
-fn is_daemon_process(pid: i32, sock: &Path) -> bool {
-    if !process_alive(pid) {
-        return false;
-    }
-    #[cfg(unix)]
-    let output = Command::new("ps")
-        .args(["-ww", "-p", &pid.to_string(), "-o", "args="])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-    #[cfg(windows)]
-    let output = Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-Command",
-            &format!(
-                "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
-                 (Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\").CommandLine"
-            ),
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-    let Ok(output) = output else {
-        return false;
+        ipc::call(conn, cmd, args, Duration::from_secs(timeout_secs))
     };
-    if !output.status.success() {
-        return false;
+    let reply = ask_once()?;
+    // A daemon that was exiting, such as an idle one, did not run the request. The next one starts when it has gone.
+    let is_stopping = !reply.ok && error_code(&reply) == Some("\"DAEMON_STOPPING\"");
+    if is_stopping && may_start {
+        ask_once()
+    } else {
+        Ok(reply)
     }
-    let cmdline = String::from_utf8_lossy(&output.stdout);
-    let custom_name = env_nonempty("SERVAL_DAEMON")
-        .and_then(|p| {
-            Path::new(&p)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-        })
-        .unwrap_or_default();
-    is_daemon_cmdline(&cmdline, &custom_name, sock)
 }
 
-fn live_daemon_pid(sock: &Path) -> Option<i32> {
-    read_pid_file(&pid_path()).filter(|pid| is_daemon_process(*pid, sock))
+pub fn error_code(reply: &Output) -> Option<&str> {
+    find(&reply.body, &["errorDetail", "code"])
 }
 
-fn pid_field(obj: &json::Json) -> Option<i32> {
-    obj.get("pid")?.raw()?.parse().ok().filter(|pid| *pid > 1)
-}
-
-/// A crashed daemon leaves its endpoint file behind, and another program can get the same port.
-#[cfg(windows)]
-fn remove_stale_endpoint(sock: &Path) {
-    let Ok(_guard) = FlockGuard::acquire(sock) else {
-        return;
-    };
-    let owner = fs::read_to_string(sock)
-        .ok()
-        .and_then(|text| pid_field(&json::parse(&text).ok()?));
-    if !owner.is_some_and(|pid| is_daemon_process(pid, sock)) {
-        let _ = fs::remove_file(sock);
+pub fn ask(cmd: &str, args: &str) -> Result<Output, CliError> {
+    // Any other reply than a result or a refusal, as from an older daemon or one that is stopping, is worth asking elsewhere.
+    let settled = |reply: &Output| reply.ok || error_code(reply) == Some("\"CLI_ERROR\"");
+    let conn = ipc::connect(&paths::socket_path()).ok();
+    let quick = conn.and_then(|conn| ipc::call(conn, cmd, args, Duration::from_millis(150)).ok());
+    if let Some(reply) = quick.filter(settled) {
+        return Ok(reply);
     }
+    let (python, script) = (
+        paths::python(),
+        paths::daemon_script().map_err(spawn_failed)?,
+    );
+    let mut once = Command::new(&python);
+    once.arg(&script)
+        .arg("--once")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let mut child = once
+        .spawn()
+        .map_err(|e| spawn_failed(format!("Failed to run '{python}': {e}")))?;
+    let _ = child
+        .stdin
+        .take()
+        .map(|mut stdin| stdin.write_all(ipc::request_line(cmd, args, None).as_bytes()));
+    let reply = child
+        .stdout
+        .take()
+        .and_then(|stdout| ipc::read_reply(stdout).ok())
+        .filter(settled);
+    reply.ok_or_else(|| {
+        spawn_failed(format!(
+            "'{python}' {} --once gave no usable answer to `{cmd}`",
+            script.display()
+        ))
+    })
 }
 
 fn exited(pid: i32, sock: &Path) -> bool {
-    let deadline = Instant::now() + GRACE;
-    while Instant::now() < deadline {
-        if !process_alive(pid) {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(15));
-    }
-    !is_daemon_process(pid, sock)
+    poll(Instant::now() + GRACE, 5, || {
+        (!process_alive(pid)).then_some(())
+    })
+    .is_some()
+        || !is_daemon_process(pid, sock)
 }
 
-fn pid_of_reply(reply: &Reply) -> Option<i32> {
-    pid_field(json::parse(&reply.body).ok()?.get("data")?)
-}
-
-/// Without `force`, a daemon that is running a command is left to finish it. Also returns the
-/// signal it took to end a daemon that did not answer the shutdown request.
-fn stop(force: bool) -> Result<(Reply, Option<&'static str>), CliError> {
-    let sock = socket_path();
-    let pid_from_file = read_pid_file(&pid_path());
-    let asked = rpc_no_spawn("shutdown", "{}", 5);
-    let agreed = asked.as_ref().is_ok_and(|reply| reply.ok);
-    let pid = if agreed {
-        asked.as_ref().ok().and_then(pid_of_reply).or(pid_from_file)
-    } else {
-        pid_from_file.filter(|pid| is_daemon_process(*pid, &sock))
-    };
-    let Some(pid) = pid else {
+fn stop(force: bool) -> Result<Output, CliError> {
+    let sock = paths::socket_path();
+    let asked = rpc("shutdown", "{}", 5, false);
+    let agreed = asked
+        .as_ref()
+        .ok()
+        .and_then(|reply| parse_pid(find(&reply.body, &["data", "pid"])?));
+    let Some(pid) = agreed.or_else(|| live_daemon_pid(&sock)) else {
+        // A crashed daemon leaves its endpoint file behind, and another program can get the same port.
         #[cfg(windows)]
-        remove_stale_endpoint(&sock);
-        return asked.map(|reply| (reply, None));
+        if let (Ok(_lock), None) = (lock(&sock), live_daemon_pid(&sock)) {
+            let _ = fs::remove_file(&sock);
+        }
+        return asked;
     };
-
-    let mut signal = None;
+    let mut escalated = "";
     #[cfg(unix)]
-    if !agreed {
-        unsafe { kill(pid, SIGTERM) };
-        signal = Some("SIGTERM");
+    if agreed.is_none() {
+        ipc::kill(pid, 15);
+        escalated = "\"escalated\":\"SIGTERM\",";
     }
     if !exited(pid, &sock) {
-        if !force {
-            return Err(daemon_busy(pid, "exit"));
-        }
-        kill_process(pid);
-        signal = Some("SIGKILL");
-        if !exited(pid, &sock) {
-            return Err(daemon_busy(pid, "exit after SIGKILL"));
-        }
+        ensure(force, late("exit"))?;
+        #[cfg(unix)]
+        ipc::kill(pid, 9);
+        #[cfg(windows)]
+        output_of("taskkill", &["/PID", &pid.to_string(), "/T", "/F"]);
+        escalated = "\"escalated\":\"SIGKILL\",";
+        ensure(exited(pid, &sock), late("exit after SIGKILL"))?;
     }
-    if agreed && signal.is_none() {
-        return asked.map(|reply| (reply, None));
+    if agreed.is_some() && escalated.is_empty() {
+        return asked;
     }
-    let mut data = Obj::default().raw("stopping", true).raw("pid", pid);
-    if let Some(signal) = signal {
-        data = data.str("escalated", signal);
-    }
-    let data = data.raw("exited", true).build();
-    let body = Obj::default().raw("ok", true).raw("data", data).build();
-    Ok((Reply { body, ok: true }, signal))
+    let body = format!(
+        "{{\"ok\":true,\"data\":{{\"stopping\":true,\"pid\":{pid},{escalated}\"exited\":true}}}}\n"
+    );
+    Ok(Output { body, ok: true })
 }
 
-pub fn stop_daemon(force: bool) -> Result<Reply, CliError> {
-    stop(force).map(|(reply, _)| reply)
-}
-
-pub fn restart_daemon(force: bool) -> Result<Reply, CliError> {
-    let signal = match stop(force) {
-        Ok((_, signal)) => signal,
-        Err(e) if e.code == "DAEMON_BUSY" => return Err(e),
-        Err(_) => None,
-    };
-    let mut reply = rpc("ping", "{}", 10)?;
-    if let Some(signal) = signal {
-        let escalated = format!("\"data\":{{\"escalated\":\"{signal}\",");
-        reply.body = reply.body.replacen("\"data\":{", &escalated, 1);
+fn restart(force: bool) -> Result<Output, CliError> {
+    let stopped = stop(force);
+    if stopped.as_ref().is_err_and(|e| e.code == "DAEMON_BUSY") {
+        return stopped;
+    }
+    let mut reply = rpc("ping", "{}", 10, true)?;
+    if let Some(signal) = stopped
+        .as_ref()
+        .ok()
+        .and_then(|stopped| find(&stopped.body, &["data", "escalated"]))
+    {
+        reply.body = reply.body.replacen(
+            "\"data\":{",
+            &format!("\"data\":{{\"escalated\":{signal},"),
+            1,
+        );
     }
     Ok(reply)
+}
+
+pub fn command(args: &[String]) -> Result<Output, CliError> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args[..] {
+        [] | ["status"] => rpc("ping", "{}", 5, false),
+        ["start"] => rpc("ping", "{}", 10, true),
+        ["stop"] | ["stop", "--force"] => stop(args.len() > 1),
+        ["restart"] | ["restart", "--force"] => restart(args.len() > 1),
+        ["log"] => {
+            let path = paths::state_path("SERVAL_LOG", "log");
+            let body = match fs::read(&path) {
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    format!("(no log yet at {})\n", path.display())
+                }
+                text => String::from_utf8_lossy(
+                    &text.map_err(|e| format!("Cannot read {}: {e}", path.display()))?,
+                )
+                .into_owned(),
+            };
+            Ok(Output { body, ok: true })
+        }
+        _ => Err(format!(
+            "Unknown daemon action: {} (use status|start|stop [--force]|restart [--force]|log)",
+            args.join(" ")
+        )
+        .into()),
+    }
 }
 
 #[cfg(test)]
@@ -633,60 +394,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn missing_daemon_is_daemon_not_running() {
-        env::set_var(
-            "SERVAL_SOCKET",
-            env::temp_dir().join("serval-test-missing.sock"),
-        );
-        let err = rpc_no_spawn("ping", "{}", 1).unwrap_err();
-        assert_eq!(err.code, "DAEMON_NOT_RUNNING", "{}", err.message);
-        assert!(err.retryable);
-        assert!(err.fix.is_none());
-    }
-
-    #[test]
-    fn daemon_cmdline_matcher_needs_the_script_and_this_socket() {
-        let ours = |cmdline: &str, script| is_daemon_cmdline(cmdline, script, Path::new("/tmp/s"));
-        assert!(ours(
-            "/opt/resolve/bin/ResolvePython -u /repo/daemon/serval_daemon.py --socket /tmp/s --pid-file /tmp/s.pid",
-            ""
-        ));
-        assert!(ours(
-            "python3 -u /custom/my_daemon.py --socket /tmp/s\n",
-            "my_daemon.py"
-        ));
-        assert!(ours(
-            r#""C:\Python\python.exe" -u C:\daemon\serval_daemon.py --socket "/tmp/s" --pid-file p"#,
-            ""
-        ));
-        assert!(!ours(
-            "python3 -u /repo/daemon/serval_daemon.py --socket /tmp/s2 --pid-file /tmp/s",
-            ""
-        ));
-        assert!(!ours("python3 -c import time; time.sleep(30)", ""));
-        assert!(!ours("vim daemon/serval_daemon.py", ""));
-        assert!(!ours("/usr/bin/ssh --socket /tmp/s", ""));
-    }
-
-    #[test]
-    fn daemons_on_different_sockets_never_share_a_default_pid_file() {
-        let path = |pid: Option<&str>, sock: Option<&str>| {
-            pid_path_from(pid.map(String::from), sock.map(String::from))
-        };
-        assert_eq!(
-            path(None, Some("/tmp/a.sock")),
-            Path::new("/tmp/a.sock.pid")
-        );
-        assert_eq!(
-            path(Some("/tmp/x"), Some("/tmp/a.sock")),
-            Path::new("/tmp/x")
-        );
-        assert_eq!(path(None, None), default_state_path("pid"));
+    fn a_daemon_is_known_by_its_script_and_socket() {
+        for (command, ours) in [
+            (
+                "python3 -u /x/serval_daemon.py --socket /tmp/s --pid-file /tmp/s.pid",
+                true,
+            ),
+            ("python3 -u /x/custom.py --socket /tmp/s\n", true),
+            (
+                r#"python.exe -u C:\x\serval_daemon.py --socket "/tmp/s" --pid-file p"#,
+                true,
+            ),
+            (
+                "python3 -u /x/serval_daemon.py --socket /tmp/s2 --pid-file /tmp/s",
+                false,
+            ),
+            ("vim serval_daemon.py", false),
+            ("ssh --socket /tmp/s", false),
+        ] {
+            assert_eq!(
+                is_daemon_command(command, Some("custom.py"), Path::new("/tmp/s")),
+                ours,
+                "{command}"
+            );
+        }
     }
 
     #[cfg(unix)]
     #[test]
-    fn detached_process_leads_its_own_group() {
+    fn a_detached_process_leads_its_own_group() {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "ps -o pgid= -p $$; echo $$"]);
         detach(&mut cmd);

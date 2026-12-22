@@ -1,1060 +1,319 @@
-from __future__ import annotations
-
-import contextlib
-import hashlib
-import itertools
-import os
-import re
-import shutil
-import subprocess
-import tempfile
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
-
-from media_pool import clip_frame_count, clip_prop, clip_props, compound_of, iter_clips, iter_folders, only_match
+from bridge import INDEX, NAMES, SELF, Numbered, Rows, read, values
+from errors import ServalError, bad, lost
+from media_pool import clip_props
 from resolve_core import (
     ALL_TRACK_TYPES,
-    ServalError,
-    StaleHandleError,
-    Unmet,
-    abs_path,
-    get_project,
-    get_project_manager,
+    CLOCK,
+    Clock,
     get_timeline,
-    is_timecode_syntax,
-    iter_values,
-    live,
-    obj_key,
     parse_fps,
     parse_track_label,
-    require,
-    require_known_playhead,
-    resolve_method,
-    resolve_target_items,
+    read_places,
+    read_timeline,
     safe,
     tc_to_frames_or_none,
-    timeline_fps,
-    timeline_tc_to_frame,
-    timeline_tc_to_offset,
-    track_count,
-    track_items,
     track_label,
 )
 
-
-def _clean_transcript_text(raw: Any) -> str:
-    if not isinstance(raw, str):
-        return ""
-    return " ".join(raw.replace("(...)", " ").split())
-
-
-def _transcript_segments(mpi: Any) -> List[Tuple[Optional[str], List[Tuple[int, int, str]]]]:
-    transcription = safe(mpi.GetTranscription)
-    if not isinstance(transcription, dict):
-        return []
-    raw_segments = transcription.get("segments")
-    if not isinstance(raw_segments, list) or not raw_segments:
-        return []
-    props = clip_props(mpi)
-    fps = parse_fps(props.get("FPS"), 0.0)
-    if fps <= 0:
-        return []
-    source_start = tc_to_frames_or_none(props.get("Start TC"), fps)
-    if source_start is None:
-        return []
-    segments: List[Tuple[Optional[str], List[Tuple[int, int, str]]]] = []
-    for seg in raw_segments:
-        if not isinstance(seg, dict):
-            continue
-        raw_words = seg.get("words")
-        entries = raw_words if isinstance(raw_words, list) and raw_words else [seg]
-        words: List[Tuple[int, int, str]] = []
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            w_start = tc_to_frames_or_none(entry.get("start"), fps)
-            w_end = tc_to_frames_or_none(entry.get("end"), fps)
-            if w_start is None or w_end is None:
-                continue
-            text = _clean_transcript_text(entry.get("text"))
-            if text:
-                words.append((w_start - source_start, w_end - source_start, text))
-        if words:
-            speaker = seg.get("speaker")
-            segments.append((speaker if isinstance(speaker, str) and speaker else None, words))
-    return segments
+_LISTED = 40  # bins, and clips per bin, that `inspect --media` shows
+_CLIP = NAMES | {
+    "type": "GetType",
+    "start": "GetStart",
+    "end": "GetEnd",
+    "duration": "GetDuration",
+    "enabled": "GetClipEnabled",
+    "color": "GetClipColor",
+}
+_RICH = {
+    "props": ("GetProperties", {"CompositeMode", "Opacity"}),
+    "fusionCount": "GetFusionCompCount",
+    "linked": ("GetLinkedItems", {}),
+}
+_POOL_CLIP = {"id": "GetUniqueId", "clip": SELF}
+_SOURCE = {"from": "GetSourceStartFrame", "to": "GetSourceEndFrame"}
+_EDIT = _SOURCE | {
+    "speed": ("GetSpeed", {"Percentage"}),
+    "fades": ("GetFades", {"FadeIn", "FadeOut"}),
+    "markers": "GetMarkers",
+    "flags": "GetFlagList",
+    "compound": ("GetCompoundClip", {"id": "GetUniqueId", "inner": SELF}),
+}
 
 
-def _item_transcript(
-    item: Any,
-    rec_start: Any,
-    rec_end: Any,
-    src: Optional[List[Any]],
-    active_range: Tuple[float, float],
-    cache: Dict[Any, List[Tuple[Optional[str], List[Tuple[int, int, str]]]]],
-) -> List[List[Any]]:
-    if rec_start is None or rec_end is None:
-        return []
-    r0, r1 = float(rec_start), float(rec_end)
-    if r1 <= r0:
-        return []
-    if src is None:
-        s0_raw, s1_raw = safe(item.GetSourceStartFrame), safe(item.GetSourceEndFrame)
-        if s0_raw is None or s1_raw is None:
-            return []
-        s0, s1 = float(s0_raw), float(s1_raw)
-    else:
-        s0, s1 = float(src[0]), float(src[1])
-    src_span = s1 - s0
-    if src_span == 0:
-        return []
-    mpi = safe(item.GetMediaPoolItem)
-    if mpi is None:
-        return []
-    media_key = obj_key(mpi)
-    if media_key not in cache:
-        cache[media_key] = _transcript_segments(mpi)
-    segments = cache[media_key]
-    if not segments:
-        return []
-    scale = (r1 - r0) / src_span
-    low = max(r0, active_range[0])
-    high = min(r1, active_range[1])
-    if high < low:
-        return []
-    entries: List[List[Any]] = []
-    for speaker, words in segments:
-        played: List[Tuple[float, str]] = []
-        for w_start, w_end, text in words:
-            p_start = r0 + (w_start - s0) * scale
-            p_end = r0 + (w_end - s0) * scale
-            seg_lo, seg_hi = (p_start, p_end) if p_start <= p_end else (p_end, p_start)
-            if seg_hi > low and seg_lo < high:
-                played.append((seg_lo, text))
-        if played:
-            first_frame = max(int(rec_start), round(min(p for p, _ in played)))
-            text = " ".join(t for _, t in played)
-            entry: List[Any] = [first_frame, text, speaker] if speaker else [first_frame, text]
-            entries.append(entry)
-    return entries
+def _overview(s, tree):
+    project = {"name": "GetName", "rendering": "IsRenderingInProgress"} | tree
+    found = read(s.resolve, {
+        "product": "GetProductName",
+        "version": "GetVersionString",
+        "page": "GetCurrentPage",
+        "manager": ("GetProjectManager", {"library": "GetCurrentProjectLibrary", "project": ("GetCurrentProject", project)}),
+    })
+    manager = found.pop("manager")
+    if manager is None or found["version"] is None:
+        raise lost("Resolve returned no ProjectManager or no version (handle may be stale or disconnected)")
+    if manager["library"] is None:
+        manager["library"] = safe(lambda: s.resolve.GetProjectManager().GetCurrentDatabase())
+    return found | {"library": manager["library"]}, manager["project"]
 
 
-def _clip_summary(
-    item: Any,
-    track_type: str,
-    track_index: int,
-    idx: int,
-    itype: Any,
-    start: Any,
-    end: Any,
-    *,
-    rich: bool = False,
-    compounds: Optional[Dict[Any, Dict[str, Any]]] = None,
-    transcripts: Optional[Dict[Any, List[Tuple[Optional[str], List[Tuple[int, int, str]]]]]] = None,
-    active_range: Tuple[float, float] = (float("-inf"), float("inf")),
-) -> Dict[str, Any]:
-    dur = safe(item.GetDuration)
-    summary: Dict[str, Any] = {
-        "index": idx,
-        "id": safe(item.GetUniqueId),
-        "name": safe(item.GetName),
-        "type": itype,
-        "track": track_label(track_type, track_index),
-        "trackType": track_type,
-        "trackIndex": track_index,
-        "start": start,
-        "end": end,
-        "duration": dur,
-        "enabled": safe(item.GetClipEnabled),
-        "color": safe(item.GetClipColor) or "",
+def status(s):
+    out, project = _overview(s, {"timeline": ("GetCurrentTimeline", {"name": "GetName", "timecode": "GetCurrentTimecode"})})
+    timeline = (project or {}).get("timeline") or {}
+    return {
+        "connected": True,
+        **out,
+        "project": project and project["name"],
+        "timeline": timeline.get("name"),
+        "timecode": timeline.get("timecode"),
+        "rendering": bool(project and project["rendering"]),
     }
-    if itype == "transition":
-        props = safe(item.GetProperties)
-        props = props if isinstance(props, dict) else {}
-        summary["transitionType"] = props.get("TransitionType")
-        summary["transitionCategory"] = props.get("TransitionCategory")
-    if rich and itype != "transition":
-        mpi = safe(item.GetMediaPoolItem)
-        props = safe(item.GetProperties)
-        props = props if isinstance(props, dict) else {}
-        summary["mpiType"] = clip_prop(mpi, "Type") if mpi is not None else ""
-        summary["compositeMode"] = props.get("CompositeMode", False)
-        summary["opacity"] = props.get("Opacity", False)
-        summary["fusionCount"] = int(safe(lambda: item.GetFusionCompCount(), 0) or 0)
-        summary["linkedCount"] = len(iter_values(safe(lambda: item.GetLinkedItems())))
-    if compounds is not None and itype != "transition":
-        summary.update(_edit_fields(item, compounds))
-    if transcripts is not None and itype != "transition":
-        transcript = _item_transcript(item, start, end, summary.get("src"), active_range, transcripts)
-        if transcript:
-            summary["transcript"] = transcript
-    return summary
 
 
-def _marker_list(markers: Any) -> List[Dict[str, Any]]:
-    if not isinstance(markers, dict):
-        return []
+def inspect(s):
+    named = {"name": "GetName"} | ({"timeline": SELF} if s.get("timeline") else {})
+    out, project = _overview(s, {
+        "project": SELF,
+        "count": "GetTimelineCount",
+        "first": ("GetTimelineCount", Numbered({"found": ("GetTimelineByIndex", INDEX, named)}, range(50))),
+        "here": ("GetCurrentTimeline", {"timeline": SELF}),
+    })
+    out |= {"project": None, "timeline": None}
+    if project is None:
+        return out
+    first = [row["found"] for row in project["first"] or () if row["found"]]
+    out["project"] = {
+        "name": project["name"],
+        "timelineCount": int(project["count"] or 0),
+        "timelines": [row["name"] for row in first],
+        "rendering": bool(project["rendering"]),
+    }
+    s.open.project, tl = project["project"], (project["here"] or {}).get("timeline")
+    s.open.current = tl
+    if s.get("timeline"):
+        s.open.timelines = {row["name"]: row["timeline"] for row in reversed(first)}
+        tl = get_timeline(s, str(s["timeline"]))
+    if tl is not None:
+        out["timeline"] = _Timeline().describe(s, tl)
+    if s.get("media") and s.pool is not None:
+        out |= _bins(s.pool)
+    if s.get("render"):
+        out["renderJobs"] = safe(s.project.GetRenderJobList) or []
+    return out
+
+
+_TRACK = {"name": "GetTrackName", "enabled": "GetIsTrackEnabled", "locked": "GetIsTrackLocked", "subType": "GetTrackSubType"}
+_COUNTS = {f"{kind} tracks": ("GetTrackCount", kind) for kind in ALL_TRACK_TYPES}
+_FACTS = CLOCK | _COUNTS | {
+    "name": "GetName",
+    "endFrame": "GetEndFrame",
+    "timecode": "GetCurrentTimecode",
+    "playheadItem": ("GetCurrentVideoItem", {"name": "GetName"}),
+    "selected": ("GetSelectedClips", {"id": "GetUniqueId"}),
+}
+_COMPOUND = {"name": "GetName", "startFrame": "GetStartFrame", "endFrame": "GetEndFrame", "markers": "GetMarkers"}
+
+
+class _Timeline:
+    def __init__(self):
+        self.compounds = {}
+        self.spoken = {}
+
+    def describe(self, s, tl):
+        only = _labelled(s["tracks"]) if "tracks" in s else None
+        clip = {"type": "GetType"} | ({"start": "GetStart", "end": "GetEnd"} if "window" in s or "range" in s else {})
+        facts, tracks = read_timeline(tl, dict.fromkeys(ALL_TRACK_TYPES, clip), _TRACK, _FACTS, only)
+        missing = [track_label(*track) for track in only or () if track not in tracks]
+        if missing:
+            raise ServalError(f"This timeline has no track {', '.join(missing)}", "TARGET_NOT_FOUND")
+        clock = Clock(tl, s.project, facts=facts)
+        playhead = safe(lambda: clock.frame(facts["timecode"]))
+        window = float("inf") if playhead is None or "window" not in s else int(float(s["window"]) * clock.fps)
+        near = (playhead or 0) - window
+        after, last = _range(s.get("range", ".."), clock)
+        self.first, self.last = max(near, after), min((playhead or 0) + window, last)
+
+        def visible(row):
+            start, end = row.get("start"), row.get("end")
+            return None in (start, end) or (near <= end and after < end and start <= self.last)
+
+        places, limit = _places(tracks, visible), 0 if s.get("all_clips") else int(s.get("max_clips", 80))
+        shown = dict(list(places.items())[:limit or None])
+        out = {
+            **{key: facts[key] for key in ("name", "startFrame", "endFrame", "timecode")},
+            "playheadFrame": playhead,
+            "fps": clock.fps,
+            "tracks": {kind: int(facts[key] or 0) for kind, key in zip(ALL_TRACK_TYPES, _COUNTS)},
+            "trackDetails": _track_details(tracks),
+            "totalClips": sum(len(row["clips"]) for row in tracks.values()),
+            "clips": self._clips(tl, shown, s),
+            "clipsTruncated": len(shown) < len(places),
+            "playheadItem": facts["playheadItem"] and facts["playheadItem"]["name"],
+            "selectedIds": [row["id"] for row in facts["selected"] or []],
+        }
+        if self.compounds:
+            out["compounds"] = self.compounds
+        if s.get("markers"):
+            out["markers"] = safe(tl.GetMarkers) or {}
+        return out
+
+    def _clips(self, tl, places, flags):
+        def asked(flag, steps):
+            return steps if flags.get(flag) else {}
+
+        media = asked("rich", {"props": ("GetClipProperty", {"Type"})}) | asked("include_transcript", _POOL_CLIP)
+        tree = _CLIP | asked("rich", _RICH) | asked("edit", _EDIT) | asked("include_transcript", _SOURCE)
+        tree |= {"media": ("GetMediaPoolItem", media)} if media else {}
+        transition = _CLIP | {"props": ("GetProperties", {"TransitionType", "TransitionCategory"})}
+        known = next(iter(places.values()), ())
+        tree, transition = ({key: step for key, step in steps.items() if key not in known} for steps in (tree, transition))
+        rows = read_places(tl, {place: transition if row["type"] == "transition" else tree for place, row in places.items()})
+        return [self._clip(*place, row | rows[place], flags) for place, row in places.items() if place in rows]
+
+    def _clip(self, track, at, row, flags):
+        out = {"index": at, **{key: row[key] for key in _CLIP}, "color": row["color"] or ""}
+        out |= {"track": track_label(*track), "trackType": track[0], "trackIndex": track[1]}
+        props, media = row.get("props") or {}, row.get("media")
+        if row["type"] == "transition":
+            return out | {"transitionType": props.get("TransitionType"), "transitionCategory": props.get("TransitionCategory")}
+        if flags.get("rich"):
+            out |= {
+                "mpiType": (media["props"] or {}).get("Type") if media else "",
+                "compositeMode": props.get("CompositeMode", False),
+                "opacity": props.get("Opacity", False),
+                "fusionCount": int(row["fusionCount"] or 0),
+                "linkedCount": len(row["linked"] or []),
+            }
+        if flags.get("edit"):
+            out |= self._edit_fields(row)
+        words = self._transcript(row, media) if flags.get("include_transcript") else None
+        return out | ({"transcript": words} if words else {})
+
+    def _edit_fields(self, row):
+        speed, fades = (row["speed"] or {}).get("Percentage"), row["fades"] or {}
+        out = {
+            "src": [row["from"], row["to"]] if None not in (row["from"], row["to"]) else None,
+            "fadeIn": fades.get("FadeIn"),
+            "fadeOut": fades.get("FadeOut"),
+            "markers": _marker_list(row["markers"]),
+            "flags": values(row["flags"]),
+        }
+        out = {key: val for key, val in out.items() if val} | ({} if speed in (None, 100) else {"speed": speed})
+        if row["compound"]:
+            out["compoundId"] = row["compound"]["id"]
+            if out["compoundId"] not in self.compounds:
+                self.compounds[out["compoundId"]] = {}  # A compound clip inside it may be the same one.
+                self.compounds[out["compoundId"]] = self._compound(row["compound"]["inner"])
+        return out
+
+    def _compound(self, inner):
+        about, tracks = read_timeline(inner, dict.fromkeys(ALL_TRACK_TYPES, {"type": "GetType"}), _TRACK, _COMPOUND)
+        clips, markers = self._clips(inner, _places(tracks), {"edit": True}), _marker_list(about.pop("markers"))
+        return about | {"trackDetails": _track_details(tracks), "clips": clips} | ({"markers": markers} if markers else {})
+
+    def _transcript(self, row, media):
+        start, end, first, last = row["start"], row["end"], row["from"], row["to"]
+        if media is None or None in (start, end, first, last) or first == last:
+            return []
+        if media["id"] not in self.spoken:
+            self.spoken[media["id"]] = safe(lambda: _spoken(media["clip"]), [])
+        scale = (end - start) / (last - first)
+        lowest, highest = max(start, self.first), min(end, self.last)
+        out = []
+        for speaker, words in self.spoken[media["id"]] if lowest <= highest else ():
+            heard = []
+            for begin, finish, text in words:
+                begin, finish = sorted(start + (frame - first) * scale for frame in (begin, finish))
+                if finish > lowest and begin < highest:
+                    heard.append((begin, text))
+            if heard:
+                shown_from = max(int(start), round(min(begin for begin, _ in heard)))
+                out.append([shown_from, " ".join(text for _, text in heard)] + ([speaker] if speaker else []))
+        return out
+
+
+def _spoken(clip):
+    segments = safe(lambda: clip.GetTranscription()["segments"])
+    props = clip_props(clip) if segments else {}
+    fps = parse_fps(props.get("FPS"), 0.0)
+    source = tc_to_frames_or_none(props.get("Start TC"), fps) if fps else None
+    out = []
+    for segment in segments if source is not None else ():
+        words = []
+        for entry in segment.get("words") or [segment]:
+            begin, finish = (tc_to_frames_or_none(entry.get(key), fps) for key in ("start", "end"))
+            text = " ".join((entry.get("text") or "").replace("(...)", " ").split())
+            if text and None not in (begin, finish):
+                words.append((begin - source, finish - source, text))
+        out.append((segment.get("speaker"), words))
+    return out
+
+
+def _labelled(labels):
+    tracks = [parse_track_label(label.strip()) for label in str(labels).split(",") if label.strip()]
+    if not tracks or None in tracks:
+        raise bad(f"--tracks {labels!r} must list labels like V1,A2", "Use labels like V1, A2 or S1." if tracks else None)
+    return tracks
+
+
+def _range(raw, clock):
+    first, dots, last = str(raw).partition("..")
+    if not dots:
+        raise bad(f"Invalid --range {raw!r}", "Use a..b with frames or timecodes, e.g. 86400..86520 or 01:00:00:00..01:00:05:00.")
+    span = [float("-inf"), float("inf")]
+    for i, text in enumerate((first.strip(), last.strip())):
+        if text:
+            span[i] = int(text) if text.lstrip("-").isdigit() else clock.frame(text)
+    if span[0] > span[1]:
+        raise bad(f"--range {raw!r} starts after its end")
+    return span
+
+
+def _places(tracks, visible=lambda row: True):
+    return {(track, at): clip for track, row in tracks.items() for at, clip in enumerate(row["clips"]) if visible(clip)}
+
+
+def _track_details(tracks):
+    details = {kind: [] for kind in ALL_TRACK_TYPES}
+    for (kind, number), row in tracks.items():
+        transitions = sum(clip["type"] == "transition" for clip in row["clips"])
+        details[kind].append({
+            "index": number,
+            "track": track_label(kind, number),
+            **{key: row[key] for key in _TRACK if key != "subType" or kind == "audio"},
+            "clips": len(row["clips"]) - transitions,
+            "transitions": transitions,
+        })
+    return details
+
+
+def _marker_list(markers):
     return [
-        {"frame": frame, **{k: v for k, v in info.items() if v not in ("", None)}}
-        for frame, info in sorted(markers.items(), key=lambda kv: float(kv[0]))
+        {"frame": float(frame) if "." in frame else int(frame), **{key: val for key, val in info.items() if val not in ("", None)}}
+        for frame, info in sorted((markers or {}).items(), key=lambda pair: float(pair[0]))
     ]
 
 
-def _compound_entry(cc: Any, compounds: Dict[Any, Dict[str, Any]]) -> Dict[str, Any]:
-    entry: Dict[str, Any] = {
-        "name": safe(cc.GetName),
-        "startFrame": safe(cc.GetStartFrame),
-        "endFrame": safe(cc.GetEndFrame),
-        "trackDetails": {},
-        "clips": [],
-    }
-    for tt in ALL_TRACK_TYPES:
-        entry["trackDetails"][tt] = []
-        for ti in range(1, track_count(cc, tt) + 1):
-            items = track_items(cc, tt, ti)
-            transitions = 0
-            for idx, it in enumerate(items):
-                itype = safe(it.GetType)
-                transitions += itype == "transition"
-                entry["clips"].append(
-                    _clip_summary(it, tt, ti, idx, itype, safe(it.GetStart), safe(it.GetEnd), compounds=compounds)
-                )
-            entry["trackDetails"][tt].append(_track_detail(cc, tt, ti, len(items) - transitions, transitions))
-    markers = _marker_list(safe(cc.GetMarkers))
-    if markers:
-        entry["markers"] = markers
-    return entry
-
-
-def _edit_fields(item: Any, compounds: Dict[Any, Dict[str, Any]]) -> Dict[str, Any]:
-    out: Dict[str, Any] = {}
-    cc = compound_of(item)
-    if cc is not None:
-        cc_id = safe(cc.GetUniqueId)
-        out["compoundId"] = cc_id
-        if cc_id not in compounds:
-            compounds[cc_id] = {}
-            compounds[cc_id] = _compound_entry(cc, compounds)
-    src = [safe(item.GetSourceStartFrame), safe(item.GetSourceEndFrame)]
-    if None not in src:
-        out["src"] = src
-    speed = safe(item.GetSpeed)
-    pct = speed.get("Percentage") if isinstance(speed, dict) else None
-    if pct is not None and float(pct) != 100.0:
-        out["speed"] = pct
-    fades = safe(item.GetFades)
-    if isinstance(fades, dict):
-        for api_key, key in (("FadeIn", "fadeIn"), ("FadeOut", "fadeOut")):
-            if fades.get(api_key):
-                out[key] = fades[api_key]
-    markers = _marker_list(safe(item.GetMarkers))
-    if markers:
-        out["markers"] = markers
-    flags = iter_values(safe(item.GetFlagList))
-    if flags:
-        out["flags"] = flags
-    return out
-
-
-def _parse_tracks(raw: Any, tl: Any) -> Optional[Set[Tuple[str, int]]]:
-    if raw is None:
-        return None
-    labels = [p.strip() for p in str(raw).split(",") if p.strip()]
-    if not labels:
-        raise ServalError("--tracks needs at least one track label such as V1 or A2", code="INVALID_PARAMS")
-    wanted: Set[Tuple[str, int]] = set()
-    for label in labels:
-        track = parse_track_label(label)
-        if track is None:
-            raise ServalError(f"Invalid track label {label!r}", code="INVALID_PARAMS", fix="Use labels like V1, A2 or S1.")
-        if not 0 < track[1] <= track_count(tl, track[0]):
-            raise ServalError(f"Track {label.upper()} does not exist on this timeline", code="TARGET_NOT_FOUND")
-        wanted.add(track)
-    return wanted
-
-
-def _parse_frame_or_tc(raw: str, tl: Any, proj: Any, fps: float, default: float) -> float:
-    raw = raw.strip()
-    if not raw:
-        return default
-    if raw.lstrip("-").isdigit():
-        return float(int(raw))
-    return float(timeline_tc_to_frame(tl, raw, fps, proj))
-
-
-def _parse_range(raw: Any, tl: Any, proj: Any, fps: float) -> Optional[Tuple[float, float]]:
-    if raw is None:
-        return None
-    lo_raw, sep, hi_raw = str(raw).partition("..")
-    if not sep:
-        raise ServalError(f"Invalid --range {raw!r}", code="INVALID_PARAMS", fix="Use a..b with frames or timecodes, e.g. 86400..86520 or 01:00:00:00..01:00:05:00.")
-    lo = _parse_frame_or_tc(lo_raw, tl, proj, fps, float("-inf"))
-    hi = _parse_frame_or_tc(hi_raw, tl, proj, fps, float("inf"))
-    if lo > hi:
-        raise ServalError(f"--range start {lo_raw.strip()} is after end {hi_raw.strip()}", code="INVALID_PARAMS")
-    return lo, hi
-
-
-def _current_library(pm: Any) -> Any:
-    lib = safe(lambda: pm.GetCurrentProjectLibrary())
-    if lib is not None:
-        return lib
-    return safe(lambda: pm.GetCurrentDatabase())
-
-
-def _live_handles(resolve: Any) -> Tuple[Any, str]:
-    pm = get_project_manager(resolve)
-    version = resolve.GetVersionString()
-    if version is None:
-        raise StaleHandleError("Resolve handle returned None for GetVersionString() (stale or disconnected)")
-    return pm, version
-
-
-def cmd_status(resolve: Any, args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    pm, version = _live_handles(resolve)
-    proj = safe(pm.GetCurrentProject)
-    tl = safe(proj.GetCurrentTimeline) if proj else None
-    return {
-        "connected": True,
-        "product": safe(resolve.GetProductName),
-        "version": version,
-        "page": safe(resolve.GetCurrentPage),
-        "library": _current_library(pm),
-        "project": safe(proj.GetName) if proj else None,
-        "timeline": safe(tl.GetName) if tl else None,
-        "timecode": safe(tl.GetCurrentTimecode) if tl else None,
-        "rendering": bool(safe(proj.IsRenderingInProgress, False)) if proj else False,
-    }
-
-
-def _track_detail(tl: Any, tt: str, ti: int, clip_count: int, transition_count: int) -> Dict[str, Any]:
-    detail: Dict[str, Any] = {
-        "index": ti,
-        "track": track_label(tt, ti),
-        "name": safe(lambda: tl.GetTrackName(tt, ti)),
-        "enabled": safe(lambda: tl.GetIsTrackEnabled(tt, ti)),
-        "locked": safe(lambda: tl.GetIsTrackLocked(tt, ti)),
-        "clips": clip_count,
-        "transitions": transition_count,
-    }
-    if tt == "audio":
-        detail["subType"] = safe(lambda: tl.GetTrackSubType("audio", ti))
-    return detail
-
-
-def _inspect_timeline(
-    tl: Any,
-    proj: Any,
-    *,
-    window_seconds: Any,
-    max_clips: int,
-    rich: bool,
-    edit: bool,
-    include_transcript: bool,
-    markers: bool,
-    tracks: Any,
-    frame_range: Any,
-) -> Dict[str, Any]:
-    fps = timeline_fps(tl, proj)
-    wanted = _parse_tracks(tracks, tl)
-    span = _parse_range(frame_range, tl, proj, fps)
-    tc = safe(tl.GetCurrentTimecode)
-    start_f = safe(tl.GetStartFrame)
-    end_f = safe(tl.GetEndFrame)
-    playhead_f = safe(lambda: timeline_tc_to_frame(tl, tc, fps, proj))
-
-    tracks_info: Dict[str, int] = {}
-    track_details: Dict[str, List[Dict[str, Any]]] = {}
-    clips: List[Dict[str, Any]] = []
-    total_clips = 0
-    truncated = False
-    win_frames = int(float(window_seconds) * fps) if window_seconds is not None else None
-    windowed = win_frames is not None and playhead_f is not None
-    filtered = windowed or span is not None
-    active_lo = float("-inf")
-    active_hi = float("inf")
-    if windowed:
-        active_lo = max(active_lo, float(playhead_f - win_frames))
-        active_hi = min(active_hi, float(playhead_f + win_frames))
-    if span is not None:
-        active_lo = max(active_lo, span[0])
-        active_hi = min(active_hi, span[1])
-    active_range = (active_lo, active_hi)
-    transcripts: Optional[Dict[Any, List[Tuple[Optional[str], List[Tuple[int, int, str]]]]]] = {} if include_transcript else None
-    compounds: Optional[Dict[Any, Dict[str, Any]]] = {} if edit else None
-
-    for tt in ALL_TRACK_TYPES:
-        tcount = track_count(tl, tt)
-        tracks_info[tt] = tcount
-        track_details[tt] = []
-        for ti in range(1, tcount + 1):
-            if wanted is not None and (tt, ti) not in wanted:
-                continue
-            items = track_items(tl, tt, ti)
-            total_clips += len(items)
-            t_trans = 0
-            for c_idx, item in enumerate(items):
-                itype = safe(item.GetType)
-                if itype == "transition":
-                    t_trans += 1
-                if max_clips > 0 and len(clips) >= max_clips and not filtered:
-                    truncated = True
-                    continue
-                s_f = safe(item.GetStart)
-                e_f = safe(item.GetEnd)
-                if windowed and s_f is not None and e_f is not None and (
-                    e_f < playhead_f - win_frames or s_f > playhead_f + win_frames
-                ):
-                    continue
-                if span is not None and s_f is not None and e_f is not None and (e_f <= span[0] or s_f > span[1]):
-                    continue
-                if max_clips > 0 and len(clips) >= max_clips:
-                    truncated = True
-                    continue
-                clips.append(
-                    _clip_summary(
-                        item,
-                        tt,
-                        ti,
-                        c_idx,
-                        itype,
-                        s_f,
-                        e_f,
-                        rich=rich,
-                        compounds=compounds,
-                        transcripts=transcripts,
-                        active_range=active_range,
-                    )
-                )
-            track_details[tt].append(_track_detail(tl, tt, ti, len(items) - t_trans, t_trans))
-
-    cur_item = safe(tl.GetCurrentVideoItem)
-    sel_items = iter_values(safe(tl.GetSelectedClips))
-    tl_data: Dict[str, Any] = {
-        "name": safe(tl.GetName),
-        "fps": fps,
-        "startFrame": start_f,
-        "endFrame": end_f,
-        "timecode": tc,
-        "playheadFrame": playhead_f,
-        "tracks": tracks_info,
-        "trackDetails": track_details,
-        "totalClips": total_clips,
-        "clips": clips,
-        "clipsTruncated": truncated,
-        "playheadItem": safe(cur_item.GetName) if cur_item else None,
-        "selectedIds": [safe(s.GetUniqueId) for s in sel_items],
-    }
-    if compounds:
-        tl_data["compounds"] = compounds
-    if markers:
-        tl_data["markers"] = safe(tl.GetMarkers) or {}
-    return tl_data
-
-
-def _media_summary(clip: Any) -> Dict[str, Any]:
-    props = clip_props(clip)
-    return {
-        "name": safe(clip.GetName),
-        "id": safe(clip.GetUniqueId),
-        "type": props.get("Type"),
-        "duration": props.get("Duration"),
-        "fps": props.get("FPS"),
-    }
-
-
-def _media_pool_folders(mp: Any) -> Tuple[List[Dict[str, Any]], bool]:
-    folders: List[Dict[str, Any]] = []
-    tree = iter_folders(live(mp.GetRootFolder, "MediaPool.GetRootFolder"))
-    for path, folder in itertools.islice(tree, 40):
-        fclips = iter_values(live(folder.GetClipList, "Folder.GetClipList"))
-        folders.append({
-            "path": path,
-            "clipCount": len(fclips),
-            "clips": [_media_summary(c) for c in fclips[:40]],
-        })
-    return folders, next(tree, None) is not None
-
-
-def cmd_inspect(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
-    window_seconds = args.get("window")
-    all_clips = bool(args.get("all_clips", False))
-    max_clips = 0 if all_clips else int(args.get("max_clips", 80))
-    timeline_name = args.get("timeline")
-
-    pm, version = _live_handles(resolve)
-
-    proj = live(pm.GetCurrentProject, "ProjectManager.GetCurrentProject")
-    out: Dict[str, Any] = {
-        "product": safe(resolve.GetProductName),
-        "version": version,
-        "page": safe(resolve.GetCurrentPage),
-        "library": _current_library(pm),
-        "project": None,
-        "timeline": None,
-    }
-    if proj is None:
-        return out
-
-    tl_count = int(live(proj.GetTimelineCount, "Project.GetTimelineCount") or 0)
-    timelines = []
-    for i in range(1, min(tl_count, 50) + 1):
-        t = live(lambda idx=i: proj.GetTimelineByIndex(idx), "Project.GetTimelineByIndex")
-        if t is not None:
-            timelines.append(safe(t.GetName))
-
-    out["project"] = {
-        "name": safe(proj.GetName),
-        "timelineCount": tl_count,
-        "timelines": timelines,
-        "rendering": bool(safe(proj.IsRenderingInProgress, False)),
-    }
-
-    tl = get_timeline(resolve, str(timeline_name), proj=proj) if timeline_name else live(proj.GetCurrentTimeline, "Project.GetCurrentTimeline")
-    if tl is not None:
-        out["timeline"] = _inspect_timeline(
-            tl,
-            proj,
-            window_seconds=window_seconds,
-            max_clips=max_clips,
-            rich=bool(args.get("rich", False)),
-            edit=bool(args.get("edit", False)),
-            include_transcript=bool(args.get("include_transcript", False)),
-            markers=bool(args.get("markers", False)),
-            tracks=args.get("tracks"),
-            frame_range=args.get("range"),
-        )
-
-    if args.get("media"):
-        mp = live(proj.GetMediaPool, "Project.GetMediaPool")
-        if mp is not None:
-            out["mediaPool"], truncated = _media_pool_folders(mp)
-            if truncated:
-                out["mediaPoolTruncated"] = True
-
-    if args.get("render"):
-        out["renderJobs"] = safe(proj.GetRenderJobList) or []
-
-    return out
-
-
-def _prepare_out_path(raw: Any) -> str:
-    out_path = abs_path(raw)
-    parent = os.path.dirname(out_path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    return out_path
-
-
-def _max_dim(args: Dict[str, Any]) -> int:
-    # The CLI sends max_dim, which daemons of every version understand; ops use maxDim.
-    return int(args.get("maxDim") or args.get("max_dim") or 0)
-
-
-def _export_opts(out_path: str, args: Dict[str, Any]) -> Dict[str, Any]:
-    opts: Dict[str, Any] = {"outputType": "file", "filePath": out_path}
-    max_dim = _max_dim(args)
-    if max_dim:
-        opts["maxDimension"] = max_dim
-    if args.get("quality"):
-        opts["quality"] = int(args["quality"])
-    return opts
-
-
-def _require_export(res: Any, method: str, where: str = "", *, file_path: Optional[str] = None) -> Dict[str, Any]:
-    if isinstance(res, dict) and res.get("success") and (file_path is None or os.path.isfile(file_path)):
-        return res
-    err = res.get("error") if isinstance(res, dict) else f"{method} returned {res!r}"
-    raise ServalError(f"{method} failed{where}: {err}")
-
-
-def _record_frame(tl: Any, proj: Any, args: Dict[str, Any]) -> Optional[int]:
-    tc = args.get("tc")
-    if not tc:
-        require_known_playhead()
-        tc = safe(tl.GetCurrentTimecode)
-    return timeline_tc_to_frame(tl, str(tc), timeline_fps(tl, proj), proj) if tc else None
-
-
-def _timeline_offset(tl: Any, proj: Any, args: Dict[str, Any]) -> int:
-    if args.get("offset") is not None:
-        return int(args["offset"])
-    record = _record_frame(tl, proj, args)
-    if record is None:
-        return 0
-    start = int(safe(tl.GetStartFrame, 0) or 0)
-    last = int(safe(tl.GetEndFrame, 0) or 0) - 1
-    if args.get("tc") and not start <= record <= last:
-        raise Unmet(
-            f"{args['tc']} is timeline frame {record}, outside {start}..{last}",
-            code="INVALID_PARAMS",
-            kind="project" if record < start else "range",
-        )
-    return max(0, record - start)
-
-
-def _item_offset(item: Any, tl: Any, proj: Any, args: Dict[str, Any]) -> int:
-    start = int(safe(item.GetStart, 0) or 0)
-    duration = int(safe(item.GetDuration, 0) or 0)
-    if args.get("offset") is not None:
-        offset = int(args["offset"])
-        where = f"--offset {offset}"
-    else:
-        record = _record_frame(tl, proj, args)
-        if record is None:
-            raise ServalError("Cannot read the playhead timecode; pass --tc or --offset", code="INVALID_PARAMS")
-        offset = record - start
-        where = f"timeline frame {record}"
-    if not 0 <= offset < duration:
-        message = f"{where} is outside item {safe(item.GetName)!r} (record frames {start}..{start + duration - 1}, item offsets 0..{duration - 1})"
-        if args.get("offset") is not None and offset < 0:
-            raise ServalError(message, code="INVALID_PARAMS")
-        raise Unmet(
-            message,
-            code="INVALID_PARAMS",
-            kind="range",
-            target=args.get("target"),
-            fix="Move the playhead or --tc inside the item, or pass --offset relative to the item start.",
-        )
-    return offset
-
-
-def _find_clip(proj: Any, ref: str) -> Any:
-    clips = list(iter_clips(live(proj.GetMediaPool, "Project.GetMediaPool").GetRootFolder()))
-    by_id = [c for c in clips if safe(c.GetUniqueId) == ref]
-    return only_match(by_id[:1] or [c for c in clips if safe(c.GetName) == ref], f"id or name {ref!r}", ref)
-
-
-def _reject_position(args: Dict[str, Any], source: str, keys: Tuple[str, ...]) -> None:
-    given = [k for k in keys if args.get(k) is not None]
-    if given:
-        raise ServalError(f"--source {source} does not take --{', --'.join(given)}", code="INVALID_PARAMS")
-
-
-_EXPORT_SOURCES = ("timeline", "item", "clip", "photo")
-
-
-def _export_source(spec: Dict[str, Any]) -> str:
-    source, target, clip = spec.get("source"), spec.get("target"), spec.get("clip")
-    if source is None:
-        source = "item" if target is not None else "clip" if clip is not None else "timeline"
-    if source not in _EXPORT_SOURCES:
-        raise ServalError(f"Unknown source {source!r}", code="INVALID_PARAMS", fix=f"Use one of {', '.join(_EXPORT_SOURCES)}.")
-    if source != "item" and target is not None:
-        raise ServalError(f"'target' only applies to source 'item', not {source!r}", code="INVALID_PARAMS")
-    if source != "clip" and clip is not None:
-        raise ServalError(f"'clip' only applies to source 'clip', not {source!r}", code="INVALID_PARAMS")
-    if source == "clip" and (not isinstance(clip, str) or not clip.strip()):
-        raise ServalError("source 'clip' requires a non-empty 'clip' name or id", code="INVALID_PARAMS")
-    if source in ("clip", "photo") and spec.get("timeline") is not None:
-        raise ServalError(f"'timeline' cannot be used with source {source!r}", code="INVALID_PARAMS")
-    return source
-
-
-def _frame_source(resolve: Any, args: Dict[str, Any]) -> Tuple[Callable[[Dict[str, Any]], Any], Dict[str, Any], Any]:
-    source = _export_source(args)
-    proj = get_project(resolve)
-
-    if source == "photo":
-        _reject_position(args, source, ("offset", "tc"))
-        album = resolve_method(proj, "GetCurrentPhotoAlbum")()
-        photo = resolve_method(album, "GetCurrentItem")() if album is not None else None
-        if photo is None:
-            raise Unmet("No current photo album item", code="TARGET_NOT_FOUND", kind="project")
-        export_fn = resolve_method(photo, "ExportFrame")
-        return export_fn, {"source": source, "id": safe(photo.GetUniqueId), "name": safe(photo.GetName)}, None
-
-    if source == "clip":
-        _reject_position(args, source, ("tc",))
-        clip = _find_clip(proj, args["clip"].strip())
-        offset = int(args.get("offset") or 0)
-        if offset < 0:
-            raise ServalError(f"--offset must not be negative, got {offset}", code="INVALID_PARAMS")
-        export_fn = resolve_method(clip, "ExportFrame")
-        info = {"source": source, "frameOffset": offset, "id": safe(clip.GetUniqueId), "name": safe(clip.GetName)}
-        return lambda opts: export_fn(offset, opts), info, None
-
-    tl = get_timeline(resolve, args.get("timeline"), proj=proj)
-    if source == "item":
-        item = resolve_target_items(tl, args.get("target"))[0]
-        offset = _item_offset(item, tl, proj, args)
-        export_fn = resolve_method(item, "ExportFrame")
-        info = {"source": source, "frameOffset": offset, "id": safe(item.GetUniqueId), "name": safe(item.GetName)}
-        return lambda opts: export_fn(offset, opts), info, tl
-
-    offset = _timeline_offset(tl, proj, args)
-    export_fn = resolve_method(tl, "ExportFrame")
-    return lambda opts: export_fn(offset, opts), {"source": source, "frameOffset": offset}, tl
-
-
-def _roi_opts(roi: Any) -> Dict[str, float]:
-    if roi is None:
-        return {}
-    if not isinstance(roi, list) or len(roi) != 4 or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in roi):
-        raise ServalError(f"'roi' must be a list of 4 numbers [x, y, width, height], got {roi!r}", code="INVALID_PARAMS")
-    return dict(zip(("roiX", "roiY", "roiWidth", "roiHeight"), map(float, roi)))
-
-
-def _export_preview(op: str, info: Dict[str, Any], tl: Any) -> Dict[str, Any]:
-    preview = {"dryRun": True, "op": op, "wouldExecute": True, **info}
-    if tl is not None:
-        preview["timeline"] = safe(tl.GetName)
-    if info.get("source") == "item":
-        preview["wouldAffectCount"] = 1
-        preview["targets"] = [{"id": info["id"], "name": info["name"]}]
-    return preview
-
-
-def cmd_frame(resolve: Any, args: Dict[str, Any], *, dry_run: bool = False) -> Dict[str, Any]:
-    out_path = require(args, "out", non_empty_str=True)
-    roi = _roi_opts(args.get("roi"))
-    export, info, tl = _frame_source(resolve, args)
-    if dry_run:
-        return _export_preview(args["op"], info, tl)
-
-    out_path = _prepare_out_path(out_path)
-    res = _require_export(export({**_export_opts(out_path, args), **roi}), "ExportFrame")
-    return {
-        "path": out_path,
-        **info,
-        "width": res.get("width"),
-        "height": res.get("height"),
-    }
-
-
-def _parse_psnr_value(raw: str) -> Any:
-    s = raw.strip().lower()
-    if s == "inf":
-        return "inf"
-    try:
-        return round(float(s), 2)
-    except ValueError:
-        return raw
-
-
-def _compare_frame_files(path_a: str, path_b: str, ffmpeg_bin: Optional[str]) -> Dict[str, Any]:
-    with open(path_a, "rb") as fa:
-        bytes_a = fa.read()
-    with open(path_b, "rb") as fb:
-        bytes_b = fb.read()
-    if bytes_a == bytes_b:
-        return {
-            "bitExact": True,
-            "identical": True,
-            "method": "byte_compare",
-            "psnrAvg": "inf",
-            "psnrY": "inf",
-            "psnrU": "inf",
-            "psnrV": "inf",
-        }
-    if ffmpeg_bin:
-        try:
-            proc = subprocess.run(
-                [ffmpeg_bin, "-hide_banner", "-i", path_a, "-i", path_b, "-lavfi", "psnr", "-f", "null", "-"],
-                capture_output=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=30,
-            )
-            m = re.search(
-                r"PSNR\s+y:(\S+)\s+u:(\S+)\s+v:(\S+)\s+average:(\S+)",
-                proc.stderr,
-            )
-            if m:
-                py, pu, pv, pavg = (_parse_psnr_value(g) for g in m.groups())
-                identical = pavg == "inf" or (isinstance(pavg, (int, float)) and pavg >= 50.0)
-                return {
-                    "bitExact": pavg == "inf",
-                    "identical": identical,
-                    "method": "ffmpeg_psnr",
-                    "psnrAvg": pavg,
-                    "psnrY": py,
-                    "psnrU": pu,
-                    "psnrV": pv,
-                }
-        except (OSError, subprocess.SubprocessError):
-            pass
-    return {
-        "bitExact": False,
-        "identical": False,
-        "method": "byte_compare",
-        "sha256A": hashlib.sha256(bytes_a).hexdigest()[:16],
-        "sha256B": hashlib.sha256(bytes_b).hexdigest()[:16],
-    }
-
-
-def cmd_diff(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
-    name_a = args.get("a")
-    if not isinstance(name_a, str) or not name_a.strip():
-        raise ServalError("diff requires non-empty timeline name 'a'", code="INVALID_PARAMS")
-    frames_raw = args.get("frames")
-    if not isinstance(frames_raw, list) or not frames_raw:
-        raise ServalError("diff requires non-empty 'frames' list of integer frame offsets", code="INVALID_PARAMS")
-    frames: List[int] = []
-    for f in frames_raw:
-        if isinstance(f, bool) or not isinstance(f, int) or f < 0:
-            raise ServalError(f"Invalid frame offset in diff: {f!r}", code="INVALID_PARAMS")
-        frames.append(int(f))
-
-    proj = get_project(resolve)
-    orig_tl = safe(proj.GetCurrentTimeline)
-    tl_a = get_timeline(resolve, name_a.strip(), proj=proj)
-    name_b = args.get("b")
-    if isinstance(name_b, str) and name_b.strip():
-        tl_b = get_timeline(resolve, name_b.strip(), proj=proj)
-    else:
-        if orig_tl is None:
-            raise ServalError("No current timeline open for '--b' default", code="NO_TIMELINE")
-        tl_b = orig_tl
-
-    real_a = safe(tl_a.GetName) or name_a.strip()
-    real_b = safe(tl_b.GetName) or (name_b.strip() if isinstance(name_b, str) else "")
-    max_dim = _max_dim(args) or 640
-    quality = int(args.get("quality", 95))
-    keep_dir = args.get("out_dir")
-    ffmpeg_bin = shutil.which("ffmpeg")
-
-    def _export_set(tl_obj: Any, tag: str, out_dir: str) -> Dict[int, str]:
-        if obj_key(safe(proj.GetCurrentTimeline)) != obj_key(tl_obj) and not proj.SetCurrentTimeline(tl_obj):
-            raise ServalError(
-                f"Failed to switch to timeline {safe(tl_obj.GetName)!r} for diff export",
-                code="TIMELINE_SWITCH_FAILED",
-                retryable=True,
-            )
-        export_fn = resolve_method(tl_obj, "ExportFrame")
-        paths: Dict[int, str] = {}
-        for fr in frames:
-            fp = os.path.join(out_dir, f"{tag}_{fr}.jpg")
-            res = export_fn(
-                fr,
-                {"outputType": "file", "filePath": fp, "maxDimension": max_dim, "quality": quality},
-            )
-            _require_export(res, "ExportFrame", f" on {safe(tl_obj.GetName)!r} @ frame {fr}", file_path=fp)
-            paths[fr] = fp
-        return paths
-
-    if keep_dir:
-        keep_path = abs_path(keep_dir)
-        os.makedirs(keep_path, exist_ok=True)
-        work_ctx: Any = contextlib.nullcontext(keep_path)
-    else:
-        work_ctx = tempfile.TemporaryDirectory(prefix="serval-diff-")
-
-    with work_ctx as work_dir:
-        try:
-            paths_a = _export_set(tl_a, "a", work_dir)
-            paths_b = _export_set(tl_b, "b", work_dir)
-        finally:
-            if orig_tl is not None and obj_key(safe(proj.GetCurrentTimeline)) != obj_key(orig_tl):
-                safe(lambda: proj.SetCurrentTimeline(orig_tl))
-
-        frame_results: List[Dict[str, Any]] = []
-        numeric_psnrs: List[float] = []
-        for fr in frames:
-            cmp_res = _compare_frame_files(paths_a[fr], paths_b[fr], ffmpeg_bin)
-            entry: Dict[str, Any] = {"frame": fr, **cmp_res}
-            if keep_dir:
-                entry["pathA"] = paths_a[fr]
-                entry["pathB"] = paths_b[fr]
-            if isinstance(cmp_res.get("psnrAvg"), (int, float)):
-                numeric_psnrs.append(float(cmp_res["psnrAvg"]))
-            frame_results.append(entry)
-
-    all_identical = all(bool(r.get("identical")) for r in frame_results)
-    all_bit_exact = all(bool(r.get("bitExact")) for r in frame_results)
-    min_psnr: Any = "inf" if (all_bit_exact and not numeric_psnrs) else (round(min(numeric_psnrs), 2) if numeric_psnrs else None)
-    cur_after = safe(proj.GetCurrentTimeline)
-    return {
-        "timelineA": real_a,
-        "timelineB": real_b,
-        "restoredTimeline": safe(cur_after.GetName) if cur_after is not None else None,
-        "allIdentical": all_identical,
-        "allBitExact": all_bit_exact,
-        "minPsnrDb": min_psnr,
-        "frames": frame_results,
-    }
-
-
-MAX_THUMB_COUNT = 48
-
-
-def _int_arg(args: Dict[str, Any], key: str, default: int) -> int:
-    val = default if args.get(key) is None else args[key]
-    if isinstance(val, bool) or not isinstance(val, int):
-        raise ServalError(f"Parameter {key!r} must be an integer, got {val!r}", code="INVALID_PARAMS")
-    return val
-
-
-def _validate_thumb_bound(val: Any, key: str, source: str, min_bound: int) -> Optional[int]:
-    if val is None:
-        return None
-    if isinstance(val, bool):
-        expected = "an integer or timecode" if source == "timeline" else "an integer"
-        raise ServalError(f"Parameter {key!r} must be {expected}, got {val!r}", code="INVALID_PARAMS")
-    if isinstance(val, int):
-        if val < min_bound:
-            raise ServalError(f"Parameter {key!r} must be >= {min_bound} for source {source!r}, got {val}", code="INVALID_PARAMS")
-        return val
-    if isinstance(val, str):
-        if source != "timeline":
-            raise ServalError(
-                f"Parameter {key!r} must be an integer for source {source!r}; only source 'timeline' accepts a timecode, got {val!r}",
-                code="INVALID_PARAMS",
-            )
-        if not is_timecode_syntax(val):
-            raise ServalError(
-                f"Invalid timecode for {key!r}: {val!r}; expected HH:MM:SS:FF or integer frame offset",
-                code="INVALID_PARAMS",
-            )
-        return None
-    raise ServalError(f"Parameter {key!r} has invalid type {type(val).__name__}", code="INVALID_PARAMS")
-
-
-def _check_thumbs(spec: Dict[str, Any], source: str) -> None:
-    frames = spec.get("frames")
-    if frames is not None and any(spec.get(k) is not None for k in ("count", "start", "end")):
-        raise ServalError("Pass either 'frames' or 'count' with optional 'start'/'end', not both", code="INVALID_PARAMS")
-    if frames is not None:
-        if not isinstance(frames, list) or not frames:
-            raise ServalError("'frames' must be a non-empty list", code="INVALID_PARAMS")
-        for idx, entry in enumerate(frames):
-            if source == "photo":
-                if isinstance(entry, bool) or not isinstance(entry, int) or entry < 1:
-                    raise ServalError(
-                        f"frames[{idx}] must be a 1-based photo position (>= 1), got {entry!r}",
-                        code="INVALID_PARAMS",
-                    )
-                continue
-            offset = entry.get("frameOffset") if isinstance(entry, dict) else entry
-            if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
-                raise ServalError(f"frames[{idx}] needs a non-negative integer frame offset", code="INVALID_PARAMS")
-            if isinstance(entry, dict) and entry.get("label") is not None and not isinstance(entry["label"], str):
-                raise ServalError(f"frames[{idx}].label must be a string", code="INVALID_PARAMS")
-        return
-    if spec.get("count") is not None:
-        count = _int_arg(spec, "count", 12)
-        if not 1 <= count <= MAX_THUMB_COUNT:
-            raise ServalError(f"'count' must be 1..{MAX_THUMB_COUNT}, got {count}", code="INVALID_PARAMS")
-    min_bound = 1 if source == "photo" else 0
-    start_int = _validate_thumb_bound(spec.get("start"), "start", source, min_bound)
-    end_int = _validate_thumb_bound(spec.get("end"), "end", source, min_bound)
-    if start_int is not None and end_int is not None and start_int > end_int:
-        raise ServalError(f"Sampling range {start_int}..{end_int} must have start <= end", code="INVALID_PARAMS")
-
-
-def _sample_span(first: int, last: int, count: int) -> List[int]:
-    if count == 1:
-        return [first]
-    span = last - first
-    return sorted({first + round(i * span / (count - 1)) for i in range(count)})
-
-
-def _resolve_span_frames(
-    args: Dict[str, Any],
-    *,
-    first_offset: int,
-    duration: int,
-    source: str,
-    tl: Any = None,
-    proj: Any = None,
-) -> List[int]:
-    count = _int_arg(args, "count", 12)
-    if duration <= 0:
-        raise Unmet(f"Thumbnail source {source!r} has no frames to sample", code="INVALID_PARAMS", kind="range", target=args.get("target"))
-    last_offset = first_offset + duration - 1
-    fps = timeline_fps(tl, proj) if tl is not None else 24.0
-
-    def _bound(key: str, default: int) -> int:
-        raw = args.get(key)
-        if raw is None:
-            return default
-        if isinstance(raw, str):
-            return timeline_tc_to_offset(tl, raw.strip(), fps, proj)
-        return int(raw)
-
-    first = _bound("start", first_offset)
-    last = _bound("end", last_offset)
-    if not first_offset <= first <= last <= last_offset:
-        message = f"Sampling range {first}..{last} must lie within {source} offsets {first_offset}..{last_offset}"
-        if source in ("clip", "photo") or (first > last and args.get("end") is not None):
-            raise ServalError(message, code="INVALID_PARAMS")
-        raise Unmet(message, code="INVALID_PARAMS", kind="project" if first < first_offset else "range", target=args.get("target"))
-    return _sample_span(first, last, count)
-
-
-def cmd_thumbs(resolve: Any, args: Dict[str, Any], *, dry_run: bool = False) -> Dict[str, Any]:
-    out_path = require(args, "out", non_empty_str=True)
-    source = _export_source(args)
-    _check_thumbs(args, source)
-    frames = args.get("frames")
-    proj = get_project(resolve)
-    info: Dict[str, Any] = {}
-    if source in ("timeline", "item"):
-        tl = get_timeline(resolve, args.get("timeline"), proj=proj)
-
-    if source == "photo":
-        album = resolve_method(proj, "GetCurrentPhotoAlbum")()
-        if album is None:
-            raise Unmet("No current photo album open", code="TARGET_NOT_FOUND", kind="project")
-        photos = iter_values(resolve_method(album, "GetPhotoList")())
-        if not photos:
-            raise Unmet(f"Photo album {safe(album.GetName)!r} has no photos", code="TARGET_NOT_FOUND", kind="project")
-        if frames is None:
-            frames = _resolve_span_frames(args, first_offset=1, duration=len(photos), source=source)
-        else:
-            for idx, pos in enumerate(frames):
-                if not 1 <= pos <= len(photos):
-                    raise ServalError(
-                        f"frames[{idx}] position {pos} out of range for album with {len(photos)} photo(s)",
-                        code="INVALID_PARAMS",
-                    )
-        export_fn = resolve_method(album, "ExportThumbnails")
-        info = {"source": source, "album": safe(album.GetName), "photosInAlbum": len(photos)}
-    elif source == "clip":
-        clip = _find_clip(proj, args["clip"].strip())
-        if frames is None:
-            props = clip_props(clip)
-            clip_fps = parse_fps(props.get("FPS"), 0.0) or None
-            duration = clip_frame_count(props, clip_fps) or 0
-            if duration <= 0:
-                raise ServalError(
-                    f"Could not read frame count of media pool clip {safe(clip.GetName)!r}",
-                    code="INVALID_PARAMS",
-                )
-            frames = _resolve_span_frames(args, first_offset=0, duration=duration, source=source)
-        export_fn = resolve_method(clip, "ExportThumbnails")
-        info = {"source": source, "id": safe(clip.GetUniqueId), "name": safe(clip.GetName)}
-    elif source == "item":
-        item = resolve_target_items(tl, args.get("target"))[0]
-        if frames is None:
-            duration = int(safe(item.GetDuration, 0) or 0)
-            if duration <= 0:
-                raise ServalError(
-                    f"Timeline item {safe(item.GetName)!r} has no duration",
-                    code="INVALID_PARAMS",
-                )
-            frames = _resolve_span_frames(args, first_offset=0, duration=duration, source=source)
-        export_fn = resolve_method(item, "ExportThumbnails")
-        info = {"source": source, "id": safe(item.GetUniqueId), "name": safe(item.GetName)}
-    else:
-        if frames is None:
-            duration = int(safe(tl.GetEndFrame, 0) or 0) - int(safe(tl.GetStartFrame, 0) or 0)
-            frames = _resolve_span_frames(args, first_offset=0, duration=duration, source=source, tl=tl, proj=proj)
-        export_fn = resolve_method(tl, "ExportThumbnails")
-
-    if dry_run:
-        return _export_preview(args["op"], {**info, "frames": frames}, tl if source in ("timeline", "item") else None)
-
-    out_path = _prepare_out_path(out_path)
-    res = _require_export(export_fn(frames, _export_opts(out_path, args)), "ExportThumbnails")
-
-    return {
-        "path": out_path,
-        **info,
-        "frames": frames,
-        "width": res.get("width"),
-        "height": res.get("height"),
-        "columns": res.get("columns"),
-        "rows": res.get("rows"),
-        "cellWidth": res.get("cellWidth"),
-        "cellHeight": res.get("cellHeight"),
-    }
+def _bins(pool):
+    tree = {"name": "GetName", "bin": SELF}
+    tree["bins"] = ("GetSubFolderList", tree)
+
+    def flat(folder, path):
+        yield path, folder["bin"]
+        for sub in folder["bins"] or ():
+            yield from flat(sub, f"{path}/{sub['name'] or '?'}")
+
+    root = read(pool, {"root": ("GetRootFolder", tree)})["root"]
+    found = list(flat(root, "Master")) if root else []
+    clip = NAMES | {"props": ("GetClipProperty", {"Type", "Duration", "FPS"})}
+    rows = read([folder for _, folder in found[:_LISTED]], {
+        "all": ("GetClipList", {}),
+        "clips": ("GetClipList", Rows(clip, range(_LISTED))),
+    })
+    bins = []
+    for (path, _), row in zip(found, rows):
+        clips = []
+        for entry in row["clips"] or ():
+            props = entry.pop("props") or {}
+            clips.append(entry | {"type": props.get("Type"), "duration": props.get("Duration"), "fps": props.get("FPS")})
+        bins.append({"path": path, "clipCount": len(row["all"] or ()), "clips": clips})
+    return {"mediaPool": bins} | ({"mediaPoolTruncated": True} if len(found) > _LISTED else {})

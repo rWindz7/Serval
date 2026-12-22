@@ -1,112 +1,90 @@
-from __future__ import annotations
+from bridge import NAMES, read
+from errors import ServalError, bad
+from item_ops import answer, delete_clips, marker_args
+from resolve_core import method, obj_key, safe, select
+from timeline_ops import set_tracks, track_entries
 
-from typing import Any, Callable, Dict, Tuple
-
-from item_ops import marker_args, optional
-from resolve_core import ServalError, Unmet, get_project, get_timeline, obj_key, resolve_method, resolve_target_items, safe
-from timeline_ops import TrackApply, apply_tracks
-
-CompoundFn = Callable[[Any, Dict[str, Any]], Dict[str, Any]]
-
-_MARKER_DELETERS = (
-    ("frame", "DeleteMarkerAtFrame"),
-    ("color", "DeleteMarkersByColor"),
-    ("customData", "DeleteMarkerByCustomData"),
-)
+_MARKER_DELETERS = {"frame": "DeleteMarkerAtFrame", "color": "DeleteMarkersByColor", "customData": "DeleteMarkerByCustomData"}
 
 
-def compound_target(resolve: Any, spec: Dict[str, Any]) -> Tuple[Any, Any]:
-    tl = get_timeline(resolve, spec.get("timeline"))
-    found: Dict[Any, Tuple[Any, Any]] = {}
-    for item in resolve_target_items(tl, spec["compound"]):
-        getter = getattr(item, "GetCompoundClip", None)
-        if getter is None:
-            raise ServalError(
-                "TimelineItem.GetCompoundClip is not available in this Resolve version",
-                code="UNSUPPORTED_API",
-                fix="Compound clip ops need DaVinci Resolve 21.2.2 or later.",
-                details={"class": "TimelineItem", "method": "GetCompoundClip"},
-            )
-        cc = safe(getter)
-        if cc is None:
-            raise Unmet(
-                f"{safe(item.GetName)!r} is not a compound clip",
-                code="NOT_COMPOUND_CLIP",
-                kind="clip",
-                target=spec["compound"],
-                fix="Select the outer compound clip on the timeline. Resolve also unlinks it after CompoundClip.SetStartTimecode.",
-            )
-        found.setdefault(safe(cc.GetUniqueId), (item, cc))
+def compound(s):
+    run, opens, check = _OPS[s["op"]]
+    if check:
+        check(s)
+    clip, inner = _find(s)
+    s.timeline = inner
+    if s.dry:
+        out = run(s) if run is set_tracks else s.planned(s.targets if "target" in s else None)
+        out["opensInTimeline"] = opens
+    else:
+        out = _opened(s, run) if opens else run(s)
+    return {"compound": read(inner, NAMES) | {"itemId": safe(clip.GetUniqueId)}, **out}
+
+
+def _find(s):
+    found = {}
+    for clip in select(s.timeline, s["compound"], s.open.clip_names):
+        inner = safe(method(clip, "GetCompoundClip"))
+        if inner is None:
+            fix = "Select the outer compound clip on the timeline. Resolve also unlinks it after CompoundClip.SetStartTimecode."
+            message = f"{safe(clip.GetName)!r} is not a compound clip"
+            raise ServalError(message, "NOT_COMPOUND_CLIP", fix, need=("clip", s["compound"]))
+        found.setdefault(safe(inner.GetUniqueId), (clip, inner))
     if len(found) != 1:
-        raise Unmet(
+        raise ServalError(
             f"'compound' must select exactly one compound clip, got {len(found)}",
-            code="AMBIGUOUS_TARGET",
-            kind="clip",
-            target=spec["compound"],
-            fix="Narrow 'compound' to one clip, e.g. {\"id\": \"...\"} or \"V2:0\".",
+            "AMBIGUOUS_TARGET",
+            "Narrow 'compound' to one clip, e.g. {\"id\": \"...\"} or \"V2:0\".",
+            need=("clip", s["compound"]),
         )
     return next(iter(found.values()))
 
 
-def compound_ref(item: Any, cc: Any) -> Dict[str, Any]:
-    return {"id": safe(cc.GetUniqueId), "name": safe(cc.GetName), "itemId": safe(item.GetUniqueId)}
-
-
-def _run_opened(resolve: Any, cc: Any, run: Callable[[], Dict[str, Any]]) -> Dict[str, Any]:
-    proj = get_project(resolve)
-    prev_tl = safe(proj.GetCurrentTimeline)
-    prev_page = safe(resolve.GetCurrentPage)
-    if not safe(resolve_method(cc, "OpenInTimeline")):
-        raise ServalError(
-            "CompoundClip.OpenInTimeline returned False",
-            code="COMPOUND_OPEN_FAILED",
-            fix="Close modal dialogs in Resolve and retry.",
-            retryable=True,
-        )
+def _opened(s, run):
+    """Resolve makes some changes only while the compound clip is open; the timeline and page of before come back afterwards."""
+    timeline, page = safe(s.project.GetCurrentTimeline), safe(s.resolve.GetCurrentPage)
+    if not safe(method(s.timeline, "OpenInTimeline")):
+        fix = "Close modal dialogs in Resolve and retry."
+        raise ServalError("CompoundClip.OpenInTimeline returned False", "COMPOUND_OPEN_FAILED", fix, retryable=True)
     try:
-        result = run()
+        out = run(s)
     finally:
-        tl_back = (
-            prev_tl is None
-            or bool(safe(lambda: proj.SetCurrentTimeline(prev_tl)))
-            or obj_key(safe(proj.GetCurrentTimeline)) == obj_key(prev_tl)
+        timeline_back = (
+            timeline is None
+            or bool(safe(lambda: s.project.SetCurrentTimeline(timeline)))
+            or obj_key(safe(s.project.GetCurrentTimeline)) == obj_key(timeline)
         )
-        page_back = not prev_page or safe(resolve.GetCurrentPage) == prev_page or bool(safe(lambda: resolve.OpenPage(prev_page)))
-    return {**result, "ok": result["ok"] and tl_back, "restored": tl_back and page_back}
+        page_back = not page or safe(s.resolve.GetCurrentPage) == page or bool(safe(lambda: s.resolve.OpenPage(page)))
+    return out | {"ok": out["ok"] and timeline_back, "restored": timeline_back and page_back}
 
 
-def compound_op(fn: CompoundFn, *, opens: bool) -> Callable[[Any, Dict[str, Any]], Dict[str, Any]]:
-    def run(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-        item, cc = compound_target(resolve, spec)
-        result = _run_opened(resolve, cc, lambda: fn(cc, spec)) if opens else fn(cc, spec)
-        return {"compound": compound_ref(item, cc), **result}
-
-    return run
+def _rename(s):
+    return answer(s.timeline, "SetName", s["name"]) | {"name": safe(s.timeline.GetName)}
 
 
-def tracks(apply: TrackApply) -> CompoundFn:
-    return lambda cc, spec: apply_tracks(cc, spec, apply)
+def _add_marker(s):
+    return answer(s.timeline, "AddMarker", *marker_args(s))
 
 
-def rename(cc: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-    return {"ok": bool(resolve_method(cc, "SetName")(str(spec["name"]))), "name": safe(cc.GetName)}
+def _marker_key(s):
+    keys = [key for key in _MARKER_DELETERS if key in s]
+    if len(keys) != 1:
+        raise bad(f"{s['op']} needs exactly one of 'frame', 'color' or 'customData'")
+    return keys[0]
 
 
-def add_marker(cc: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-    return {"ok": bool(resolve_method(cc, "AddMarker")(*marker_args(spec)))}
+def _delete_marker(s):
+    key = _marker_key(s)
+    return answer(s.timeline, _MARKER_DELETERS[key], s[key])
 
 
-def check_delete_marker(op: str, spec: Dict[str, Any]) -> None:
-    given = [key for key, _ in _MARKER_DELETERS if spec.get(key) is not None]
-    if len(given) != 1:
-        raise ServalError(f"{op} needs exactly one of 'frame', 'color' or 'customData'", code="INVALID_PARAMS")
-
-
-def delete_marker(cc: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-    key, method = next((k, m) for k, m in _MARKER_DELETERS if spec.get(k) is not None)
-    return {"ok": bool(resolve_method(cc, method)(spec[key]))}
-
-
-def delete_clips(cc: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-    items = resolve_target_items(cc, spec["target"])
-    return {"ok": bool(resolve_method(cc, "DeleteClips")(items, optional(spec, "ripple", False))), "count": len(items)}
+# What each op runs, whether the compound clip must be open for it, and what checks its parameters first.
+_OPS = {
+    "compound_rename": (_rename, False, None),
+    "compound_set_track_name": (set_tracks, False, track_entries),
+    "compound_set_track_enabled": (set_tracks, True, track_entries),
+    "compound_set_track_locked": (set_tracks, True, track_entries),
+    "compound_add_marker": (_add_marker, False, None),
+    "compound_delete_marker": (_delete_marker, False, _marker_key),
+    "compound_delete_clips": (delete_clips, True, None),
+}

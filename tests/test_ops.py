@@ -6,6 +6,7 @@ from serval_harness import Serval
 
 import batch_preview
 import ops
+import step
 
 _RESET = "vars(resolve).clear()\nresolve.__init__()"
 _V1 = "timeline.GetItemListInTrack('video', 1)[0]"
@@ -152,6 +153,26 @@ def test_every_op_previews_without_changes_then_runs():
             assert (after_live["result"] == before["result"]) is (op in _READ_ONLY), f"{op}: effect on Resolve"
         for name in ("cut.otio", "out.comp", "frame.jpg", "sheet.jpg", "LUT/Serval/look.cube"):
             assert os.path.isfile(s.path(name)), name
+
+
+def test_ops_that_open_another_timeline_are_known():
+    """A batch asks for the current timeline again only after one of SWITCHES_TIMELINE."""
+    here = {"op": "exec", "code": "result = repr(project.GetCurrentTimeline())"}
+    with Serval() as s:
+        s.env["SERVAL_LUT_DIR"] = s.path("LUT")
+        switched = set()
+        for op, row in _rows(s).items():
+            spec, setup = row if isinstance(row, tuple) else (row, "pass")
+            steps = _steps(s, [{"op": "exec", "code": _RESET}, {"op": "exec", "code": setup}, here, {"op": op, **spec}, here])
+            switched |= {op} if steps[2]["result"] != steps[4]["result"] else set()
+        assert {"create_timeline", "set_timeline"} < switched <= batch_preview.SWITCHES_TIMELINE, switched
+
+
+def test_only_the_last_argument_of_a_resolve_method_can_be_missing():
+    for name, op in ops.OPS.items():
+        if "." not in op.run:
+            declared = step._DECLARED.findall(op.params)
+            assert all(mark == ":" or default for _, mark, _, default, _ in declared[:-1]), name
 
 
 def _on_fresh_mock(s, patch, spec):

@@ -327,6 +327,10 @@ def test_doctor_auto_actions_without_mode_and_launch_timeout():
             doc = s.data("doctor", "--no-probe")
             assert doc["scriptingMode"] is None and doc["scriptingAutoActions"] == "Allow all (2)", doc
             assert any("Allow safe" in w for w in doc["warnings"]), doc
+            for mode, label, listed, words in ((0, "None (0)", "issues", "scripting is disabled"), (2, "Network (2)", "warnings", "any host")):
+                s.write(rel + "config.dat", f"System.Scripting.Mode = {mode}\n")
+                doc = s.data("doctor", "--no-probe")
+                assert doc["scriptingMode"] == label and any(words in text for text in doc[listed]), doc
 
         with Serval() as s:
             for name, outcome in (("pgrep", 0), ("open", 1)):
@@ -337,6 +341,20 @@ def test_doctor_auto_actions_without_mode_and_launch_timeout():
             late = s.call("launch", "--timeout", "1")
             assert late["ok"] is False and late["alreadyRunning"] is True and late["launched"] is False and late["connected"] is False, late
             assert late["errorDetail"]["code"] == "DAEMON_TIMEOUT" and late["error"] == late["errorDetail"]["message"], late
+
+
+def test_launch_starts_resolve_and_waits_until_it_answers():
+    if sys.platform != "darwin":
+        return
+    with Serval() as s:
+        for name, script in (("pgrep", "exit 1"), ("open", f"echo \"$@\" > '{s.path('opened')}'")):
+            os.chmod(s.write(name, f"#!/bin/sh\n{script}\n"), 0o700)
+        s.env["PATH"] = s.tmp + os.pathsep + os.environ["PATH"]
+        with open(s.env["SERVAL_MOCK_DVR"], "a", encoding="utf-8") as fh:
+            fh.write("\ncalls = []\ndef scriptapp(name):\n    calls.append(name)\n    return _INSTANCE if len(calls) > 1 else None\n")
+        res = s.call("launch", "--timeout", "20")
+        assert [res[key] for key in ("ok", "alreadyRunning", "launched", "connected")] == [True, False, True, True], res
+        assert s.read(s.path("opened")) == "-a DaVinci Resolve\n"
 
 
 def test_launch_reports_why_it_could_not_connect():

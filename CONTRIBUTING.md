@@ -19,7 +19,7 @@ On Windows, use `python` instead of `python3`. All three commands must pass befo
 | Path | Contents |
 |---|---|
 | `src/` | The Rust CLI. It parses commands, starts and talks to the daemon, and formats output. |
-| `daemon/` | The resident ResolvePython daemon. It runs every Resolve API call. Operations for `serval do` are registered in `OPS` in `daemon/ops.py`. |
+| `daemon/` | The resident ResolvePython daemon. It runs every Resolve API call, and the search behind `serval api`. Operations for `serval do` are listed in `OPS` in `daemon/ops.py`. |
 | `tests/` | End-to-end tests. `test_serval.py` runs all of them against the mock Resolve; add a new test module to its list. |
 | `SKILL.md` | The Agent Skill. `skills/serval/SKILL.md` must be an identical copy, and a test checks this. |
 | `.claude-plugin/` | Claude Code plugin and marketplace manifests. |
@@ -35,11 +35,18 @@ On Windows, use `python` instead of `python3`. All three commands must pass befo
 
 ## Adding an operation
 
-1. Write the function in the matching daemon module (`item_ops.py` for timeline items, `timeline_ops.py` for timeline-wide actions).
-2. Register it in `OPS` in `daemon/ops.py` with `_standard(...)`. Declare required fields, numeric fields, flags, and aliases there so that input is checked before Resolve is called. A dry run then returns a preview without changing anything. Use `_item_op(...)` for an op that falls back to the clip at the playhead.
-3. Get the timeline only through `get_timeline`, which lets a dry run follow timeline switches in a batch. If the op can create, move, or rename something a later op looks up, add it to `_NEEDS` in `daemon/batch_preview.py`. Raise `Unmet` for a lookup that such an earlier op could satisfy, and `ServalError` for one that no op can. If it creates a timeline, also add it to `_created_timeline` in `daemon/do_cmd.py`, which dry runs and `--snapshot` use; if it only makes another timeline current, add it to `_next_preview_state`.
-4. Add the Resolve methods it calls to `tests/mock_resolve.py`, add a row to `_rows` in `tests/test_ops.py`, and add a test for its behavior.
-5. Document it in `SKILL.md` and copy the file to `skills/serval/SKILL.md`.
+1. If the op is a single call of a Resolve method, add it to `OPS` in `daemon/ops.py` with `_methods(...)`: the name of the method, then its parameters in order. They are passed by position, so only the last one may be optional without a default. Otherwise write a function in the matching daemon module (`item_ops.py` for clips, `timeline_ops.py` for timelines, tracks, bins, and the render queue) and add it with `_ours(...)`.
+2. Declare the parameters in `OPS`: `name:kind` if required, `name?kind=default` if optional, then any `|alias`. `read_params` in `daemon/step.py` lists the kinds and checks the input before the op runs.
+3. The function gets a `Step` (`daemon/step.py`): the parameters as a dict, and `s.timeline`, `s.targets`, `s.project`, `s.pool`, and `s.media_index`, which are looked up when first used. Get another timeline only through `get_timeline`, which lets a dry run follow timeline switches in a batch.
+4. Choose the first argument of `_ours`. With `plain`, `clips`, or `graphs`, a dry run reports the preview without calling the function. With `own`, the function checks what it needs and returns `s.planned()` when `s.dry` is set.
+5. Read values with `read` from `daemon/bridge.py`. It takes them as one tree and, where it can, gets them all with one script inside Resolve. Make a change with `call(obj, "Method", ...)`, which reports a method that this version of Resolve lacks.
+6. If the op creates, moves, or renames something that a later op looks up, add it to `_NEEDS` in `daemon/batch_preview.py`. Dry runs use that table, and a batch uses it to drop what it remembers. If a lookup of your op could be satisfied by an earlier op, pass `need=` to its `ServalError`. If the op creates a timeline, add it to `_new_timeline` in `daemon/do_cmd.py`; if it makes another timeline current, add it to `_record`. In both cases also add it to `SWITCHES_TIMELINE` in `daemon/batch_preview.py`, after which a batch asks Resolve again for the current timeline.
+7. Add the Resolve methods it calls to `tests/mock_resolve.py`, add a row to `_rows` in `tests/test_ops.py`, and add a test for its behavior.
+8. Document it in `SKILL.md` and copy the file to `skills/serval/SKILL.md`.
+
+## Changing what the daemon reads
+
+`read` in `daemon/bridge.py` runs a Lua script inside Resolve where that was tested, and makes the same calls one by one elsewhere. The mock has no Lua. `test_the_lua_script_reads_what_single_calls_read` runs the script with the LuaJIT that comes with Resolve, and does nothing on a machine without one, such as the CI runners. After a change to the script, also run a few read-only commands against Resolve with `SERVAL_LUA=1` and `SERVAL_LUA=0` and compare the replies. If the script fails, the daemon log says so and the daemon makes single calls.
 
 ## Releases
 
