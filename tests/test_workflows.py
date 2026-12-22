@@ -102,6 +102,70 @@ result = {'linked': [x.GetUniqueId() for x in v10.GetLinkedItems()], 'color': v1
         assert vl == {"linked": ["a1-0"], "color": "Green", "tl": "Main Cut"}, vl
 
 
+def _take_op(**mapping):
+    return {"op": "add_take_conform", "mappings": [{"target": "V1:0", **mapping}]}
+
+
+def test_add_take_conform_checks_frames_while_planning():
+    good = {"target": "V3:0", "newMediaName": "A003_50P_RAW.MOV"}
+    with Serval() as s:
+        for frames in ({"startFrame": "01:00:01:00"}, {"startFrame": 0, "endFrame": "48"}, {"startFrame": True}, {"endFrame": 144}):
+            for flags in (["--dry-run"], []):
+                bad = {"target": "V1:0", "newMediaName": "A001_RAW.MOV", **frames}
+                err = s.fails({"op": "add_take_conform", "mappings": [good, bad]}, "INVALID_PARAMS", *flags)
+                assert "Mapping #1" in err["error"], err
+        assert s.exec("result = timeline.GetItemListInTrack('video', 3)[0].GetTakesCount()") == 0
+
+
+def test_add_take_conform_warns_when_timecode_cannot_align():
+    with Serval() as s:
+        row = s.op(_take_op(newMediaName="A003_50P_RAW.MOV"), "--dry-run")["plan"][0]
+        assert row["startFrame"] is None and "no_tc_alignment" in row["warnings"][0], row
+        aligned = s.op(_take_op(newMediaName="A001_RAW.MOV"), "--dry-run")["plan"][0]
+        by_offset = s.op(_take_op(newMediaName="A003_50P_RAW.MOV", useLeftOffset=True), "--dry-run")["plan"][0]
+        assert aligned["warnings"] == by_offset["warnings"] == [] and by_offset["startFrame"] == 48, (aligned, by_offset)
+        assert "no_tc_alignment" in s.op(_take_op(newMediaName="A003_50P_RAW.MOV"))["succeeded"][0]["warnings"][0]
+
+
+def test_add_take_conform_relinks_and_keeps_results_when_add_take_fails():
+    state = "result = [i.GetUniqueId() for i in timeline.GetItemListInTrack('video', 1)[0].GetLinkedItems()]"
+    with Serval() as s:
+        for failure, error in (("return False", "AddTake returned False"), ("raise ValueError('bad extents')", "ValueError: bad extents")):
+            s.exec(f"def add(*a):\n    {failure}\ntimeline.GetItemListInTrack('video', 1)[0].AddTake = add")
+            res = s.op({"op": "add_take_conform", "mappings": [
+                {"target": "V1:0", "newMediaName": "A001_RAW.MOV"},
+                {"target": "V3:0", "newMediaName": "A003_50P_RAW.MOV"},
+            ], "skipIfMatched": False})
+            assert res["succeededCount"] == 1 and res["failed"][0]["id"] == "v1-0" and error in res["failed"][0]["error"], res
+            assert s.exec(state) == ["a1-0"]
+
+
+def test_add_take_conform_leaves_transitions_alone():
+    with Serval() as s:
+        s.exec("timeline.GetItemListInTrack('video', 1)[1]._mpi = project._mpis['proxy']")
+        track = {"op": "add_take_conform", "mappings": [{"target": {"track": "V1"}, "newMediaName": "A001_RAW.MOV"}]}
+        assert [r["id"] for r in s.op(track, "--dry-run")["plan"]] == ["v1-0", "v1-1", "v1-2"]
+        s.exec("""
+clip = timeline.GetItemListInTrack('video', 1)[0]
+real = clip.AddTake
+def drops_transition(*a):
+    timeline._tracks['video'][1].pop(1)
+    return real(*a)
+clip.AddTake = drops_transition
+""")
+        res = s.op(_take_op(newMediaName="A001_RAW.MOV"))
+        assert res["transitionsBefore"] == {"V1": 1} and res["transitionsAfter"] == {} and res["transitionsDelta"] == {"V1": -1}, res
+
+
+def test_conform_audit_lists_close_frame_rates_and_untranslated_compounds():
+    with Serval() as s:
+        s.exec("project._mpis['raw']._props['FPS'] = '23.976'\nproject._mpis['compound']._props['Type'] = 'Verbundclip'")
+        audit = s.data("audit")
+        assert {"v2-frz", "v2-neg"} <= {r["id"] for r in audit["fpsMismatch"]}, audit["fpsMismatch"]
+        assert [r["id"] for r in audit["compounds"]] == ["v2-comp", "a1-comp"], audit["compounds"]
+        assert [r["id"] for r in audit["offline"]] == ["v1-0", "a1-0"], audit["offline"]
+
+
 def test_replace_clip_safe():
     with Serval() as s:
         new_rev = s.write("A002_REV_UPSCALED.mov", b"upscaled")
