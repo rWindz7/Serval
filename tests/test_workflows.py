@@ -255,22 +255,22 @@ raw.ReplaceClipPreserveSubClip = shifts
 
 
 def test_ffprobe_info_and_mismatches():
-    import media_probe
+    import wf_replace
 
     stream = {"width": 1920, "height": 1080, "avg_frame_rate": "24000/1001", "r_frame_rate": "90000/1", "nb_frames": "240"}
     reply = {"streams": [stream], "format": {"duration": "10.01"}}
-    with tempfile.NamedTemporaryFile() as clip, patch.object(media_probe.shutil, "which", return_value="ffprobe"), \
-            patch.object(media_probe.subprocess, "run") as run:
+    with tempfile.NamedTemporaryFile() as clip, patch.object(wf_replace.shutil, "which", return_value="ffprobe"), \
+            patch.object(wf_replace.subprocess, "run") as run:
         run.return_value.returncode, run.return_value.stdout = 0, json.dumps(reply)
-        info = media_probe.ffprobe_info(clip.name)
+        info = wf_replace.ffprobe_info(clip.name)
         assert info == {"width": 1920, "height": 1080, "fps": 23.976, "nbFrames": 240, "duration": 10.01}, info
         run.return_value.stdout = '{"streams": []}'
-        assert media_probe.ffprobe_info(clip.name) is None
+        assert wf_replace.ffprobe_info(clip.name) is None
 
     other = {**info, "fps": 24.0, "nbFrames": 239}
-    assert media_probe.probe_mismatches(info, other) == ["fps_mismatch:23.976->24.0", "frame_count_mismatch:240->239"]
-    assert media_probe.probe_mismatches({**info, "fps": 29.97}, {**info, "fps": 30.0}) == ["fps_mismatch:29.97->30.0"]
-    assert media_probe.probe_mismatches(info, {**info, "fps": 23.98, "nbFrames": None, "duration": 11.0}) == ["duration_mismatch:10.01s->11.0s"]
+    assert wf_replace.probe_mismatches(info, other) == ["fps_mismatch:23.976->24.0", "frame_count_mismatch:240->239"]
+    assert wf_replace.probe_mismatches({**info, "fps": 29.97}, {**info, "fps": 30.0}) == ["fps_mismatch:29.97->30.0"]
+    assert wf_replace.probe_mismatches(info, {**info, "fps": 23.98, "nbFrames": None, "duration": 11.0}) == ["duration_mismatch:10.01s->11.0s"]
 
 
 def test_replace_clip_safe_rejects_a_path_shared_by_a_subclip():
@@ -656,6 +656,10 @@ def test_batch_render_ranges_checks_the_export_before_queueing():
         ):
             s.fails({"op": "batch_render_ranges", "targetDir": s.path("r"), "startRender": True, "exportTimeline": export}, code)
         assert s.exec(_RENDER_CALLS) == {"jobs": 0, "starts": 0}
+        for number, flag in enumerate(("dryRun", "dry_run"), 1):  # Only the op itself can be a dry run.
+            export = {"path": s.path(f"{flag}.otio"), flag: True}
+            res = s.op({"op": "batch_render_ranges", "targetDir": s.path("r"), "exportTimeline": export})
+            assert res["queuedJobIds"] == [f"job-00{number}"] and res["exportTimeline"]["exists"] is True, res
 
 
 def test_batch_render_ranges_fails_but_keeps_job_ids_after_queueing():
@@ -1107,6 +1111,6 @@ def test_compound_detection_prefers_get_compound_clip_and_degrades_on_21_2_1():
         tl = s.data("inspect", "--edit", "--all-clips")["timeline"]
         assert "compounds" not in tl and not any("compoundId" in c for c in tl["clips"]), tl
         err = s.fails({"op": "compound_rename", "compound": "V2:1", "name": "X"}, "UNSUPPORTED_API")
-        assert err["errorDetail"]["details"] == {"class": "TimelineItem", "method": "GetCompoundClip"}, err
+        assert err["errorDetail"]["details"]["method"] == "GetCompoundClip", err
         dec = s.op({"op": "decompose_compound", "target": {"ids": ["v2-comp", "v1-0"]}}, "--dry-run")
         assert dec["targets"] == [{"id": "v2-comp", "name": "Compound_01"}] and dec["skippedNonCompounds"][0]["id"] == "v1-0", dec

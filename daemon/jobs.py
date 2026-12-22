@@ -1,25 +1,13 @@
-from __future__ import annotations
-
 import difflib
-from typing import Any, Dict, List
 
-from item_ops import apply_to_items
-from media_pool import MediaPoolIndex
-from resolve_core import (
-    ServalError,
-    Unmet,
-    abs_path,
-    get_project,
-    get_timeline,
-    iter_values,
-    obj_key,
-    require,
-    resolve_method,
-    resolve_target_items,
-    safe,
-)
+from bridge import NAMES, SELF, read
+from errors import ServalError, bad
+from item_ops import each, given
+from resolve_core import abs_path, call, safe, values
+from step import read_params
+from timeline_ops import on_batch_timeline, only_current_timeline
 
-PROJECT_JOB_GETTERS = {
+_STATUS = {
     "sceneCuts": "GetDetectSceneCutsStatus",
     "subtitles": "GetCreateSubtitlesFromAudioStatus",
     "transcription": "GetTranscribeAudioStatus",
@@ -27,146 +15,98 @@ PROJECT_JOB_GETTERS = {
     "smartReframe": "GetSmartReframeStatus",
     "slateAnalysis": "GetAnalyzeForSlateStatus",
 }
+_FAILED_EXPORTS = {"Render Failed", "Render Cancelled", "Upload Failed", "Upload Cancelled", "Unexpected"}
 
-_QUICK_EXPORT_FAILED = {"Render Failed", "Render Cancelled", "Upload Failed", "Upload Cancelled", "Unexpected"}
 
-
-def _status(owner: Any, getter: str, *args: Any) -> Any:
+def _status(owner, name, *args, known=None):
+    """What the method returns, `known` if that was read before, or else the reason why there is nothing."""
     try:
-        return resolve_method(owner, getter)(*args)
-    except ServalError as exc:
-        return {"error": exc.to_dict()}
+        return call(owner, name, *args) if known is None else known
+    except ServalError as error:
+        return {"error": error.to_dict()}
 
 
-def job_status(proj: Any, job: str) -> Any:
-    return _status(proj, PROJECT_JOB_GETTERS[job])
-
-
-def cmd_jobs(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
-    proj = get_project(resolve)
-    out: Dict[str, Any] = {job: job_status(proj, job) for job in PROJECT_JOB_GETTERS}
-    storage = safe(lambda: resolve.GetMediaStorage())
-    out["clone"] = _status(storage, "GetCloneStatus") if storage is not None else None
-    out["render"] = {
-        str(job["JobId"]): _status(proj, "GetRenderJobStatus", job["JobId"])
-        for job in iter_values(safe(proj.GetRenderJobList))
-        if isinstance(job, dict) and job.get("JobId")
+def jobs(s):
+    project = _STATUS | {"project": SELF, "queue": "GetRenderJobList"}
+    found = read(s.resolve, {
+        "manager": ("GetProjectManager", {"open": ("GetCurrentProject", project)}),
+        "storage": ("GetMediaStorage", {"storage": SELF, "clone": "GetCloneStatus"}),
+    })
+    project, storage = (found["manager"] or {}).get("open") or {}, found["storage"]
+    s.open.project = project.get("project")
+    queue = {str(job["JobId"]): job["JobId"] for job in values(project.get("queue")) if isinstance(job, dict) and job.get("JobId")}
+    render = read(s.project, {key: ("GetRenderJobStatus", job) for key, job in queue.items()})
+    return {
+        **{job: _status(s.project, name, known=project[job]) for job, name in _STATUS.items()},
+        "clone": storage and _status(storage["storage"], "GetCloneStatus", known=storage["clone"]),
+        "render": {key: _status(s.project, "GetRenderJobStatus", job, known=render[key]) for key, job in queue.items()},
     }
-    return out
 
 
-def op_detect_scene_cuts(resolve: Any, spec: Dict[str, Any]) -> Any:
-    proj = get_project(resolve)
-    tl = get_timeline(resolve, spec.get("timeline"), proj=proj)
-    started = bool(resolve_method(tl, "DetectSceneCuts")())
-    return {"ok": started, "started": started, "status": job_status(proj, "sceneCuts")}
+def _started(s, started, job):
+    return {"ok": bool(started), "started": bool(started), "status": _status(s.project, _STATUS[job])}
 
 
-def op_create_subtitles(resolve: Any, spec: Dict[str, Any]) -> Any:
-    proj = get_project(resolve)
-    tl = get_timeline(resolve, spec.get("timeline"), proj=proj)
-    opts = spec.get("options")
-    fn = resolve_method(tl, "CreateSubtitlesFromAudio")
-    started = bool(fn(opts) if opts else fn())
-    return {"ok": started, "started": started, "status": job_status(proj, "subtitles")}
+def detect_scene_cuts(s):
+    return _started(s, call(s.timeline, "DetectSceneCuts"), "sceneCuts")
 
 
-def check_media_target(op: str, spec: Dict[str, Any]) -> None:
-    media = spec.get("media")
-    if media is None:
-        return
-    if spec.get("target") is not None:
-        raise ServalError(f"{op} takes either 'media' or 'target', not both", code="INVALID_PARAMS")
-    if not isinstance(media, list) or not media or not all(isinstance(m, (str, dict)) and m for m in media):
-        raise ServalError(
-            f"{op} 'media' must be a non-empty list of clip names or {{mediaId|mediaName|mediaPath}} objects",
-            code="INVALID_PARAMS",
-        )
+def create_subtitles(s):
+    return _started(s, call(s.timeline, "CreateSubtitlesFromAudio", *given(s, "options")), "subtitles")
 
 
-def media_items(resolve: Any, spec: Dict[str, Any]) -> List[Any]:
-    if spec.get("media") is not None:
-        index = MediaPoolIndex(get_project(resolve).GetMediaPool())
-        return list({obj_key(mpi): mpi for mpi in (index.find_entry(ref) for ref in spec["media"])}.values())
-    items = resolve_target_items(get_timeline(resolve, spec.get("timeline")), spec.get("target"))
-    mpis = {obj_key(mpi): mpi for mpi in (safe(it.GetMediaPoolItem) for it in items) if mpi is not None}
-    if not mpis:
-        raise Unmet("Target timeline items have no media pool clips", code="TARGET_NOT_FOUND", kind="clip", target=spec.get("target"))
-    return list(mpis.values())
+def _media(s):
+    if "media" not in s:
+        used = [row["media"] for row in read(s.targets, {"media": ("GetMediaPoolItem", NAMES | {"clip": SELF})}) if row["media"]]
+        if not used:
+            raise ServalError("The target clips have no media pool clips", "TARGET_NOT_FOUND", need=("clip", s.get("target")))
+    else:
+        read_params(s["op"], s, "media:list")
+        if "target" in s or not all(isinstance(entry, (str, dict)) and entry for entry in s["media"]):
+            raise bad("'media' must list clip names or {mediaId|mediaName|mediaPath} objects, and cannot be combined with 'target'")
+        used = map(s.media_index.find_entry, s["media"])
+    return list({row["id"]: row["clip"] for row in used}.values())
 
 
-def check_renders_current(op: str, spec: Dict[str, Any]) -> None:
-    if spec.get("timeline") is not None:
-        raise ServalError(
-            f"{op} renders the current timeline and does not take 'timeline'",
-            code="INVALID_PARAMS",
-            fix='Run {"op": "set_timeline", "name": "..."} before it in the same batch.',
-        )
+def _each_media(s, method, *args):
+    clips = _media(s)
+    return s.planned(clips) if s.dry else each(clips, lambda clip: call(clip, method, *args))
 
 
-def op_transcribe(resolve: Any, spec: Dict[str, Any]) -> Any:
-    args = () if spec.get("speakerDetection") is None else (spec["speakerDetection"],)
-    res = apply_to_items(media_items(resolve, spec), lambda mpi: resolve_method(mpi, "TranscribeAudio")(*args))
-    res["status"] = job_status(get_project(resolve), "transcription")
-    return res
+def transcribe(s):
+    out = _each_media(s, "TranscribeAudio", *given(s, "speakerDetection"))
+    return out if s.dry else out | {"status": _status(s.project, _STATUS["transcription"])}
 
 
-def op_clear_transcription(resolve: Any, spec: Dict[str, Any]) -> Any:
-    return apply_to_items(media_items(resolve, spec), lambda mpi: resolve_method(mpi, "ClearTranscription")())
+def clear_transcription(s):
+    return _each_media(s, "ClearTranscription")
 
 
-def op_get_transcription(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-    items: List[Dict[str, Any]] = []
-    for mpi in media_items(resolve, spec):
-        fn = resolve_method(mpi, "GetTranscription")
-        data = fn(True) if spec.get("useNestedClipTranscription") else fn()
-        items.append({"id": safe(mpi.GetUniqueId), "name": safe(mpi.GetName), "transcription": data})
-    return {"items": items}
+def get_transcription(s):
+    clips = _media(s)
+    if s.dry:
+        return s.planned(clips)
+    nested = [True] if s["useNestedClipTranscription"] else []
+    return {"items": [read(clip, NAMES) | {"transcription": call(clip, "GetTranscription", *nested)} for clip in clips]}
 
 
-def _quick_export_request(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-    proj = get_project(resolve)
-    preset = spec["preset"]
-    presets = [str(p) for p in iter_values(resolve_method(proj, "GetQuickExportRenderPresets")())]
+def quick_export(s):
+    only_current_timeline(s)
+    if type(s.get("videoQuality", 0)) is not int:
+        raise bad(f"Parameter 'videoQuality' must be an integer, got {s['videoQuality']!r}")
+    preset = s["preset"]
+    presets = [str(name) for name in values(call(s.project, "GetQuickExportRenderPresets"))]
     if preset not in presets:
-        suggestions = difflib.get_close_matches(preset, presets, n=3, cutoff=0.4)
-        raise ServalError(
-            f"Unknown Quick Export preset {preset!r}",
-            code="INVALID_PARAMS",
-            fix=f"Did you mean: {', '.join(suggestions)}?" if suggestions else "Use one of the names in details.presets.",
-            details={"presets": presets},
-        )
-    settings: Dict[str, Any] = {}
-    if spec.get("targetDir") is not None:
-        target_dir = require(spec, "targetDir", str)
-        if target_dir.strip():
-            settings["TargetDir"] = abs_path(target_dir)
-    for key, api_key, kind in (("customName", "CustomName", str), ("videoQuality", "VideoQuality", int), ("enableUpload", "EnableUpload", bool)):
-        if spec.get(key) is not None:
-            settings[api_key] = require(spec, key, kind)
-    timeline_name = safe(get_timeline(resolve, proj=proj).GetName)
-    return {"project": proj, "preset": preset, "settings": settings, "timeline": timeline_name}
-
-
-def preview_quick_export(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-    req = _quick_export_request(resolve, spec)
-    return {
-        "dryRun": True,
-        "op": spec["op"],
-        "wouldExecute": True,
-        "preset": req["preset"],
-        "settings": req["settings"],
-        "timeline": req["timeline"],
-    }
-
-
-def op_quick_export(resolve: Any, spec: Dict[str, Any]) -> Any:
-    req = _quick_export_request(resolve, spec)
-    status = resolve_method(req["project"], "RenderWithQuickExport")(req["preset"], req["settings"])
+        close = difflib.get_close_matches(preset, presets, n=3, cutoff=0.4) or presets
+        raise bad(f"Unknown Quick Export preset {preset!r}", f"Use one of: {', '.join(close)}.", details={"presets": presets})
+    names = {"customName": "CustomName", "videoQuality": "VideoQuality", "enableUpload": "EnableUpload"}
+    settings = {name: s[key] for key, name in names.items() if key in s}
+    if s.get("targetDir", "").strip():
+        settings["TargetDir"] = abs_path(s["targetDir"])
+    timeline = safe(s.timeline.GetName)
+    if s.dry:
+        return s.planned() | {"preset": preset, "settings": settings, "timeline": timeline}
+    with on_batch_timeline(s):
+        status = call(s.project, "RenderWithQuickExport", preset, settings)
     job = status.get("JobStatus") if isinstance(status, dict) else None
-    return {
-        "ok": job is not None and job not in _QUICK_EXPORT_FAILED,
-        "preset": req["preset"],
-        "timeline": req["timeline"],
-        "status": status,
-    }
+    return {"ok": job is not None and job not in _FAILED_EXPORTS, "preset": preset, "timeline": timeline, "status": status}

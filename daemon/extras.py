@@ -1,72 +1,43 @@
-from __future__ import annotations
-
-from typing import Any, Dict, List
-
-from resolve_core import ServalError, iter_values, resolve_method
+from errors import ServalError, bad
+from resolve_core import call, values
 
 _IN_PROGRESS = ("downloading", "installing")
-_SKIP_STATUSES = ("installed", *_IN_PROGRESS)
-_FIELDS = ("name", "status", "description", "downloadSize", "installedSize")
+_FIELDS = ("status", "description", "downloadSize", "installedSize")
 
 
-def _packages(resolve: Any) -> List[Dict[str, Any]]:
-    packages = []
-    for raw in iter_values(resolve_method(resolve, "GetExtrasPackages")()):
-        if not isinstance(raw, dict) or not raw.get("name"):
-            continue
-        pkg = {k: raw[k] for k in _FIELDS if raw.get(k) not in (None, "")}
-        if pkg.get("description") == pkg["name"]:
-            pkg.pop("description")
-        if raw.get("status") in _IN_PROGRESS and raw.get("progress") is not None:
-            pkg["progress"] = raw["progress"]
-        packages.append(pkg)
-    return packages
+def _packages(s):
+    found = []
+    for package in values(call(s.resolve, "GetExtrasPackages")):
+        if isinstance(package, dict) and package.get("name"):
+            useless = (None, "", package["name"])  # The description often repeats the name.
+            fields = _FIELDS + ("progress",) * (package.get("status") in _IN_PROGRESS)
+            found.append({"name": package["name"]} | {key: package[key] for key in fields if package.get(key) not in useless})
+    return found
 
 
-def cmd_extras(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
-    packages = _packages(resolve)
-    return {
-        "count": len(packages),
-        "installed": sum(1 for p in packages if p.get("status") == "installed"),
-        "packages": packages,
-    }
+def extras(s):
+    packages = _packages(s)
+    installed = sum(package.get("status") == "installed" for package in packages)
+    return {"count": len(packages), "installed": installed, "packages": packages}
 
 
-def _find(resolve: Any, name: str) -> Dict[str, Any]:
-    packages = _packages(resolve)
-    match = next((p for p in packages if p["name"] == name), None)
-    if match is None:
-        raise ServalError(
-            f"No Extras package named {name!r}",
-            code="TARGET_NOT_FOUND",
-            fix="Run `serval extras` for the exact names.",
-            details={"names": [p["name"] for p in packages][:50]},
-        )
-    return match
-
-
-def preview_install_extras(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-    pkg = _find(resolve, spec["name"])
-    return {
-        "dryRun": True,
-        "op": spec["op"],
-        "name": pkg["name"],
-        "status": pkg.get("status"),
-        "downloadSize": pkg.get("downloadSize"),
-        "wouldInstall": pkg.get("status") not in _SKIP_STATUSES,
-    }
-
-
-def op_install_extras(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-    if spec.get("confirmDownload") is not True:
-        raise ServalError(
+def install_extras(s):
+    if not s.dry and s.get("confirmDownload") is not True:
+        raise bad(
             "install_extras downloads packages that can be several gigabytes; it needs confirmDownload: true",
-            code="INVALID_PARAMS",
-            fix="Check downloadSize with `serval extras`, then pass \"confirmDownload\": true.",
+            'Check downloadSize with `serval extras`, then pass "confirmDownload": true.',
         )
-    pkg = _find(resolve, spec["name"])
-    status = pkg.get("status")
-    if status in _SKIP_STATUSES:
-        return {"ok": True, "name": pkg["name"], "skipped": True, "status": status}
-    queued = bool(resolve_method(resolve, "InstallExtrasPackage")(pkg["name"]))
-    return {"ok": queued, "name": pkg["name"], "queued": queued, "downloadSize": pkg.get("downloadSize")}
+    name, packages = s["name"], _packages(s)
+    package = next((package for package in packages if package["name"] == name), None)
+    if package is None:
+        fix = "Run `serval extras` for the exact names."
+        names = [package["name"] for package in packages]
+        raise ServalError(f"No Extras package named {name!r}", "TARGET_NOT_FOUND", fix, details={"names": names[:50]})
+    status, size = package.get("status"), package.get("downloadSize")
+    there = status in ("installed", *_IN_PROGRESS)
+    if s.dry:
+        return {"dryRun": True, "op": s["op"], "name": name, "status": status, "downloadSize": size, "wouldInstall": not there}
+    if there:
+        return {"ok": True, "name": name, "skipped": True, "status": status}
+    queued = bool(call(s.resolve, "InstallExtrasPackage", name))
+    return {"ok": queued, "name": name, "queued": queued, "downloadSize": size}

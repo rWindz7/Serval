@@ -1,401 +1,216 @@
-const MAX_DEPTH: usize = 128;
+use std::fmt::Display;
 
-pub enum Json<'a> {
-    Raw(&'a str),
-    Arr(Vec<Json<'a>>),
-    Obj(Vec<(&'a str, Json<'a>)>),
+const MAX_DEPTH: usize = 128;
+const ESCAPES: [(char, char); 7] = [
+    ('"', '"'),
+    ('\\', '\\'),
+    ('n', '\n'),
+    ('r', '\r'),
+    ('t', '\t'),
+    ('b', '\x08'),
+    ('f', '\x0c'),
+];
+
+pub struct Json<'a> {
+    src: &'a str,
+    pos: usize,
+    depth: usize,
+    pub pretty: Option<String>,
+    fields: Vec<(&'a str, &'a str)>,
+}
+
+pub fn check<'a>(src: &'a str, open: &str, pretty: Option<String>) -> Result<Json<'a>, String> {
+    let mut json = Json {
+        src,
+        pos: 0,
+        depth: 0,
+        pretty,
+        fields: Vec::new(),
+    };
+    let opened = json
+        .next()
+        .is_some_and(|first| open.as_bytes().contains(&first));
+    if opened && json.value().is_some() && json.next().is_none() {
+        return Ok(json);
+    }
+    Err(format!(
+        "invalid JSON at byte {} (must start with {open} and nest at most {MAX_DEPTH} levels)",
+        json.pos
+    ))
+}
+
+pub fn find<'a>(src: &'a str, path: &[&str]) -> Option<&'a str> {
+    path.iter()
+        .try_fold(src, |src, key| check(src, "{", None).ok()?.get(key))
 }
 
 impl<'a> Json<'a> {
-    pub fn get(&self, key: &str) -> Option<&Json<'a>> {
-        match self {
-            Json::Obj(fields) => fields
-                .iter()
-                .rev()
-                .find(|(k, _)| &k[1..k.len() - 1] == key)
-                .map(|(_, v)| v),
-            _ => None,
-        }
-    }
-
-    pub fn raw(&self) -> Option<&'a str> {
-        match self {
-            Json::Raw(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    pub fn is_true(&self) -> bool {
-        self.raw() == Some("true")
-    }
-
-    pub fn compact(&self) -> String {
-        let mut out = String::new();
-        self.write(&mut out, None);
-        out
-    }
-
-    fn write(&self, out: &mut String, indent: Option<usize>) {
-        match self {
-            Json::Raw(s) => out.push_str(s),
-            Json::Arr(items) => write_seq(out, indent, ('[', ']'), items, |out, v, ind| {
-                v.write(out, ind)
-            }),
-            Json::Obj(fields) => write_seq(out, indent, ('{', '}'), fields, |out, (k, v), ind| {
-                out.push_str(k);
-                out.push_str(if ind.is_some() { ": " } else { ":" });
-                v.write(out, ind);
-            }),
-        }
-    }
-}
-
-fn write_seq<T>(
-    out: &mut String,
-    indent: Option<usize>,
-    (open, close): (char, char),
-    items: &[T],
-    write_item: impl Fn(&mut String, &T, Option<usize>),
-) {
-    out.push(open);
-    if items.is_empty() {
-        out.push(close);
-        return;
-    }
-    let inner = indent.map(|d| d + 1);
-    for (i, item) in items.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        if let Some(d) = inner {
-            newline(out, d);
-        }
-        write_item(out, item, inner);
-    }
-    if let Some(d) = indent {
-        newline(out, d);
-    }
-    out.push(close);
-}
-
-fn newline(out: &mut String, depth: usize) {
-    out.push('\n');
-    for _ in 0..depth {
-        out.push_str("  ");
-    }
-}
-
-pub fn parse(src: &str) -> Result<Json<'_>, String> {
-    let mut p = Parser {
-        src,
-        bytes: src.as_bytes(),
-        pos: 0,
-        depth: 0,
-    };
-    let value = p.parse_value()?;
-    p.ensure_eof()?;
-    Ok(value)
-}
-
-pub fn parse_object<'a>(src: &'a str, not_object: &str) -> Result<Json<'a>, String> {
-    parse_starting_with(src, b"{", not_object)
-}
-
-pub fn parse_container(src: &str) -> Result<Json<'_>, String> {
-    parse_starting_with(src, b"{[", "Payload must be a single JSON array or object")
-}
-
-fn parse_starting_with<'a>(src: &'a str, open: &[u8], err: &str) -> Result<Json<'a>, String> {
-    let first = src
-        .bytes()
-        .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
-    if !first.is_some_and(|b| open.contains(&b)) {
-        return Err(err.into());
-    }
-    parse(src)
-}
-
-#[derive(Default)]
-pub struct Obj(Vec<(&'static str, String)>);
-
-impl Obj {
-    pub fn raw(mut self, key: &'static str, json: impl std::fmt::Display) -> Self {
-        self.0.push((key, json.to_string()));
-        self
-    }
-
-    pub fn str(self, key: &'static str, value: &str) -> Self {
-        self.raw(key, escape(value))
-    }
-
-    pub fn opt_str(self, key: &'static str, value: Option<String>) -> Self {
-        self.raw(key, value.as_deref().map_or_else(|| "null".into(), escape))
-    }
-
-    pub fn has(&self, key: &str) -> bool {
-        self.0.iter().any(|(k, _)| *k == key)
-    }
-
-    pub fn build(&self) -> String {
-        let fields: Vec<String> = self
-            .0
+    pub fn get(&self, key: &str) -> Option<&'a str> {
+        self.fields
             .iter()
-            .map(|(k, v)| format!("{}:{v}", escape(k)))
-            .collect();
-        format!("{{{}}}", fields.join(","))
+            .rfind(|(name, _)| *name == key)
+            .map(|(_, value)| *value)
     }
-}
 
-pub fn pretty(src: &str) -> Result<String, String> {
-    let value = parse(src)?;
-    let mut out = String::new();
-    value.write(&mut out, Some(0));
-    Ok(out)
-}
+    fn next(&mut self) -> Option<u8> {
+        let rest = &self.src.as_bytes()[self.pos..];
+        self.pos += rest.iter().take_while(|b| b" \t\n\r".contains(b)).count();
+        self.src.as_bytes().get(self.pos).copied()
+    }
 
-struct Parser<'a> {
-    src: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
-    depth: usize,
-}
-
-impl<'a> Parser<'a> {
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() {
-            match self.bytes[self.pos] {
-                b' ' | b'\t' | b'\n' | b'\r' => self.pos += 1,
-                _ => break,
-            }
+    fn emit(&mut self, text: &str) {
+        if let Some(out) = &mut self.pretty {
+            out.push_str(text);
         }
     }
 
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
+    fn new_line(&mut self) {
+        self.emit("\n");
+        (0..self.depth).for_each(|_| self.emit("  "));
     }
 
-    fn parse_string(&mut self) -> Result<&'a str, String> {
+    fn advance(&mut self, count: usize) {
+        self.emit(&self.src[self.pos..self.pos + count]);
+        self.pos += count;
+    }
+
+    fn eat(&mut self, any_of: &[u8]) -> Option<u8> {
+        let found = self
+            .src
+            .as_bytes()
+            .get(self.pos)
+            .copied()
+            .filter(|b| any_of.contains(b))?;
+        self.advance(1);
+        Some(found)
+    }
+
+    fn eat_while(&mut self, wanted: impl Fn(u8) -> bool) -> Option<usize> {
+        let count = self.src.as_bytes()[self.pos..]
+            .iter()
+            .take_while(|b| wanted(**b))
+            .count();
+        self.advance(count);
+        Some(count).filter(|count| *count > 0)
+    }
+
+    fn value(&mut self) -> Option<&'a str> {
+        let first = self.next()?;
         let start = self.pos;
-        if self.peek() != Some(b'"') {
-            return Err(format!("Expected '\"' at byte {}", self.pos));
-        }
-        self.pos += 1;
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            match b {
-                b'"' => {
-                    self.pos += 1;
-                    return Ok(&self.src[start..self.pos]);
-                }
-                b'\\' => {
-                    self.pos += 1;
-                    let Some(&esc) = self.bytes.get(self.pos) else {
-                        return Err("Unterminated escape sequence in JSON string".into());
-                    };
-                    match esc {
-                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {
-                            self.pos += 1;
-                        }
-                        b'u' => {
-                            self.pos += 1;
-                            if self.pos + 4 > self.bytes.len() {
-                                return Err(
-                                    "Incomplete \\uXXXX escape sequence in JSON string".into()
-                                );
-                            }
-                            for h in &self.bytes[self.pos..self.pos + 4] {
-                                if !h.is_ascii_hexdigit() {
-                                    return Err(format!(
-                                        "Invalid hex digit in \\uXXXX escape at byte {}",
-                                        self.pos
-                                    ));
-                                }
-                            }
-                            self.pos += 4;
-                        }
-                        _ => {
-                            return Err(format!(
-                                "Invalid JSON escape '\\{}' at byte {}",
-                                esc as char, self.pos
-                            ));
-                        }
-                    }
-                }
-                0x00..=0x1F => {
-                    return Err(format!(
-                        "Unescaped control character 0x{b:02x} in JSON string at byte {}",
-                        self.pos
-                    ));
-                }
-                _ => {
-                    self.pos += 1;
-                }
+        match first {
+            b'{' => self.items(b'}')?,
+            b'[' => self.items(b']')?,
+            b'"' => self.string()?,
+            b'-' | b'0'..=b'9' => self.number()?,
+            _ => {
+                let word = ["true", "false", "null"]
+                    .into_iter()
+                    .find(|word| self.src[start..].starts_with(word))?;
+                self.advance(word.len());
             }
         }
-        Err("Unterminated JSON string".into())
+        Some(&self.src[start..self.pos])
     }
 
-    fn eat_digits(&mut self) -> bool {
-        let start = self.pos;
-        while matches!(self.peek(), Some(b'0'..=b'9')) {
-            self.pos += 1;
-        }
-        self.pos > start
-    }
-
-    fn parse_number(&mut self) -> Result<&'a str, String> {
-        let start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        match self.peek() {
-            Some(b'0') => {
-                self.pos += 1;
-                if matches!(self.peek(), Some(b'0'..=b'9')) {
-                    return Err(format!("Leading zero in JSON number at byte {start}"));
-                }
-            }
-            Some(b'1'..=b'9') => {
-                self.eat_digits();
-            }
-            _ => return Err(format!("Invalid JSON number at byte {start}")),
-        }
-
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            if !self.eat_digits() {
-                return Err(format!(
-                    "Expected digit after decimal point at byte {}",
-                    self.pos
-                ));
-            }
-        }
-
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            if !self.eat_digits() {
-                return Err(format!(
-                    "Expected digit in JSON exponent at byte {}",
-                    self.pos
-                ));
-            }
-        }
-
-        Ok(&self.src[start..self.pos])
-    }
-
-    fn expect_literal(&mut self, lit: &'static str) -> Result<&'static str, String> {
-        if self.src[self.pos..].starts_with(lit) {
-            self.pos += lit.len();
-            Ok(lit)
-        } else {
-            Err(format!(
-                "Invalid JSON token at byte {} (expected {lit})",
-                self.pos
-            ))
-        }
-    }
-
-    fn parse_value(&mut self) -> Result<Json<'a>, String> {
-        self.skip_ws();
-        match self.peek() {
-            Some(b'{') => self
-                .parse_seq(b'}', |p| {
-                    let key = p.parse_string()?;
-                    p.skip_ws();
-                    if p.peek() != Some(b':') {
-                        return Err(format!("Expected ':' after object key at byte {}", p.pos));
-                    }
-                    p.pos += 1;
-                    Ok((key, p.parse_value()?))
-                })
-                .map(Json::Obj),
-            Some(b'[') => self.parse_seq(b']', Self::parse_value).map(Json::Arr),
-            Some(b'"') => self.parse_string().map(Json::Raw),
-            Some(b't') => self.expect_literal("true").map(Json::Raw),
-            Some(b'f') => self.expect_literal("false").map(Json::Raw),
-            Some(b'n') => self.expect_literal("null").map(Json::Raw),
-            Some(b'-' | b'0'..=b'9') => self.parse_number().map(Json::Raw),
-            Some(c) => Err(format!(
-                "Unexpected character '{}' (0x{c:02x}) at byte {}",
-                c as char, self.pos
-            )),
-            None => Err("Unexpected end of JSON input".into()),
-        }
-    }
-
-    fn parse_seq<T>(
-        &mut self,
-        close: u8,
-        mut item: impl FnMut(&mut Self) -> Result<T, String>,
-    ) -> Result<Vec<T>, String> {
-        if self.depth >= MAX_DEPTH {
-            return Err(format!("JSON nesting depth exceeds limit ({MAX_DEPTH})"));
-        }
+    fn items(&mut self, close: u8) -> Option<()> {
+        self.advance((self.depth < MAX_DEPTH).then_some(1)?);
         self.depth += 1;
-        self.pos += 1;
-        self.skip_ws();
-        let mut items = Vec::new();
-        if self.peek() == Some(close) {
-            self.pos += 1;
-            self.depth -= 1;
-            return Ok(items);
+        let is_empty = self.next()? == close;
+        let mut more = !is_empty;
+        while more {
+            self.new_line();
+            (close == b']' || self.next()? == b'"').then_some(())?;
+            let mut value = self.value()?;
+            if close == b'}' {
+                let key = &value[1..value.len() - 1];
+                self.next();
+                self.eat(b":")?;
+                self.emit(" ");
+                value = self.value()?;
+                self.fields
+                    .extend((self.depth == 1).then_some((key, value)));
+            }
+            self.next();
+            more = self.eat(b",").is_some();
         }
+        self.depth -= 1;
+        if !is_empty {
+            self.new_line();
+        }
+        self.eat(&[close]).map(drop)
+    }
+
+    fn string(&mut self) -> Option<()> {
+        self.eat(b"\"")?;
         loop {
-            self.skip_ws();
-            items.push(item(self)?);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(c) if c == close => {
-                    self.pos += 1;
-                    self.depth -= 1;
-                    return Ok(items);
-                }
-                _ => {
-                    let kind = if close == b'}' { "object" } else { "array" };
-                    return Err(format!(
-                        "Expected ',' or '{}' in JSON {kind} at byte {}",
-                        close as char, self.pos
-                    ));
-                }
+            self.eat_while(|b| b >= b' ' && b != b'"' && b != b'\\');
+            if self.eat(b"\"\\")? == b'"' {
+                return Some(());
+            }
+            if self.eat(b"\"\\/bfnrtu")? == b'u' {
+                (0..4).try_for_each(|_| self.eat(b"0123456789abcdefABCDEF").map(drop))?;
             }
         }
     }
 
-    fn ensure_eof(&mut self) -> Result<(), String> {
-        self.skip_ws();
-        if self.pos != self.bytes.len() {
-            return Err(format!(
-                "Trailing characters after JSON value at byte {}",
-                self.pos
-            ));
+    fn number(&mut self) -> Option<()> {
+        let is_digit = |b: u8| b.is_ascii_digit();
+        self.eat(b"-");
+        if self.eat(b"0").is_none() {
+            self.eat_while(is_digit)?;
         }
-        Ok(())
+        if self.eat(b".").is_some() {
+            self.eat_while(is_digit)?;
+        }
+        if self.eat(b"eE").is_some() {
+            self.eat(b"+-");
+            self.eat_while(is_digit)?;
+        }
+        Some(())
     }
 }
 
-pub fn escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
+pub fn quote(text: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in text.chars() {
+        match ESCAPES.iter().find(|(_, escaped)| *escaped == ch) {
+            Some((letter, _)) => out.extend(['\\', *letter]),
+            None if ch < ' ' => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            None => out.push(ch),
         }
     }
-    out.push('"');
-    out
+    out + "\""
+}
+
+pub fn quote_or_null(text: Option<impl Display>) -> String {
+    text.map_or_else(|| "null".into(), |text| quote(&text.to_string()))
+}
+
+/// The text of a checked JSON string, or `None` for any other value. The daemon writes no surrogate pairs.
+pub fn unquote(json: &str) -> Option<String> {
+    let mut rest = json.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(rest.len());
+    while let Some((plain, escaped)) = rest.split_once('\\') {
+        let kind = escaped.chars().next()?;
+        let (digits, after) = escaped[1..].split_at(if kind == 'u' { 4 } else { 0 });
+        let named = ESCAPES
+            .iter()
+            .find(|(letter, _)| *letter == kind)
+            .map_or(kind, |(_, ch)| *ch);
+        let code = u32::from_str_radix(digits, 16).ok();
+        out.push_str(plain);
+        out.push(code.map_or(named, |code| char::from_u32(code).unwrap_or('\u{fffd}')));
+        rest = after;
+    }
+    Some(out + rest)
+}
+
+pub fn object(fields: impl IntoIterator<Item = (impl Display, String)>) -> String {
+    let fields: Vec<String> = fields
+        .into_iter()
+        .map(|(key, value)| format!("\"{key}\":{value}"))
+        .collect();
+    format!("{{{}}}", fields.join(","))
 }
 
 #[cfg(test)]
@@ -403,61 +218,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compact_blocks_frame_injection_and_invalid_json() {
-        let compact = |s| parse_container(s).map(|v| v.compact());
-        let exploit = r#"[]},"cmd":"exec","args":{"code":"import os"},"_":{"a":0"#;
-        assert!(compact(exploit).is_err());
-
-        assert!(compact(r#"{"a":1}{"b":2}"#).is_err());
-        assert!(compact(r#"[] trailing"#).is_err());
-
-        assert!(compact("true").is_err());
-        assert!(compact("123").is_err());
-        assert!(compact("\"hello\"").is_err());
-
-        assert!(compact("[\"line1\nline2\"]").is_err());
-        assert!(compact("[\"tab\there\"]").is_err());
-
-        assert!(compact(r#"["\x41"]"#).is_err());
-        assert!(compact(r#"["\u123"]"#).is_err());
-        assert!(compact(r#"[1, 2,]"#).is_err());
-        assert!(compact(r#"{"a": 01}"#).is_err());
-        assert!(compact(r#"{"a": +1}"#).is_err());
-        assert!(compact(r#"{"a": .5}"#).is_err());
-        assert!(compact(r#"{"a": 1.}"#).is_err());
-    }
-
-    #[test]
-    fn compact_preserves_string_whitespace_and_escapes() {
-        let input = "{\n  \"op\": \"exec\",\n  \"code\": \"a  =  1\\n\\t# keep   spaces\",\n  \"nums\": [ -0, 1.25e-3, 42 ]\n}";
-        let compacted = parse_container(input).unwrap().compact();
+    fn check_reads_fields_indents_and_says_where_it_is_wrong() {
+        let src = "{\"a\": [1, {}],\"b\" :{\"a\":\"x\\\"\\n}\"}, \"a\":-0.5e+3}\n";
+        let json = check(src, "{", Some(String::new())).unwrap();
         assert_eq!(
-            compacted,
-            "{\"op\":\"exec\",\"code\":\"a  =  1\\n\\t# keep   spaces\",\"nums\":[-0,1.25e-3,42]}"
+            (json.get("a"), json.get("b"), json.get("x")),
+            (Some("-0.5e+3"), Some("{\"a\":\"x\\\"\\n}\"}"), None)
         );
-
-        let pretty = pretty(&compacted).unwrap();
-        assert!(pretty.contains("  \"op\": \"exec\""));
-        assert_eq!(parse_container(&pretty).unwrap().compact(), compacted);
-    }
-
-    #[test]
-    fn get_reads_top_level_fields_and_rejects_truncation() {
-        let err_resp =
-            parse(r#"{"id":1,"ok":false,"error":"failed","errorDetail":{"details":{"ok":true}}}"#)
-                .unwrap();
-        assert!(!err_resp.get("ok").unwrap().is_true());
-
-        let ok_resp = parse(r#"{"id":1,"ok":true,"data":{"stopping":true,"pid":4242}}"#).unwrap();
-        assert!(ok_resp.get("ok").unwrap().is_true());
+        let pretty = "{\n  \"a\": [\n    1,\n    {}\n  ],\n  \"b\": {\n    \"a\": \"x\\\"\\n}\"\n  },\n  \"a\": -0.5e+3\n}";
+        assert_eq!(json.pretty.unwrap(), pretty);
         assert_eq!(
-            ok_resp
-                .get("data")
-                .and_then(|d| d.get("pid"))
-                .and_then(Json::raw),
-            Some("4242")
+            (find(src, &["b", "a"]), find(src, &["a", "b"])),
+            (Some(r#""x\"\n}""#), None)
         );
-
-        assert!(parse(r#"{"id":1,"ok":true,"data":{"a":"#).is_err());
+        let deep = |depth| "[".repeat(depth) + &"]".repeat(depth);
+        let broken = [
+            ("[1]\n{\"id\":2}", 4),
+            ("[\"a\nb\"]", 3),
+            ("[1,]", 3),
+            ("[01]", 2),
+            ("[1.]", 3),
+            ("[-]", 2),
+            (r#"["\x"]"#, 3),
+            (r#"["\u00g0"]"#, 6),
+            ("[trux]", 1),
+            ("[1", 2),
+            ("[\"a", 3),
+            ("null", 0),
+            (&deep(129), 128),
+            ("{1:2}", 1),
+            ("{\"a\" 1}", 5),
+        ];
+        for (src, position) in broken {
+            let problem = check(src, "[{", None).err().unwrap();
+            assert!(
+                problem.contains(&format!(" at byte {position} ")),
+                "{src}: {problem}"
+            );
+        }
+        assert!(check(&deep(128), "[", None).is_ok());
+        assert_eq!(
+            unquote(&quote("\u{1}\t\"\\/é")).as_deref(),
+            Some("\u{1}\t\"\\/é")
+        );
     }
 }

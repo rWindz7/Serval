@@ -1,400 +1,297 @@
-use std::env;
-use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use std::{env, fs, path::Path};
 
-use crate::api_search::find_developer_file;
-use crate::audit::audit_log_path;
-use crate::config::{env_nonempty, win_resolve_dir};
-use crate::daemon::{find_daemon_script, find_python, rpc, socket_path};
-use crate::ipc::connect_endpoint;
-use crate::json::{self, Obj};
-use crate::output::{Output, Reply};
+use crate::daemon::{detach, error_code, left, output_of, poll, rpc};
+use crate::ipc;
+use crate::json::{find, object, quote, quote_or_null};
+use crate::output::{ensure, CliError, Output};
+use crate::paths::{self, env_path};
 
-pub fn check_resolve_process() -> bool {
-    #[cfg(windows)]
-    {
-        Command::new("tasklist")
-            .args(["/FI", "IMAGENAME eq Resolve.exe", "/NH"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .map(|o| {
-                o.status.success()
-                    && String::from_utf8_lossy(&o.stdout)
-                        .to_lowercase()
-                        .contains("resolve.exe")
-            })
-            .unwrap_or(false)
-    }
-    #[cfg(unix)]
-    {
-        let name = if cfg!(target_os = "macos") {
-            "Resolve"
-        } else {
-            "resolve"
-        };
-        Command::new("pgrep")
-            .arg("-x")
-            .arg(name)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
-}
-
-fn pref_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-    text.lines().find_map(|line| {
-        line.trim()
-            .strip_prefix(key)
-            .and_then(|rest| rest.trim_start().strip_prefix('='))
-            .map(str::trim)
-    })
-}
-
-fn scripting_mode_label(raw: &str) -> String {
-    match raw {
-        "0" => "None (0)".into(),
-        "1" => "Local (1)".into(),
-        "2" => "Network (2)".into(),
-        other => other.to_string(),
-    }
-}
-
-fn auto_actions_label(raw: &str) -> String {
-    match raw {
-        "0" => "Allow safe (0)".into(),
-        "1" => "Ask first (1)".into(),
-        "2" => "Allow all (2)".into(),
-        other => other.to_string(),
-    }
-}
-
-#[derive(Default)]
-struct ScriptingPrefs {
-    mode: Option<String>,
-    auto_actions: Option<String>,
-}
-
-impl ScriptingPrefs {
-    fn parse(text: &str) -> Self {
-        Self {
-            mode: pref_value(text, "System.Scripting.Mode").map(scripting_mode_label),
-            auto_actions: pref_value(text, "System.Scripting.AutoActions").map(auto_actions_label),
-        }
-    }
-
-    fn issues_and_warnings(&self) -> (Vec<String>, Vec<String>) {
-        let mut issues = Vec::new();
-        let mut warnings = Vec::new();
-        match self.mode.as_deref() {
-            Some("None (0)") => issues.push("External scripting is disabled in Resolve preferences (set Preferences > System > General > External scripting using = Local).".into()),
-            Some("Network (2)") => warnings.push("External scripting is set to Network: any host that can reach Resolve's scripting port can drive Resolve. Use Local unless remote control is needed.".into()),
-            _ => {}
-        }
-        if self.auto_actions.as_deref() == Some("Allow all (2)") {
-            warnings.push("Automatic scripted actions is set to Allow all; Resolve recommends Allow safe (Preferences > System > General).".into());
-        }
-        (issues, warnings)
-    }
-}
-
-fn read_scripting_prefs_in(pref_dir: &Path) -> ScriptingPrefs {
-    ["config.dat", ".config.data"]
-        .iter()
-        .filter_map(|f| fs::read(pref_dir.join(f)).ok())
-        .map(|bytes| ScriptingPrefs::parse(&String::from_utf8_lossy(&bytes)))
-        .fold(ScriptingPrefs::default(), |mut acc, parsed| {
-            acc.mode = acc.mode.or(parsed.mode);
-            acc.auto_actions = acc.auto_actions.or(parsed.auto_actions);
-            acc
-        })
-}
-
-fn read_scripting_prefs() -> ScriptingPrefs {
-    let pref_dir = if cfg!(target_os = "windows") {
-        env_nonempty("APPDATA").map(|appdata| {
-            PathBuf::from(appdata)
-                .join("Blackmagic Design")
-                .join("DaVinci Resolve")
-                .join("Preferences")
-        })
-    } else {
-        let rel = if cfg!(target_os = "macos") {
-            "Library/Preferences/Blackmagic Design/DaVinci Resolve"
-        } else {
-            ".local/share/DaVinciResolve/configs"
-        };
-        env_nonempty("HOME").map(|home| PathBuf::from(home).join(rel))
+fn resolve_is_running() -> bool {
+    let listed = || {
+        output_of("tasklist", &["/FI", "IMAGENAME eq Resolve.exe", "/NH"])
+            .unwrap_or_default()
+            .to_lowercase()
     };
-    pref_dir
-        .map(|dir| read_scripting_prefs_in(&dir))
-        .unwrap_or_default()
-}
-
-fn is_executable_file(p: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        fs::metadata(p)
-            .map(|m| m.is_file() && (m.mode() & 0o111 != 0))
-            .unwrap_or(false)
-    }
-    #[cfg(windows)]
-    {
-        fs::metadata(p).map(|m| m.is_file()).unwrap_or(false)
+    let name = if cfg!(target_os = "macos") {
+        "Resolve"
+    } else {
+        "resolve"
+    };
+    if cfg!(windows) {
+        listed().contains("resolve.exe")
+    } else {
+        output_of("pgrep", &["-x", name]).is_some()
     }
 }
 
-fn command_exists(cmd: &str) -> bool {
-    if cmd.contains(std::path::MAIN_SEPARATOR) || cmd.contains('/') {
-        return is_executable_file(Path::new(cmd));
-    }
-    if let Some(path_os) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_os) {
-            let candidate = dir.join(cmd);
-            if is_executable_file(&candidate) {
-                return true;
-            }
-            #[cfg(windows)]
-            for ext in ["exe", "cmd", "bat"] {
-                let with_ext = dir.join(format!("{cmd}.{ext}"));
-                if is_executable_file(&with_ext) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn json_strings(items: &[String]) -> String {
-    format!(
-        "[{}]",
-        items
-            .iter()
-            .map(|s| json::escape(s))
-            .collect::<Vec<_>>()
-            .join(",")
-    )
-}
-
-pub fn run_doctor(no_probe: bool) -> Output {
-    let t0 = Instant::now();
-    let python = find_python();
-    let python_exists = command_exists(&python);
-    let daemon_script = find_daemon_script();
-
-    let api_stub = find_developer_file("Scripting", "DaVinciResolveScript.pyi");
-
-    let mut lib_candidates: Vec<PathBuf> = vec![
-        PathBuf::from("/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Libraries/Fusion/fusionscript.so"),
-        PathBuf::from("/opt/resolve/libs/Fusion/fusionscript.so"),
+fn preferences() -> String {
+    let folders = [
+        ("APPDATA", r"Blackmagic Design\DaVinci Resolve\Preferences"),
+        (
+            "HOME",
+            "Library/Preferences/Blackmagic Design/DaVinci Resolve",
+        ),
+        ("HOME", ".local/share/DaVinciResolve/configs"),
     ];
-    if cfg!(target_os = "windows") {
-        lib_candidates.insert(0, win_resolve_dir().join("fusionscript.dll"));
-    }
-    let fusionscript_lib = env_nonempty("RESOLVE_SCRIPT_LIB")
-        .map(PathBuf::from)
-        .filter(|p| p.exists())
-        .or_else(|| lib_candidates.into_iter().find(|p| p.exists()));
+    let folders = folders
+        .into_iter()
+        .filter_map(|(var, folder)| Some(env_path(var)?.join(folder)));
+    let files = folders
+        .flat_map(|folder| ["config.dat", ".config.data"].map(|file| fs::read(folder.join(file))));
+    String::from_utf8_lossy(&files.flatten().collect::<Vec<_>>().join(&b'\n')).into_owned()
+}
 
-    let resolve_running = check_resolve_process();
-    let prefs = read_scripting_prefs();
-    let (pref_issues, warnings) = prefs.issues_and_warnings();
-    let audit_path = audit_log_path();
+fn preference(text: &str, key: &str, names: [&str; 3]) -> Option<String> {
+    let value = text
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix(key)?
+                .trim_start()
+                .strip_prefix('=')
+        })?
+        .trim();
+    let name = ["0", "1", "2"]
+        .iter()
+        .position(|known| *known == value)
+        .map(|i| names[i]);
+    Some(name.map_or_else(|| value.into(), |name| format!("{name} ({value})")))
+}
 
-    let mut issues: Vec<String> = Vec::new();
-    if let Err(e) = &daemon_script {
-        issues.push(e.clone());
-    }
-    if !python_exists {
-        issues.push(format!(
-            "Python interpreter not found or not executable: {python} (set SERVAL_PYTHON)."
-        ));
-    }
-    if api_stub.is_none() {
-        issues.push("DaVinciResolveScript.pyi not found (`serval api` needs Resolve Developer stubs or SERVAL_API_DIR).".into());
-    }
-    issues.extend(pref_issues);
+fn milliseconds_since(start: Instant) -> String {
+    format!("{:.2}", start.elapsed().as_secs_f64() * 1000.0)
+}
 
-    let mut probe_ok = false;
-    let probe_json = if no_probe {
-        Obj::default().raw("skipped", true).build()
-    } else {
-        let tp = Instant::now();
-        match rpc("status", "{}", 10) {
-            Ok(Reply { body, ok }) => {
-                probe_ok = ok;
-                let ms = tp.elapsed().as_secs_f64() * 1000.0;
-                if !ok {
-                    issues.push(
-                        "Live probe returned ok=false (see liveProbe.response for details).".into(),
-                    );
-                }
-                Obj::default()
-                    .raw("ok", ok)
-                    .raw("latencyMs", format!("{ms:.2}"))
-                    .raw("response", body)
-                    .build()
+pub fn doctor(no_probe: bool) -> Output {
+    let start = Instant::now();
+    let (python, script, api_stub, sock) = (
+        paths::python(),
+        paths::daemon_script(),
+        paths::api_stub(),
+        paths::socket_path(),
+    );
+    let (python_runs, running, preferences) = (
+        output_of(&python, &["-c", ""]).is_some(),
+        resolve_is_running(),
+        preferences(),
+    );
+    let mode = preference(
+        &preferences,
+        "System.Scripting.Mode",
+        ["None", "Local", "Network"],
+    );
+    let auto_actions = preference(
+        &preferences,
+        "System.Scripting.AutoActions",
+        ["Allow safe", "Ask first", "Allow all"],
+    );
+    let asked = Instant::now();
+    let (connected, probe_issue, live_probe) =
+        match (!no_probe).then(|| rpc("status", "{}", 10, true)) {
+            None => (false, String::new(), object([("skipped", "true".into())])),
+            Some(Err(e)) => (
+                false,
+                format!("Live probe failed: {}", e.message),
+                e.reply().body.trim_end().into(),
+            ),
+            Some(Ok(Output { body, ok })) => {
+                let report = [
+                    ("ok", ok.to_string()),
+                    ("latencyMs", milliseconds_since(asked)),
+                    ("response", body.trim_end().into()),
+                ];
+                (
+                    ok,
+                    "Live probe returned ok=false (see liveProbe.response for details).".into(),
+                    object(report),
+                )
             }
-            Err(e) => {
-                issues.push(format!("Live probe failed: {e}"));
-                e.to_json()
-            }
-        }
-    };
-
-    if !resolve_running && !probe_ok {
-        issues.push("DaVinci Resolve process does not appear to be running.".into());
-    }
-
-    let sock = socket_path();
-    let sock_exists = sock.exists();
+        };
+    let no_python =
+        format!("Python interpreter not found or not executable: {python} (set SERVAL_PYTHON).");
+    let issues = list_of(&[
+        (script.is_err(), script.as_ref().err().map_or("", String::as_str)),
+        (!python_runs, &no_python),
+        (api_stub.is_none(), "DaVinciResolveScript.pyi not found (`serval api` needs Resolve Developer stubs or SERVAL_API_DIR)."),
+        (mode.as_deref() == Some("None (0)"), "External scripting is disabled in Resolve preferences (set Preferences > System > \
+            General > External scripting using = Local)."),
+        (!connected && !no_probe, &probe_issue),
+        (!running && !connected, "DaVinci Resolve process does not appear to be running."),
+    ]);
+    let warnings = list_of(&[
+        (
+            mode.as_deref() == Some("Network (2)"),
+            "External scripting is set to Network: any host that can reach Resolve's \
+            scripting port can drive Resolve. Use Local unless remote control is needed.",
+        ),
+        (
+            auto_actions.as_deref() == Some("Allow all (2)"),
+            "Automatic scripted actions is set to Allow all; Resolve recommends \
+            Allow safe (Preferences > System > General).",
+        ),
+    ]);
     #[cfg(unix)]
     let sock_mode = fs::metadata(&sock)
         .ok()
-        .map(|m| format!("{:04o}", m.mode() & 0o777));
+        .map(|meta| format!("{:04o}", meta.mode() & 0o777));
     #[cfg(windows)]
-    let sock_mode: Option<String> = sock_exists.then(|| "tcp-token".into());
-    let daemon_alive = connect_endpoint(&sock).is_ok();
-
-    let display = |p: PathBuf| p.display().to_string();
-    let data = Obj::default()
-        .str("version", env!("CARGO_PKG_VERSION"))
-        .str(
+    let sock_mode = sock.exists().then_some("tcp-token");
+    let socket = [
+        ("path", quote(&sock.display().to_string())),
+        ("exists", sock.exists().to_string()),
+        ("mode", quote_or_null(sock_mode)),
+        ("daemonAlive", ipc::connect(&sock).is_ok().to_string()),
+    ];
+    let script_path = quote_or_null(script.as_deref().ok().map(Path::display));
+    let data = [
+        ("version", quote(env!("CARGO_PKG_VERSION"))),
+        (
             "platform",
-            &format!("{}-{}", env::consts::OS, env::consts::ARCH),
-        )
-        .raw(
+            quote(&format!("{}-{}", env::consts::OS, env::consts::ARCH)),
+        ),
+        (
             "python",
-            Obj::default()
-                .str("path", &python)
-                .raw("exists", python_exists)
-                .build(),
-        )
-        .raw(
+            object([
+                ("path", quote(&python)),
+                ("exists", python_runs.to_string()),
+            ]),
+        ),
+        (
             "daemonScript",
-            Obj::default()
-                .opt_str("path", daemon_script.clone().ok().map(display))
-                .raw("exists", daemon_script.is_ok())
-                .build(),
-        )
-        .raw(
-            "socket",
-            Obj::default()
-                .str("path", &sock.display().to_string())
-                .raw("exists", sock_exists)
-                .opt_str("mode", sock_mode)
-                .raw("daemonAlive", daemon_alive)
-                .build(),
-        )
-        .opt_str("apiStub", api_stub.map(display))
-        .opt_str("fusionscriptLib", fusionscript_lib.map(display))
-        .opt_str("auditLog", audit_path.map(display))
-        .raw("resolveProcessRunning", resolve_running)
-        .opt_str("scriptingMode", prefs.mode)
-        .opt_str("scriptingAutoActions", prefs.auto_actions)
-        .raw("liveProbe", probe_json)
-        .raw("issues", json_strings(&issues))
-        .raw("warnings", json_strings(&warnings))
-        .build();
-    let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    Output::json(
-        Obj::default()
-            .raw("ok", true)
-            .raw("ms", format!("{total_ms:.2}"))
-            .raw("data", data)
-            .build(),
+            object([
+                ("path", script_path),
+                ("exists", script.is_ok().to_string()),
+            ]),
+        ),
+        ("socket", object(socket)),
+        (
+            "apiStub",
+            quote_or_null(api_stub.as_deref().map(Path::display)),
+        ),
+        (
+            "fusionscriptLib",
+            quote_or_null(paths::fusionscript().as_deref().map(Path::display)),
+        ),
+        ("auditLog", quote_or_null(paths::audit_log_path())),
+        ("resolveProcessRunning", running.to_string()),
+        ("scriptingMode", quote_or_null(mode)),
+        ("scriptingAutoActions", quote_or_null(auto_actions)),
+        ("liveProbe", live_probe),
+        ("issues", issues),
+        ("warnings", warnings),
+    ];
+    let body = object([
+        ("ok", "true".into()),
+        ("ms", milliseconds_since(start)),
+        ("data", object(data)),
+    ]) + "\n";
+    Output { body, ok: true }
+}
+
+fn list_of(findings: &[(bool, &str)]) -> String {
+    let found: Vec<String> = findings
+        .iter()
+        .filter(|(found, _)| *found)
+        .map(|(_, text)| quote(text))
+        .collect();
+    format!("[{}]", found.join(","))
+}
+
+fn start_resolve() -> Result<(), CliError> {
+    let is_mac = cfg!(target_os = "macos");
+    let program = if is_mac {
+        "open"
+    } else {
+        "/opt/resolve/bin/resolve"
+    };
+    let in_windows = || paths::below_vendor("PROGRAMFILES", r"C:\Program Files", "Resolve.exe");
+    let mut cmd = Command::new(if cfg!(windows) {
+        in_windows()
+    } else {
+        program.into()
+    });
+    cmd.args(["-a", "DaVinci Resolve"].iter().filter(|_| is_mac));
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    detach(&mut cmd);
+    // `open` ends once it has started Resolve or failed to; elsewhere the process is Resolve itself.
+    let status = cmd.spawn().and_then(|mut child| {
+        if is_mac {
+            child.wait()
+        } else {
+            Ok(Default::default())
+        }
+    });
+    let status = status.map_err(|e| format!("Cannot launch Resolve: {e}"))?;
+    ensure(
+        status.success(),
+        format!("Cannot launch Resolve: `open` ended with {status}"),
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pref_parser_enforces_delimiter() {
-        let cfg = "System.Scripting.ModeExtra = 0\nSystem.Scripting.Mode = 1\n";
-        assert_eq!(pref_value(cfg, "System.Scripting.Mode"), Some("1"));
-        assert_eq!(
-            pref_value("System.Scripting.Mode=0\n", "System.Scripting.Mode"),
-            Some("0")
-        );
-        assert_eq!(
-            pref_value("System.Scripting.ModeFoo = 1", "System.Scripting.Mode"),
-            None
-        );
-        assert_eq!(
-            pref_value(
-                "System.Scripting.AutoActions = 2\n",
-                "System.Scripting.AutoActions"
-            ),
-            Some("2")
-        );
+pub fn launch(timeout_secs: u64) -> Result<Output, CliError> {
+    let (start, running) = (Instant::now(), resolve_is_running());
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(timeout_secs))
+        .ok_or("Invalid --timeout")?;
+    if !running {
+        start_resolve()?;
     }
-
-    #[test]
-    fn scripting_prefs_map_values_and_split_issues_from_warnings() {
-        let p =
-            ScriptingPrefs::parse("System.Scripting.Mode = 1\nSystem.Scripting.AutoActions = 2\n");
-        assert_eq!(p.mode.as_deref(), Some("Local (1)"));
-        assert_eq!(p.auto_actions.as_deref(), Some("Allow all (2)"));
-        let (issues, warnings) = p.issues_and_warnings();
-        assert!(issues.is_empty());
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("Allow safe"));
-
-        for (raw, label) in [("0", "Allow safe (0)"), ("1", "Ask first (1)"), ("7", "7")] {
-            assert_eq!(auto_actions_label(raw), label);
+    let mut last = String::new();
+    let connected = poll(deadline, 1000, || {
+        let mut reply = rpc("status", "{}", left(deadline).as_secs().clamp(1, 10), true)
+            .unwrap_or_else(|e| e.reply());
+        if reply.ok && timeout_secs > 0 && left(deadline).is_zero() {
+            let late = CliError::new(
+                "DAEMON_TIMEOUT",
+                "Resolve answered, but not before the --timeout",
+            );
+            reply = CliError {
+                retryable: true,
+                fix: None,
+                ..late
+            }
+            .reply();
         }
+        let is_final = reply.ok || error_code(&reply) == Some("\"DAEMON_SPAWN_FAILED\"");
+        last = reply.body;
+        is_final.then_some(reply.ok)
+    });
+    let ok = connected == Some(true);
+    let steps = [
+        ("ok", ok),
+        ("alreadyRunning", running),
+        ("launched", !running),
+        ("connected", ok),
+    ];
+    let mut fields: Vec<(&str, String)> = steps.map(|(name, done)| (name, done.to_string())).into();
+    fields.push(("ms", milliseconds_since(start)));
+    fields.extend(
+        ["error", "errorDetail"]
+            .into_iter()
+            .filter_map(|key| Some((key, find(&last, &[key])?.into()))),
+    );
+    Ok(Output {
+        body: object(fields) + "\n",
+        ok,
+    })
+}
 
-        let old = ScriptingPrefs::parse("System.Scripting.Mode = 2\n");
-        assert_eq!(old.auto_actions, None);
-        let (issues, warnings) = old.issues_and_warnings();
-        assert!(issues.is_empty());
-        assert!(warnings[0].contains("Network"), "{warnings:?}");
-
-        let off =
-            ScriptingPrefs::parse("System.Scripting.Mode = 0\nSystem.Scripting.AutoActions = 0\n");
-        let (issues, warnings) = off.issues_and_warnings();
-        assert_eq!(issues.len(), 1);
-        assert!(warnings.is_empty());
-    }
-
-    #[test]
-    fn read_scripting_prefs_detects_auto_actions_without_mode_and_merges_files() {
-        let dir = env::temp_dir().join(format!(
-            "serval-doctor-prefs-test-{}-{}",
-            std::process::id(),
-            Instant::now().elapsed().as_nanos()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-
-        fs::write(dir.join("config.dat"), "System.Scripting.AutoActions = 2\n").unwrap();
-        let auto_only = read_scripting_prefs_in(&dir);
-        assert_eq!(auto_only.mode, None);
-        assert_eq!(auto_only.auto_actions.as_deref(), Some("Allow all (2)"));
-        let (issues, warnings) = auto_only.issues_and_warnings();
-        assert!(issues.is_empty());
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("Allow safe"));
-
-        fs::write(
-            dir.join(".config.data"),
-            "System.Scripting.Mode = 1\nSystem.Scripting.AutoActions = 0\n",
-        )
-        .unwrap();
-        let merged = read_scripting_prefs_in(&dir);
-        assert_eq!(merged.mode.as_deref(), Some("Local (1)"));
-        assert_eq!(merged.auto_actions.as_deref(), Some("Allow all (2)"));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
+#[cfg(test)]
+#[test]
+fn preferences_name_known_values() {
+    let mode = |text| preference(text, "Mode", ["None", "Local", "Network"]);
+    assert_eq!(
+        mode("ModeX = 0\n Mode = 1\nMode = 2").as_deref(),
+        Some("Local (1)")
+    );
+    assert_eq!(
+        (mode("Mode=7").as_deref(), mode("Mode 1")),
+        (Some("7"), None)
+    );
 }

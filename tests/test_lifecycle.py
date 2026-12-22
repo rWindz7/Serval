@@ -5,6 +5,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 from serval_harness import DAEMON, open_raw_conn, run_cli, Serval
@@ -49,6 +50,12 @@ def test_forced_restart_replaces_a_busy_daemon():
         assert restarted["escalated"] == "SIGKILL" and restarted["pid"] != pid, restarted
         assert reply_of(busy)["errorDetail"]["code"] == "DAEMON_DISCONNECTED"
         assert s.pid == restarted["pid"]
+
+
+def test_a_daemon_on_its_own_socket_has_its_own_pid_file():
+    with Serval() as s:
+        del s.env["SERVAL_PID"]
+        assert s.read(s.data("daemon", "start")["socket"] + ".pid").strip() == str(s.pid)
 
 
 def test_forced_stop_works_after_the_pid_file_was_deleted():
@@ -176,19 +183,52 @@ def test_daemon_that_lost_its_socket_makes_way():
 def test_requests_queued_at_shutdown_are_refused_as_retryable():
     with Serval() as s:
         timed_out = s.start_busy(60, timeout=2)
-        silent = open_raw_conn(s.env["SERVAL_SOCKET"])
+        silent, waiting = (open_raw_conn(s.env["SERVAL_SOCKET"], 20) for _ in range(2))
+        waiting.sendall(b'{"id":1,"cmd":"status"}\n')
         queued = [s.start("status") for _ in range(3)]
         try:
             assert reply_of(timed_out)["errorDetail"]["code"] == "TIMEOUT"
-            for proc in queued:
-                detail = reply_of(proc)["errorDetail"]
-                assert detail["code"] == "DAEMON_STOPPING" and detail["retryable"] is True, detail
-                assert "not executed" in detail["message"], detail
+            with waiting.makefile("rb") as lines:
+                detail = json.loads(lines.readline())["errorDetail"]
+            assert detail["code"] == "DAEMON_STOPPING" and detail["retryable"] is True, detail
+            assert "not executed" in detail["message"], detail
             t0 = time.monotonic()
+            for proc in queued:
+                assert reply_of(proc)["data"]["connected"] is True, "the client must ask the next daemon"
             s.data("status")
             assert time.monotonic() - t0 < 5, "a silent client must not hold up the next daemon"
         finally:
             silent.close()
+            waiting.close()
+
+
+def test_client_asks_again_once_when_the_daemon_is_stopping():
+    if sys.platform == "win32":
+        return
+    detail = {"code": "DAEMON_STOPPING", "message": "x", "retryable": True}
+    refusal = json.dumps({"ok": False, "error": "x", "errorDetail": detail}).encode() + b"\n"
+    asked = []
+    with Serval() as s, socket.socket(socket.AF_UNIX) as server:
+        sock = s.env["SERVAL_SOCKET"]
+        server.bind(sock)
+        server.listen()
+
+        def refuse(times, leave):
+            for _ in range(times):
+                with server.accept()[0] as conn, conn.makefile("rb") as lines:
+                    asked.append(json.loads(lines.readline())["cmd"])
+                    if leave:
+                        os.unlink(sock)
+                    conn.sendall(refusal)
+
+        for times, leave, args in ((2, False, ["status"]), (1, False, ["daemon", "status"]), (1, True, ["do", "--ops", '[{"op":"save_project"}]'])):
+            thread = threading.Thread(target=refuse, args=(times, leave), daemon=True)
+            thread.start()
+            res = s.call(*args)
+            thread.join(10)
+            assert not thread.is_alive() and (res["ok"] if leave else res["errorDetail"] == detail), (args, res)
+        assert asked == ["status", "status", "ping", "do"], asked
+        assert s.exec("result = pm.save_calls") == 1
 
 
 def test_daemon_log_reports_what_it_cannot_read():

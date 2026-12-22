@@ -37,10 +37,12 @@ def test_drop_frame_timelines_count_dropped_frames():
     import resolve_core as core
 
     def offset(settings, project_settings=None):
+        settings = {"timelineFrameRate": "29.97", **settings}
         tl = SimpleNamespace(GetStartFrame=lambda: 107892, GetStartTimecode=lambda: "01:00:00:00", GetSettings=lambda: settings)
         proj = SimpleNamespace(GetSettings=lambda: project_settings or {}, GetSetting=(project_settings or {}).get)
         tl.GetSetting = settings.get
-        return core.timeline_tc_to_offset(tl, "01:01:00:02", 29.97, proj)
+        clock = core.Clock(tl, proj)
+        return clock.frame("01:01:00:02") - clock.start
 
     assert offset({"timelineDropFrameTimecode": "1"}) == 1800
     assert offset({"timelineDropFrameTimecode": "0"}) == 1802
@@ -145,6 +147,19 @@ def test_do_reconnects_after_resolve_dies():
         s.fails({"op": "set_clip_color", "target": "V1:0", "color": "Blue"}, "NO_PROJECT", "--dry-run")
 
 
+def test_a_crash_log_is_only_looked_for_where_resolve_writes_it():
+    import resolve_core as core
+
+    with Serval() as s, patch.dict(os.environ, SERVAL_RESOLVE_LOG_DIR=""), patch("sys.platform", "linux"):
+        s.write("ResolveDebug.txt", "[CRASH DUMP]\n#TIME Tue Dec 22 10:00:00 2026 - x\n")
+        here = os.getcwd()
+        os.chdir(s.tmp)
+        try:
+            assert core.resolve_crash() is None
+        finally:
+            os.chdir(here)
+
+
 def test_crash_after_a_command_names_that_command():
     with Serval("mock_crash.py", SERVAL_AUDIT_LOG="off", SERVAL_HANDSHAKE_TIMEOUT="2") as s:
         os.makedirs(s.path("resolve-logs"), exist_ok=True)
@@ -189,6 +204,42 @@ def test_relative_socket_and_pid_paths_belong_to_the_starting_directory():
             s.env.update({**absolute, "SERVAL_SOCKET": s.path("rel.sock"), "SERVAL_PID": s.path("rel.pid")})
 
 
+def test_script_folders_cannot_replace_the_daemons_own_files():
+    with Serval(SERVAL_AUDIT_LOG="off") as s:
+        folder = os.path.dirname(s.write("mine/jobs.py", ""))
+        s.write("mine/read_cmds.py", "")
+        s.exec(f"import sys\nsys.path.insert(0, {folder!r})")
+        assert s.data("status")["connected"] is True and "sceneCuts" in s.data("jobs")
+
+
+LAN_ONLY_RESOLVE = """
+import runpy
+mock = runpy.run_path({mock!r})
+def scriptapp(name, address=None):
+    return mock["scriptapp"](name) if address == "192.168.64.1" else None
+def pinghosts(_):
+    return {{"studio": {{"Hosts": "Resolve", "IP": "192.168.64.1", "HostName": "localhost"}}}}
+"""
+IFCONFIG = """#!/bin/sh
+cat <<'END'
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	inet 10.0.0.5 netmask 0xffffff00 broadcast 10.0.0.255
+bridge100: flags=8a63<UP,BROADCAST,SMART,RUNNING,ALLMULTI,SIMPLEX,MULTICAST> mtu 1500
+	inet 192.168.64.1 netmask 0xffffff00 broadcast 192.168.64.255
+END
+"""
+
+
+def test_resolve_is_found_on_a_lan_address_of_this_mac():
+    if sys.platform != "darwin":
+        return
+    with Serval(SERVAL_AUDIT_LOG="off", SERVAL_MOCK_DVR="") as s:
+        s.write("lib/DaVinciResolveScript.py", LAN_ONLY_RESOLVE.format(mock=s.path("mock_dvr.py")))
+        os.chmod(s.write("bin/ifconfig", IFCONFIG), 0o755)
+        s.env.update(PYTHONPATH=s.path("lib"), PATH=s.path("bin") + ":" + os.environ["PATH"])
+        assert s.data("status")["connected"] is True
+
+
 def test_missing_param_fix_is_uniform():
     with Serval(SERVAL_AUDIT_LOG="off") as s:
         standard = s.fails({"op": "set_timeline"}, "INVALID_PARAMS")["errorDetail"]["fix"]
@@ -197,13 +248,13 @@ def test_missing_param_fix_is_uniform():
 
 
 def test_missing_scripting_module_points_to_doctor():
-    import serval_daemon
+    import serval_server
 
     with patch.dict(sys.modules, {"DaVinciResolveScript": None}), patch.dict(os.environ), patch.object(sys, "path", list(sys.path)):
         try:
-            serval_daemon.ResolveSession()._load_dvr()
+            serval_server.ResolveSession()._load_dvr()
             raise AssertionError("expected a ServalError")
-        except serval_daemon.ServalError as exc:
+        except serval_server.ServalError as exc:
             assert exc.code == "SCRIPTING_MODULE_MISSING" and "serval doctor" in exc.fix, exc.to_dict()
 
 
@@ -551,18 +602,19 @@ def test_audit_rotation():
                     out[n] = fh.readline().strip()
             return out
 
-        with audit_log.audit_log_context(rot_path), patch("os.replace", side_effect=flaky_replace):
+        s = {"auditLog": rot_path}
+        with patch("os.replace", side_effect=flaky_replace):
             for i in range(3):
-                err = audit_log.append_audit_log({"cmd": "do", "i": i})
+                err = audit_log.append_audit_log(s, {"cmd": "do", "i": i})
                 assert err and "in use" in err, err
                 assert archive_state() == archives, archive_state()
             with open(rot_path) as fh:
                 assert [json.loads(l)["i"] for l in fh.read().splitlines()[1:]] == [0, 1, 2]
             fail["src"] = f"{rot_path}.2"
-            err = audit_log.append_audit_log({"cmd": "do", "i": 3})
+            err = audit_log.append_audit_log(s, {"cmd": "do", "i": 3})
             assert err and "in use" in err, err
             fail["src"] = None
-            assert audit_log.append_audit_log({"cmd": "do", "i": 4}) is None
+            assert audit_log.append_audit_log(s, {"cmd": "do", "i": 4}) is None
             st = archive_state()
             assert st[1].startswith("LIVE") and [st[n] for n in range(2, 6)] == ["ARCHIVE1", "ARCHIVE2", "ARCHIVE3", "ARCHIVE4"], st
 
