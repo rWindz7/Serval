@@ -113,19 +113,25 @@ def _reject_keys(source: str, present: List[str]) -> None:
         raise ServalError(f"{flags} cannot be used with --source {source}", code="INVALID_PARAMS")
 
 
-def _item_graph(item: Any, layer: Optional[int], layers: int) -> Tuple[Any, int]:
+def _item_nodes(resolve: Any, item: Any, layer: Optional[int], layers: int) -> Dict[str, Any]:
     if layer is not None and layers > 0 and layer > layers:
         raise ServalError(
             f"Requested node stack layer {layer}, but project has {layers} node stack layer(s)",
             code="INVALID_PARAMS",
         )
     get_graph = resolve_method(item, "GetNodeGraph")
-    if layer is not None:
-        return safe(lambda: get_graph(layer)), layer
-    return safe(get_graph), 1
+    graph = safe(get_graph if layer is None else lambda: get_graph(layer))
+    out: Dict[str, Any] = {"layer": layer or 1}
+    if layers > 0:
+        out["layers"] = layers
+    # GetCDL(nodeIndex) has no layer argument, so its values cannot be tied to a node on a higher layer.
+    if out["layer"] > 1:
+        out["cdlUnavailable"] = True
+    out["nodes"] = _nodes(resolve, graph, item if out["layer"] == 1 else None)
+    return out
 
 
-def _find_video_item_at_frame(tl: Any, frame: int, track: Optional[int]) -> Tuple[Any, int]:
+def _find_video_item_at_frame(tl: Any, frame: int, track: Optional[int]) -> Tuple[Any, int, bool]:
     vcount = track_count(tl, "video")
     if track is not None:
         if not 1 <= track <= vcount:
@@ -137,13 +143,18 @@ def _find_video_item_at_frame(tl: Any, frame: int, track: Optional[int]) -> Tupl
     else:
         indices = range(vcount, 0, -1)
     for ti in indices:
+        track_enabled = safe(lambda: tl.GetIsTrackEnabled("video", ti)) is not False
+        if track is None and not track_enabled:
+            continue
         for it in track_items(tl, "video", ti):
             if safe(it.GetType) == "transition":
                 continue
             s_f, e_f = safe(it.GetStart), safe(it.GetEnd)
             if s_f is not None and e_f is not None and int(s_f) <= frame < int(e_f):
-                return it, ti
-    return None, 0
+                enabled = track_enabled and safe(it.GetClipEnabled) is not False
+                if enabled or track is not None:
+                    return it, ti, enabled
+    return None, 0, False
 
 
 def _effective_color_management(proj_settings: Any, tl_settings: Any = None) -> Dict[str, Any]:
@@ -192,17 +203,13 @@ def cmd_grade(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         item = resolve_method(album, "GetCurrentItem")()
         if item is None:
             raise ServalError(f"Photo album {safe(album.GetName)!r} has no current photo selected", code="TARGET_NOT_FOUND")
-        graph, eff_layer = _item_graph(item, layer_idx, layers)
         out: Dict[str, Any] = {
             "source": "photo",
             "album": safe(album.GetName),
             "id": safe(item.GetUniqueId),
             "name": safe(item.GetName),
-            "layer": eff_layer,
+            **_item_nodes(resolve, item, layer_idx, layers),
         }
-        if layers > 0:
-            out["layers"] = layers
-        out["nodes"] = _nodes(resolve, graph, item)
         out["colorManagement"] = _effective_color_management(proj_settings)
         return out
 
@@ -218,16 +225,19 @@ def cmd_grade(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
                 raise ServalError("Cannot read current timeline timecode; pass --tc explicitly", code="INVALID_PARAMS")
             eff_tc = eff_tc.strip()
             frame = timeline_tc_to_frame(tl, eff_tc, timeline_fps(tl, proj), proj)
-            item, found_track = _find_video_item_at_frame(tl, frame, track_idx)
+            item, found_track, enabled = _find_video_item_at_frame(tl, frame, track_idx)
             if item is None:
-                where = f"video track V{track_idx}" if track_idx is not None else "any video track"
+                what = f"video clip on V{track_idx}" if track_idx is not None else "enabled video clip on any video track"
                 raise ServalError(
-                    f"No video clip on {where} of timeline {safe(tl.GetName)!r} at {eff_tc}",
+                    f"No {what} of timeline {safe(tl.GetName)!r} at {eff_tc}",
                     code="TARGET_NOT_FOUND",
+                    fix="Pass --track N to read a disabled track or clip." if track_idx is None else None,
                 )
             out["id"] = safe(item.GetUniqueId)
             out["name"] = safe(item.GetName)
             out["track"] = f"V{found_track}"
+            if not enabled:
+                out["enabled"] = False
             out["timecode"] = eff_tc
         else:
             item = resolve_target_items(tl, target)[0]
@@ -236,10 +246,6 @@ def cmd_grade(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
             tr = item_track_label(item)
             if tr is not None:
                 out["track"] = tr
-        graph, eff_layer = _item_graph(item, layer_idx, layers)
-        out["layer"] = eff_layer
-        if layers > 0:
-            out["layers"] = layers
-        out["nodes"] = _nodes(resolve, graph, item)
+        out.update(_item_nodes(resolve, item, layer_idx, layers))
     out["colorManagement"] = _effective_color_management(proj_settings, safe(tl.GetSettings))
     return out

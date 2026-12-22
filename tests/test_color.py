@@ -260,6 +260,33 @@ g.enabled[2] = False
         s.err("INVALID_PARAMS", "grade", "--source", "timeline", "--target", "V1:0")
 
 
+def test_grade_shows_cdl_only_for_the_first_layer():
+    with Serval() as s:
+        s.op({"op": "set_cdl", "target": "V1:0", "node": 1, "cdl": FULL})
+        s.exec("project.photo_album.GetCurrentItem()._cdl = {'NodeIndex': 1, 'Slope': '1.2 1 1'}")
+        for subject in (("--target", "V1:0"), ("--source", "photo")):
+            for layer in ((), ("--layer", "1")):
+                grade = s.data("grade", *subject, *layer)
+                assert "cdl" in grade["nodes"][0] and "cdlUnavailable" not in grade, grade
+            second = s.data("grade", *subject, "--layer", "2")
+            assert "cdl" not in second["nodes"][0] and second["cdlUnavailable"] is True, second
+
+
+def test_grade_tc_skips_disabled_tracks_and_clips():
+    with Serval() as s:
+        at = ("grade", "--tc", "01:00:01:00")
+        s.exec("timeline.SetTrackEnable('video', 3, False)")
+        top = s.data(*at)
+        assert top["id"] == "v2-0" and "enabled" not in top, top
+        s.exec("timeline.GetItemListInTrack('video', 2)[0].SetClipEnabled(False)")
+        assert s.data(*at)["id"] == "v1-0"
+        for track, uid in (("2", "v2-0"), ("3", "v3-50p")):
+            named = s.data(*at, "--track", track)
+            assert named["id"] == uid and named["enabled"] is False, named
+        s.exec("timeline.SetTrackEnable('video', 1, False)")
+        assert "--track" in s.err("TARGET_NOT_FOUND", *at)["errorDetail"]["fix"]
+
+
 def test_grade_uses_timeline_custom_color_management():
     with Serval() as s:
         s.exec("timeline.GetSettings = lambda: dict(useCustomSettings='1', colorScienceMode='acescct', colorAcesODT='Rec.2020')")
