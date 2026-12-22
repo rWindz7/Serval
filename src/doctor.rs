@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use crate::api_search;
+use crate::api_search::find_developer_file;
 use crate::audit::audit_log_path;
 use crate::config::{env_nonempty, win_resolve_dir};
 use crate::daemon::{find_daemon_script, find_python, rpc, socket_path};
@@ -193,10 +193,7 @@ pub fn run_doctor(no_probe: bool) -> Output {
         Err(e) => (e, false),
     };
 
-    let api_stub = api_search::stub_sources(Some(api_search::Stub::Resolve))
-        .into_iter()
-        .next()
-        .map(|(_, p)| p);
+    let api_stub = find_developer_file("Scripting", "DaVinciResolveScript.pyi");
 
     let mut lib_candidates: Vec<PathBuf> = vec![
         PathBuf::from("/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Libraries/Fusion/fusionscript.so"),

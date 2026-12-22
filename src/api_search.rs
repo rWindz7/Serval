@@ -79,41 +79,6 @@ impl Stub {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum StubSource {
-    File(PathBuf),
-    ZipEntry {
-        zip_path: PathBuf,
-        entry_name: &'static str,
-    },
-}
-
-impl StubSource {
-    fn path(&self) -> &Path {
-        match self {
-            StubSource::File(p) => p,
-            StubSource::ZipEntry { zip_path, .. } => zip_path,
-        }
-    }
-
-    fn read_text(&self) -> Result<Option<String>, String> {
-        match self {
-            StubSource::File(path) => fs::read_to_string(path)
-                .map(Some)
-                .map_err(|e| e.to_string()),
-            StubSource::ZipEntry {
-                zip_path,
-                entry_name,
-            } => match zip_read::read_entry(zip_path, entry_name)? {
-                Some(bytes) => String::from_utf8(bytes).map(Some).map_err(|e| {
-                    format!("Invalid UTF-8 in {}:{entry_name}: {e}", zip_path.display())
-                }),
-                None => Ok(None),
-            },
-        }
-    }
-}
-
 fn developer_dirs() -> Vec<PathBuf> {
     let mut dirs = vec![
         PathBuf::from("/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer"),
@@ -133,9 +98,9 @@ fn developer_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn resolve_mcp_path(override_path: Option<&Path>) -> Option<PathBuf> {
-    if let Some(p) = override_path {
-        return p.exists().then(|| p.to_path_buf());
+fn resolve_mcp_path(api_dir: Option<&Path>, override_path: Option<&Path>) -> Option<PathBuf> {
+    if override_path.is_some() || api_dir.is_some() {
+        return override_path.filter(|p| p.exists()).map(Path::to_path_buf);
     }
     let mut candidates = vec![
         PathBuf::from(
@@ -151,77 +116,38 @@ fn resolve_mcp_path(override_path: Option<&Path>) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
-fn developer_files_in(custom_dir: Option<&Path>, subdir: &str, file: &str) -> Vec<PathBuf> {
-    match custom_dir {
-        Some(dir) => vec![dir.join(file)],
+fn find_file(api_dir: Option<&Path>, subdirs: &[&str], file: &str) -> Option<PathBuf> {
+    match api_dir {
+        Some(dir) => Some(dir.join(file)).filter(|p| p.exists()),
         None => developer_dirs()
-            .into_iter()
-            .map(|d| d.join(subdir).join(file))
-            .collect(),
+            .iter()
+            .flat_map(|dir| subdirs.iter().map(move |sub| dir.join(sub).join(file)))
+            .find(|p| p.exists()),
     }
-}
-
-fn find_stub_file(custom_dir: Option<&Path>, stub: Stub) -> Option<PathBuf> {
-    if let Some(dir) = custom_dir {
-        let p = dir.join(stub.file_name());
-        return p.exists().then_some(p);
-    }
-    for dir in developer_dirs() {
-        for subdir in stub.developer_subdirs() {
-            let candidate = dir.join(subdir).join(stub.file_name());
-            if candidate.exists() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
 }
 
 pub fn find_developer_file(subdir: &str, file: &str) -> Option<PathBuf> {
-    let custom = env_nonempty("SERVAL_API_DIR").map(PathBuf::from);
-    developer_files_in(custom.as_deref(), subdir, file)
-        .into_iter()
-        .find(|p| p.exists())
+    let api_dir = env_nonempty("SERVAL_API_DIR").map(PathBuf::from);
+    find_file(api_dir.as_deref(), &[subdir], file)
 }
 
-fn sources_with(
-    custom_dir: Option<&Path>,
-    mcp_override: Option<&Path>,
-    filter: Option<Stub>,
-) -> Vec<(Stub, StubSource)> {
-    let mcp_path = match custom_dir {
-        Some(_) => mcp_override.filter(|p| p.exists()).map(Path::to_path_buf),
-        None => resolve_mcp_path(mcp_override),
-    };
-    let mut out = Vec::new();
-    for stub in STUBS {
-        if !stub.matches(filter) {
-            continue;
-        }
-        if let Some(file) = find_stub_file(custom_dir, stub) {
-            out.push((stub, StubSource::File(file)));
-            continue;
-        }
-        if let (Some(entry_name), Some(zip_path)) = (stub.mcp_entry(), mcp_path.as_ref()) {
-            out.push((
-                stub,
-                StubSource::ZipEntry {
-                    zip_path: zip_path.clone(),
-                    entry_name,
-                },
-            ));
-        }
+fn read_stub(
+    stub: Stub,
+    api_dir: Option<&Path>,
+    mcp_path: Option<&Path>,
+) -> Result<Option<String>, String> {
+    if let Some(path) = find_file(api_dir, stub.developer_subdirs(), stub.file_name()) {
+        return fs::read_to_string(path)
+            .map(Some)
+            .map_err(|e| e.to_string());
     }
-    out
-}
-
-pub fn stub_sources(filter: Option<Stub>) -> Vec<(Stub, PathBuf)> {
-    let custom = env_nonempty("SERVAL_API_DIR").map(PathBuf::from);
-    let mcp = env_nonempty("SERVAL_RESOLVE_MCP").map(PathBuf::from);
-    sources_with(custom.as_deref(), mcp.as_deref(), filter)
-        .into_iter()
-        .map(|(s, src)| (s, src.path().to_path_buf()))
-        .collect()
+    let (Some(entry_name), Some(zip_path)) = (stub.mcp_entry(), mcp_path) else {
+        return Ok(None);
+    };
+    zip_read::read_entry(zip_path, entry_name)?
+        .map(String::from_utf8)
+        .transpose()
+        .map_err(|e| format!("Invalid UTF-8 in {}:{entry_name}: {e}", zip_path.display()))
 }
 
 pub fn search_api(
@@ -230,10 +156,16 @@ pub fn search_api(
     filter: Option<Stub>,
     limit: Option<usize>,
 ) -> Result<String, String> {
-    let custom = env_nonempty("SERVAL_API_DIR").map(PathBuf::from);
+    let api_dir = env_nonempty("SERVAL_API_DIR").map(PathBuf::from);
     let mcp = env_nonempty("SERVAL_RESOLVE_MCP").map(PathBuf::from);
-    let sources = sources_with(custom.as_deref(), mcp.as_deref(), filter);
-    search(query, class_filter, filter, limit, &sources)
+    search(
+        query,
+        class_filter,
+        filter,
+        limit,
+        api_dir.as_deref(),
+        mcp.as_deref(),
+    )
 }
 
 fn search(
@@ -241,105 +173,82 @@ fn search(
     class_filter: Option<&str>,
     filter: Option<Stub>,
     limit: Option<usize>,
-    sources: &[(Stub, StubSource)],
+    api_dir: Option<&Path>,
+    mcp_override: Option<&Path>,
 ) -> Result<String, String> {
-    if sources.is_empty() {
-        return Err(NO_STUBS_ERR.into());
-    }
-
     let tokens: Vec<String> = query.split_whitespace().map(|t| t.to_lowercase()).collect();
+    let lists_sections = class_filter.is_none() && filter == Some(Stub::Fusion);
+    let mcp_path = resolve_mcp_path(api_dir, mcp_override);
 
-    if !tokens.is_empty() {
-        let class_lower = class_filter.map(str::to_lowercase);
-        return search_lines(query, &tokens, class_lower.as_deref(), limit, sources);
-    }
-    if let Some(raw_class) = class_filter {
-        let want_class = raw_class.to_lowercase();
-        let mut loaded_any = false;
-        let mut empty_fallback: Option<String> = None;
-        for (stub, src) in sources.iter().filter(|(s, _)| s.is_python_stub()) {
-            let Some(text) = src.read_text()? else {
-                continue;
-            };
-            loaded_any = true;
-            if let Some((block, member_count)) =
-                extract_class_outline_counted(&text, &want_class, limit)
-            {
-                let formatted = format!("[{}] class outline:\n{block}", stub.label());
-                if member_count > 0 {
-                    return Ok(formatted);
-                }
-                if empty_fallback.is_none() {
-                    empty_fallback = Some(formatted);
-                }
+    let mut stubs = Vec::new();
+    for stub in STUBS {
+        let wanted = !tokens.is_empty() || lists_sections || stub.is_python_stub();
+        if wanted && stub.matches(filter) {
+            if let Some(text) = read_stub(stub, api_dir, mcp_path.as_deref())? {
+                stubs.push((stub, text));
             }
         }
-        if let Some(fallback) = empty_fallback {
-            return Ok(fallback);
-        }
-        if !loaded_any {
-            return Err(NO_STUBS_ERR.into());
-        }
-        return Err(format!("Class not found: {raw_class}"));
     }
-    if filter == Some(Stub::Fusion) {
-        let mut classes = Vec::new();
-        let mut sections = Vec::new();
-        let mut loaded_any = false;
-        for (stub, src) in sources {
-            let Some(text) = src.read_text()? else {
-                continue;
-            };
-            loaded_any = true;
-            if stub.is_python_stub() {
-                collect_classes(&text, &mut classes, None);
-            } else {
-                sections.extend(
-                    text.lines()
-                        .filter_map(heading)
-                        .filter(|h| !h.is_empty())
-                        .map(str::to_string),
-                );
-            }
-        }
-        if !loaded_any {
-            return Err(NO_STUBS_ERR.into());
-        }
-        return Ok(match (classes.is_empty(), sections.is_empty()) {
-            (false, false) => format!(
-                "{}\n{}",
-                summarize("Classes", "classes", classes, limit),
-                summarize("Sections", "sections", sections, limit),
-            ),
-            (false, true) => summarize("Classes", "classes", classes, limit),
-            (true, _) => summarize("Sections", "sections", sections, limit),
-        });
-    }
-    let mut classes = Vec::new();
-    let mut seen = HashSet::new();
-    let mut loaded_any = false;
-    for (_, src) in sources.iter().filter(|(s, _)| s.is_python_stub()) {
-        let Some(text) = src.read_text()? else {
-            continue;
-        };
-        loaded_any = true;
-        collect_classes(&text, &mut classes, Some(&mut seen));
-    }
-    if !loaded_any {
+    if stubs.is_empty() {
         return Err(NO_STUBS_ERR.into());
     }
-    Ok(summarize("Classes", "classes", classes, limit))
+
+    match class_filter {
+        _ if !tokens.is_empty() => {
+            let class_lower = class_filter.map(str::to_lowercase);
+            Ok(search_lines(
+                query,
+                &tokens,
+                class_lower.as_deref(),
+                limit,
+                &stubs,
+            ))
+        }
+        Some(class) => class_outline(class, limit, &stubs),
+        None => Ok(list_names(limit, &stubs)),
+    }
 }
 
-fn collect_classes(text: &str, out: &mut Vec<String>, mut seen: Option<&mut HashSet<String>>) {
-    for (name, _) in text.lines().filter_map(parse_toplevel_type) {
-        if let Some(ref mut set) = seen {
-            if !set.insert(name.to_string()) {
-                continue;
+fn class_outline(
+    class: &str,
+    limit: Option<usize>,
+    stubs: &[(Stub, String)],
+) -> Result<String, String> {
+    let want_class = class.to_lowercase();
+    let mut empty_fallback = None;
+    for (stub, text) in stubs {
+        if let Some((block, member_count)) = extract_class_outline_counted(text, &want_class, limit)
+        {
+            let formatted = format!("[{}] class outline:\n{block}", stub.label());
+            if member_count > 0 {
+                return Ok(formatted);
             }
+            empty_fallback.get_or_insert(formatted);
         }
-        out.push(name.to_string());
     }
+    empty_fallback.ok_or_else(|| format!("Class not found: {class}"))
+}
+
+fn list_names(limit: Option<usize>, stubs: &[(Stub, String)]) -> String {
+    let mut seen = HashSet::new();
+    let mut classes = Vec::new();
+    let mut sections = Vec::new();
+    for (stub, text) in stubs {
+        if stub.is_python_stub() {
+            let types = text.lines().filter_map(parse_toplevel_type);
+            classes.extend(types.filter_map(|(name, _)| seen.insert(name).then_some(name)));
+        } else {
+            sections.extend(text.lines().filter_map(heading).filter(|h| !h.is_empty()));
+        }
+    }
+    let mut parts = Vec::new();
+    if !classes.is_empty() || sections.is_empty() {
+        parts.push(summarize("Classes", "classes", classes, limit));
+    }
+    if !sections.is_empty() {
+        parts.push(summarize("Sections", "sections", sections, limit));
+    }
+    parts.join("\n")
 }
 
 fn heading(line: &str) -> Option<&str> {
@@ -350,7 +259,7 @@ fn heading(line: &str) -> Option<&str> {
     )
 }
 
-fn summarize(label: &str, noun: &str, mut items: Vec<String>, limit: Option<usize>) -> String {
+fn summarize(label: &str, noun: &str, mut items: Vec<&str>, limit: Option<usize>) -> String {
     let total = items.len();
     if let Some(max_n) = limit {
         items.truncate(max_n);
@@ -389,17 +298,12 @@ fn search_lines(
     tokens: &[String],
     class_lower: Option<&str>,
     limit: Option<usize>,
-    sources: &[(Stub, StubSource)],
-) -> Result<String, String> {
+    stubs: &[(Stub, String)],
+) -> String {
     let mut def_hits: Vec<String> = Vec::new();
     let mut other_hits: Vec<String> = Vec::new();
-    let mut loaded_any = false;
 
-    for (stub, src) in sources {
-        let Some(text) = src.read_text()? else {
-            continue;
-        };
-        loaded_any = true;
+    for (stub, text) in stubs {
         let lines: Vec<&str> = text.lines().collect();
         let label = stub.label();
         let mut current_class = "";
@@ -489,13 +393,9 @@ fn search_lines(
         }
     }
 
-    if !loaded_any {
-        return Err(NO_STUBS_ERR.into());
-    }
-
     let total = def_hits.len() + other_hits.len();
     if total == 0 {
-        return Ok(format!("No matches for \"{query}\"."));
+        return format!("No matches for \"{query}\".");
     }
 
     let mut hits = def_hits;
@@ -503,7 +403,7 @@ fn search_lines(
     hits.truncate(limit.unwrap_or(30));
 
     if hits.is_empty() {
-        return Ok(format!("... ({total} matches; pass --limit N to view)"));
+        return format!("... ({total} matches; pass --limit N to view)");
     }
 
     let mut out = hits.join("\n");
@@ -513,7 +413,7 @@ fn search_lines(
             total - hits.len()
         ));
     }
-    Ok(out)
+    out
 }
 
 fn typed_dict_keys<'a>(lines: &[&'a str], start: usize) -> Vec<&'a str> {
@@ -670,13 +570,7 @@ mod tests {
         filter: Option<Stub>,
         limit: Option<usize>,
     ) -> Result<String, String> {
-        search(
-            query,
-            class,
-            filter,
-            limit,
-            &sources_with(Some(dir), None, filter),
-        )
+        search(query, class, filter, limit, Some(dir), None)
     }
 
     fn make_temp_stub_dir(pyi: &str, fusion_md: Option<&str>) -> PathBuf {
@@ -917,10 +811,12 @@ class UIManager:
         ]);
         fs::write(&zip_path, zip_bytes).unwrap();
 
-        let sources = sources_with(Some(&zip_dir), Some(&zip_path), None);
-        let from_zip = search("FindWindow", None, None, None, &sources).unwrap();
+        let search_zip = |query, class| {
+            search(query, class, None, None, Some(&zip_dir), Some(&zip_path)).unwrap()
+        };
+        let from_zip = search_zip("FindWindow", None);
         assert!(from_zip.contains("[ui:UIManager:"), "{from_zip}");
-        let from_zip_cls = search("", Some("Composition"), None, None, &sources).unwrap();
+        let from_zip_cls = search_zip("", Some("Composition"));
         assert!(
             from_zip_cls.starts_with("[fusion-api] class outline:"),
             "{from_zip_cls}"
