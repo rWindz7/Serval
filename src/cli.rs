@@ -340,7 +340,7 @@ fn exec_payload(args: &[String], audit_log: Option<String>) -> Result<(String, u
 fn cmd_api(args: &[String]) -> Result<Output, CliError> {
     let mut query: Vec<&str> = Vec::new();
     let mut class_filter = None;
-    let mut stub_filter = "all";
+    let mut stub_filter = None;
     let mut limit = None;
     let mut doc = None;
     let mut section = None;
@@ -352,7 +352,10 @@ fn cmd_api(args: &[String]) -> Result<Output, CliError> {
             _ if end_of_flags || !arg.starts_with('-') => query.push(arg),
             "--" => end_of_flags = true,
             "--class" | "-c" => class_filter = Some(next_val(args, i, "--class")?),
-            "--stub" => stub_filter = next_val(args, i, "--stub")?,
+            "--stub" => {
+                let stub = next_val(args, i, "--stub")?;
+                stub_filter = Some(api_search::Stub::parse_filter(stub)?);
+            }
             "--doc" => doc = Some(api_docs::Doc::parse(next_val(args, i, "--doc")?)?),
             "--section" => section = Some(next_val(args, i, "--section")?),
             "--changelog" => changelog = true,
@@ -367,6 +370,18 @@ fn cmd_api(args: &[String]) -> Result<Output, CliError> {
     if doc.is_some() && changelog {
         return Err("--doc cannot be combined with --changelog".into());
     }
+    let query = query.join(" ");
+    if (doc.is_some() || changelog)
+        && (!query.trim().is_empty()
+            || class_filter.is_some()
+            || stub_filter.is_some()
+            || limit.is_some())
+    {
+        return Err(
+            "A query, --class, --stub and --limit only apply to a stub search, not to --doc or --changelog"
+                .into(),
+        );
+    }
     if section.is_some() && doc.is_none() {
         return Err("--section requires --doc".into());
     }
@@ -378,12 +393,7 @@ fn cmd_api(args: &[String]) -> Result<Output, CliError> {
     } else if changelog {
         api_docs::read_changelog(since)?
     } else {
-        api_search::search_api(
-            &query.join(" "),
-            class_filter,
-            api_search::Stub::parse_filter(stub_filter)?,
-            limit,
-        )?
+        api_search::search_api(&query, class_filter, stub_filter.flatten(), limit)?
     };
     Ok(Output::Text(format!("{out}\n")))
 }
