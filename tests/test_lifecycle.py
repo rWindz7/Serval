@@ -1,6 +1,147 @@
 from __future__ import annotations
 
-from serval_harness import run_cli, Serval
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+
+from serval_harness import DAEMON, open_raw_conn, run_cli, Serval
+
+
+def reply_of(proc):
+    return json.loads(proc.communicate(timeout=20)[0])
+
+
+def statuses(s, count):
+    replies = [reply_of(p) for p in [s.start("status") for _ in range(count)]]
+    assert all(r["ok"] for r in replies), [r for r in replies if not r["ok"]]
+
+
+def test_stop_and_restart_an_idle_daemon():
+    with Serval() as s:
+        s.call("status")
+        pid = s.pid
+        restarted = s.data("daemon", "restart")
+        assert restarted["pid"] != pid and "escalated" not in restarted, restarted
+        assert s.data("daemon", "stop") == {"stopping": True, "pid": restarted["pid"]}
+        assert not s.daemon_pids()
+        s.err("DAEMON_NOT_RUNNING", "daemon", "stop")
+        s.err("CLI_ERROR", "daemon", "status", "--force")
+
+
+def test_stop_does_not_kill_a_busy_daemon():
+    with Serval() as s:
+        busy = s.start_busy(60)
+        detail = s.err("DAEMON_BUSY", "daemon", "stop")["errorDetail"]
+        assert detail["retryable"] is True and "`serval daemon stop --force`" in detail["fix"], detail
+        assert busy.poll() is None, "the running command must go on"
+        os.kill(int(s.read(s.env["SERVAL_PID"])), 9)
+        busy.communicate()
+
+
+def test_forced_restart_replaces_a_busy_daemon():
+    with Serval() as s:
+        busy = s.start_busy(60)
+        pid = int(s.read(s.env["SERVAL_PID"]))
+        restarted = s.data("daemon", "restart", "--force")
+        assert restarted["escalated"] == "SIGKILL" and restarted["pid"] != pid, restarted
+        assert reply_of(busy)["errorDetail"]["code"] == "DAEMON_DISCONNECTED"
+        assert s.pid == restarted["pid"]
+
+
+def test_stop_leaves_a_daemon_of_another_socket_alone():
+    with Serval() as s:
+        s.call("status")
+        pid = s.pid
+        for action in ("status", "stop"):
+            p, _ = run_cli(["daemon", action], {**s.env, "SERVAL_SOCKET": s.path("other.sock")})
+            assert json.loads(p.stdout)["errorDetail"]["code"] == "DAEMON_NOT_RUNNING", p.stdout
+        assert s.pid == pid and int(s.read(s.env["SERVAL_PID"])) == pid
+
+
+def test_cold_start_and_kill_recover_with_one_daemon():
+    with Serval() as s:
+        statuses(s, 20)
+        first = s.pid
+        assert sys.platform == "win32" or s.daemon_pids() == [first]
+        os.kill(first, 9)
+        statuses(s, 20)
+        assert s.pid != first
+        assert sys.platform == "win32" or s.daemon_pids() == [s.pid]
+
+
+def test_second_daemon_leaves_the_socket_of_the_first_alone():
+    with Serval() as s:
+        s.call("status")
+        pid = s.pid
+        other_pid = s.path("other.pid")
+        second = subprocess.Popen([sys.executable, DAEMON, "--socket", s.env["SERVAL_SOCKET"], "--pid-file", other_pid], env=s.env)
+        time.sleep(1)
+        assert s.pid == pid and not os.path.exists(other_pid)
+        second.kill()
+        second.wait()
+
+
+def test_denied_connect_never_replaces_the_daemon():
+    if sys.platform == "win32" or os.getuid() == 0:
+        return
+    with Serval() as s:
+        s.call("status")
+        pid = s.pid
+        sock = s.env["SERVAL_SOCKET"]
+        inode = os.stat(sock).st_ino
+        os.chmod(sock, 0)
+        for args in (["status"], ["daemon", "status"]):
+            res = s.err("DAEMON_CONNECTION_FAILED", *args)
+            assert sock in res["error"] and "ermission denied" in res["error"], res
+        os.chmod(sock, 0o600)
+        assert os.stat(sock).st_ino == inode and s.pid == pid and s.daemon_pids() == [pid]
+
+
+def test_refused_connect_never_replaces_a_live_daemon():
+    if sys.platform == "win32":
+        return
+    with Serval() as s:
+        s.start_busy(60)
+        running = s.daemon_pids()
+        sock = s.env["SERVAL_SOCKET"]
+        os.unlink(sock)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as full:
+            full.bind(sock)
+            assert s.err("DAEMON_BUSY", "status")["errorDetail"]["retryable"] is True
+            assert os.path.exists(sock) and s.daemon_pids() == running
+    assert not s.daemon_pids(), "the harness must not leave a stuck daemon behind"
+
+
+def test_daemon_that_lost_its_socket_makes_way():
+    if sys.platform == "win32":
+        return
+    with Serval() as s:
+        s.call("status")
+        pid = s.pid
+        os.unlink(s.env["SERVAL_SOCKET"])
+        s.data("status")
+        assert s.pid != pid and s.daemon_pids() == [s.pid]
+
+
+def test_requests_queued_at_shutdown_are_refused_as_retryable():
+    with Serval() as s:
+        timed_out = s.start_busy(60, timeout=2)
+        silent = open_raw_conn(s.env["SERVAL_SOCKET"])
+        queued = [s.start("status") for _ in range(3)]
+        try:
+            assert reply_of(timed_out)["errorDetail"]["code"] == "TIMEOUT"
+            for proc in queued:
+                detail = reply_of(proc)["errorDetail"]
+                assert detail["code"] == "DAEMON_STOPPING" and detail["retryable"] is True, detail
+                assert "not executed" in detail["message"], detail
+            t0 = time.monotonic()
+            s.data("status")
+            assert time.monotonic() - t0 < 5, "a silent client must not hold up the next daemon"
+        finally:
+            silent.close()
 
 
 def test_daemon_log_reports_what_it_cannot_read():
@@ -19,3 +160,12 @@ def test_missing_daemon_override_is_an_error():
         s.env["SERVAL_DAEMON"] = s.path("nope.py")
         res = s.err("DAEMON_SPAWN_FAILED", "status")
         assert "SERVAL_DAEMON" in res["error"] and "nope.py" in res["error"], res
+
+
+def test_restart_replaces_an_endpoint_whose_port_was_reused():
+    if sys.platform != "win32":
+        return
+    with Serval() as s, socket.create_server(("127.0.0.1", 0)) as stranger:
+        s.write("serval.sock", json.dumps({"port": stranger.getsockname()[1], "token": "x", "pid": 4}))
+        s.data("daemon", "restart")
+        s.data("status")

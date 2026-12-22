@@ -3,11 +3,10 @@ from __future__ import annotations
 import json
 import os
 import select
-import subprocess
 import sys
 import time
 
-from serval_harness import BIN, run_cli, open_raw_conn, raw_socket_send, Serval
+from serval_harness import run_cli, open_raw_conn, raw_socket_send, Serval
 
 
 def expect_error(s, args, code, retryable, fix_has="", stdin=None):
@@ -129,15 +128,7 @@ def test_cli_ipc_error_detail():
         expect_error(s, ["exec", "--stdin"], "PAYLOAD_TOO_LARGE", False, stdin="result = 1\n#" + "x" * (9 * 1024 * 1024))
         s.data("daemon", "status")
 
-        started = s.path("busy.started")
-        busy = subprocess.Popen(
-            [BIN, "exec", "--timeout", "20", "--code", f"import time\nopen({started!r}, 'w').close()\ntime.sleep(6)\nresult = 'done'"],
-            env=s.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
-        deadline = time.monotonic() + 10
-        while not os.path.exists(started):
-            assert time.monotonic() < deadline, "busy exec never started"
-            time.sleep(0.02)
+        busy = s.start_busy(6)
         expect_error(s, ["daemon", "status"], "DAEMON_TIMEOUT", False, "serval inspect")
         busy.communicate()
         expect_error(s, ["exec", "--code", "import os\nos._exit(0)"], "DAEMON_DISCONNECTED", False, "serval inspect")

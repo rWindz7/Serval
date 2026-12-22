@@ -65,10 +65,11 @@ COMMANDS:
                                           Heading outline of a Developer doc, or one section of it
   api --changelog [--since VERSION]       Scripting API changelog sections, newest first
   daemon <status|start|stop|restart|log>  Manage resident background daemon
+  daemon <stop|restart> --force           Kill the daemon if a running command keeps it from exiting
 
 ENV:
   SERVAL_SOCKET       Unix socket path (default: /tmp/serval-<uid>.sock)
-  SERVAL_PID          Daemon PID file path (default: /tmp/serval-<uid>.pid)
+  SERVAL_PID          Daemon PID file path (default: /tmp/serval-<uid>.pid, or <SERVAL_SOCKET>.pid if that is set)
   SERVAL_LOG          Daemon log file path (default: /tmp/serval-<uid>.log)
   SERVAL_PYTHON       Python interpreter for daemon (default: ResolvePython)
   SERVAL_DAEMON       Override path to daemon/serval_daemon.py

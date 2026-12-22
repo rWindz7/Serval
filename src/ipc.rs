@@ -1,8 +1,9 @@
-#[cfg(windows)]
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 #[cfg(windows)]
 use std::net::TcpStream;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -16,6 +17,8 @@ const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 const SENT_REQUEST_FIX: &str = "The daemon may still be executing this request; for write commands run `serval inspect` to verify state before deciding whether to retry.";
 
+pub const BUSY_FIX: &str = "Retry when the running command has finished. `serval daemon stop --force` kills the daemon; that can leave the command half done, so run `serval inspect` afterwards.";
+
 #[cfg(unix)]
 type Stream = UnixStream;
 #[cfg(windows)]
@@ -26,10 +29,31 @@ pub struct ClientConn {
     token: Option<String>,
 }
 
+fn labelled(e: io::Error, doing: String) -> io::Error {
+    io::Error::new(e.kind(), format!("Failed to {doing}: {e}"))
+}
+
 #[cfg(unix)]
-pub fn connect_endpoint(sock: &Path) -> Result<ClientConn, String> {
-    let stream = UnixStream::connect(sock)
-        .map_err(|e| format!("Failed to connect to {}: {e}", sock.display()))?;
+pub fn uid() -> u32 {
+    extern "C" {
+        fn getuid() -> u32;
+    }
+    unsafe { getuid() }
+}
+
+#[cfg(unix)]
+pub fn connect_endpoint(sock: &Path) -> io::Result<ClientConn> {
+    let label = |e| labelled(e, format!("connect to {}", sock.display()));
+    let owner = fs::symlink_metadata(sock).map_err(label)?.uid();
+    if owner != uid() {
+        // Any local user can create a socket in /tmp and wait for our requests there.
+        let refused = format!("it belongs to another user (uid {owner})");
+        return Err(label(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            refused,
+        )));
+    }
+    let stream = UnixStream::connect(sock).map_err(label)?;
     Ok(ClientConn {
         stream,
         token: None,
@@ -37,12 +61,13 @@ pub fn connect_endpoint(sock: &Path) -> Result<ClientConn, String> {
 }
 
 #[cfg(windows)]
-pub fn connect_endpoint(endpoint_file: &Path) -> Result<ClientConn, String> {
+pub fn connect_endpoint(endpoint_file: &Path) -> io::Result<ClientConn> {
     let text = fs::read_to_string(endpoint_file)
-        .map_err(|e| format!("Failed to read endpoint {}: {e}", endpoint_file.display()))?;
-    let (port, token) = parse_endpoint(&text, endpoint_file)?;
+        .map_err(|e| labelled(e, format!("read endpoint {}", endpoint_file.display())))?;
+    let (port, token) = parse_endpoint(&text, endpoint_file)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let stream = TcpStream::connect(("127.0.0.1", port))
-        .map_err(|e| format!("Failed to connect to 127.0.0.1:{port}: {e}"))?;
+        .map_err(|e| labelled(e, format!("connect to 127.0.0.1:{port}")))?;
     Ok(ClientConn {
         stream,
         token: Some(token),
@@ -274,6 +299,19 @@ mod tests {
             .unwrap();
         assert_eq!(reply_out.body, reply.trim_end());
         assert!(!reply_out.ok);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_of_another_user_is_refused() {
+        if uid() != 0 {
+            let err = connect_endpoint(Path::new("/")).err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(
+                err.to_string(),
+                "Failed to connect to /: it belongs to another user (uid 0)"
+            );
+        }
     }
 
     #[cfg(unix)]

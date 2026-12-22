@@ -396,15 +396,16 @@ fn cmd_api(args: &[String]) -> Result<Output, CliError> {
 }
 
 fn cmd_daemon(args: &[String]) -> Result<Output, CliError> {
-    if args.len() > 1 {
-        return Err(format!("Unknown daemon argument: {}", args[1]).into());
-    }
     let action = args.first().map(|s| s.as_str()).unwrap_or("status");
+    let force = matches!(action, "stop" | "restart") && args.get(1).is_some_and(|a| a == "--force");
+    if let Some(extra) = args.get(1 + usize::from(force)) {
+        return Err(format!("Unknown daemon argument: {extra}").into());
+    }
     match action {
         "status" => rpc_no_spawn("ping", "{}", 5).map(Output::Json),
         "start" => rpc("ping", "{}", 10).map(Output::Json),
-        "stop" => stop_daemon(),
-        "restart" => restart_daemon(),
+        "stop" => stop_daemon(force).map(Output::Json),
+        "restart" => restart_daemon(force).map(Output::Json),
         "log" => {
             let lp = log_path();
             match fs::read(&lp) {
