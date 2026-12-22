@@ -105,8 +105,9 @@ pub fn call(
     timeout_secs: u64,
 ) -> Result<Reply, CliError> {
     let ClientConn { stream, token } = conn;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout_secs)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let timeout = Some(Duration::from_secs(timeout_secs));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
 
     let token_field = match token {
         Some(t) => format!(",\"token\":{}", json::escape(&t)),
@@ -121,6 +122,13 @@ pub fn call(
     exchange(stream, &line)
 }
 
+fn timed_out(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
 fn exchange<S: Read + Write>(mut stream: S, line: &str) -> Result<Reply, CliError> {
     if line.trim_end_matches('\n').len() > MAX_LINE_BYTES {
         return Err(CliError::new(
@@ -131,6 +139,15 @@ fn exchange<S: Read + Write>(mut stream: S, line: &str) -> Result<Reply, CliErro
         ));
     }
     if let Err(e) = stream.write_all(line.as_bytes()) {
+        if timed_out(&e) {
+            return Err(CliError::new(
+                "DAEMON_BUSY",
+                "The daemon is busy and did not read the request in time; it was not executed"
+                    .into(),
+                true,
+                Some(BUSY_FIX),
+            ));
+        }
         let mut resp = String::new();
         let _ = BufReader::new(stream).read_line(&mut resp);
         if let Ok(ok) = reply_ok(&resp) {
@@ -148,9 +165,10 @@ fn exchange<S: Read + Write>(mut stream: S, line: &str) -> Result<Reply, CliErro
     let sent =
         |code: &'static str, msg: String| CliError::new(code, msg, false, Some(SENT_REQUEST_FIX));
     let read_failed = |e: io::Error| {
-        let code = match e.kind() {
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => "DAEMON_TIMEOUT",
-            _ => "DAEMON_DISCONNECTED",
+        let code = if timed_out(&e) {
+            "DAEMON_TIMEOUT"
+        } else {
+            "DAEMON_DISCONNECTED"
         };
         sent(code, format!("Socket read failed: {e}"))
     };
@@ -299,6 +317,42 @@ mod tests {
             .unwrap();
         assert_eq!(reply_out.body, reply.trim_end());
         assert!(!reply_out.ok);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn request_the_daemon_never_reads_is_dropped_as_not_executed() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let started = std::time::Instant::now();
+        let err = exchange(client, &format!("{}\n", "x".repeat(1024 * 1024))).unwrap_err();
+        assert_error(&err, "DAEMON_BUSY", true, true);
+        assert!(started.elapsed() < Duration::from_secs(4));
+        let mut partial = Vec::new();
+        server.read_to_end(&mut partial).unwrap();
+        assert!(!partial.contains(&b'\n'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn call_waits_as_long_to_send_as_to_receive() {
+        let (stream, mut server) = UnixStream::pair().unwrap();
+        let client = stream.try_clone().unwrap();
+        server.write_all(b"{\"ok\":true}\n").unwrap();
+        let conn = ClientConn {
+            stream,
+            token: None,
+        };
+        assert!(call(conn, "do", "{}", 300).unwrap().ok);
+        assert_eq!(
+            client.write_timeout().unwrap(),
+            Some(Duration::from_secs(300))
+        );
     }
 
     #[cfg(unix)]

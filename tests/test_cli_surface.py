@@ -25,6 +25,7 @@ def test_socket_hardening():
         s.call("status")
         pid = s.pid
         raw_socket_send(s.env["SERVAL_SOCKET"], b"", expect_reply=False)
+        raw_socket_send(s.env["SERVAL_SOCKET"], b'{"id":1,"cmd":"shutdown","args":{}}', expect_reply=False)
         if sys.platform == "win32":
             unauth = json.loads(raw_socket_send(s.env["SERVAL_SOCKET"], b'{"id":1,"cmd":"ping","args":{}}\n').decode("utf-8"))
             assert unauth["ok"] is False and unauth["errorDetail"]["code"] == "UNAUTHORIZED", unauth
@@ -33,7 +34,7 @@ def test_socket_hardening():
         assert big["ok"] is False and big["errorDetail"]["code"] == "PAYLOAD_TOO_LARGE", big
         res = s.err("SERIALIZATION_ERROR", "exec", "--code", r"result = '\ud800'")
         assert res["errorDetail"]["retryable"] is False and "surrogates not allowed" in res["error"], res
-        assert s.pid == pid, "EOF, oversize and unserializable replies must not crash the daemon"
+        assert s.pid == pid, "EOF, a cut-off request, oversize and unserializable replies must not stop the daemon"
 
 
 def test_inspect_track_ops_and_diff():

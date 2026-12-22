@@ -334,7 +334,7 @@ def _read_line(conn: socket.socket, conn_timeout: float) -> bytes:
         except socket.timeout:
             raise timed_out from None
         if not chunk:
-            return bytes(buf)
+            return b""  # The client gave up before the newline and was told that nothing ran.
         nl = chunk.find(b"\n")
         end = nl if nl != -1 else len(chunk)
         if len(buf) + end > MAX_LINE_BYTES:
