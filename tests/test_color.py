@@ -22,6 +22,51 @@ def test_frame_target_converts_timeline_position_to_item_offset():
         s.err("INVALID_PARAMS", "frame", "--out", out, "--target", "V1:2", "--offset", "120")
 
 
+def test_timecodes_select_the_same_frame_in_every_command():
+    with Serval() as s:
+        out = s.path("tc.jpg")
+        for start_tc, start_frame, fps, drop, tc in (
+            ("01:00:50;00", 109392, "29.97", "1", "01:01:05:00"),
+            ("10:00:00:00", 0, "24", "0", "10:00:18:16"),
+        ):
+            s.exec(f"""
+shift = {start_frame} - timeline.GetStartFrame()
+for tracks in timeline._tracks.values():
+    for clips in tracks.values():
+        for it in clips:
+            it._start += shift
+            it._end += shift
+timeline.GetStartFrame = lambda: {start_frame}
+timeline.GetEndFrame = lambda: {start_frame + 600}
+timeline.GetSettings = lambda: {{'timelineFrameRate': '{fps}', 'timelineDropFrameTimecode': '{drop}'}}
+timeline._start_tc = '{start_tc}'
+timeline._tc = '{tc}'
+""")
+            got = {
+                "frame": s.data("frame", "--out", out, "--tc", tc)["frameOffset"],
+                "playhead": s.data("frame", "--out", out)["frameOffset"],
+                "item": s.data("frame", "--out", out, "--target", "V2:1", "--tc", tc)["frameOffset"] + 400,
+                "thumbs": s.data("thumbs", "--out", out, "--count", "1", "--start", tc)["frames"][0],
+                "playheadFrame": s.data("inspect")["timeline"]["playheadFrame"] - start_frame,
+            }
+            assert set(got.values()) == {448}, (start_tc, got)
+            ranged = s.data("inspect", "--tracks", "V2", "--range", f"{tc}..{tc}")["timeline"]["clips"]
+            assert [c["id"] for c in ranged] == [s.data("grade", "--tc", tc)["id"]] == ["v2-comp"], (start_tc, ranged)
+        s.exec("timeline._tc = 'bad'")
+        assert s.data("inspect")["timeline"]["playheadFrame"] is None
+
+
+def test_frame_rejects_a_timecode_outside_the_timeline():
+    with Serval() as s:
+        out = s.path("edge.jpg")
+        for tc in ("00:59:59:23", "01:00:25:00"):
+            s.err("INVALID_PARAMS", "frame", "--out", out, "--tc", tc)
+        assert s.data("frame", "--out", out, "--tc", "01:00:00:00")["frameOffset"] == 0
+        assert s.data("frame", "--out", out, "--tc", "01:00:24:23")["frameOffset"] == 599
+        s.exec("timeline._tc = '01:00:25:00'")
+        assert s.data("frame", "--out", out)["frameOffset"] == 600, "the playhead can sit one frame past the end"
+
+
 def test_frame_clip_and_photo_sources():
     with Serval() as s:
         out = s.path("ref.jpg")
@@ -32,6 +77,7 @@ def test_frame_clip_and_photo_sources():
         s.err("TARGET_NOT_FOUND", "frame", "--out", out, "--source", "clip", "--clip", "nope")
         s.err("INVALID_PARAMS", "frame", "--out", out, "--source", "clip")
         s.err("INVALID_PARAMS", "frame", "--out", out, "--source", "clip", "--clip", "A001_RAW.MOV", "--target", "V1:0")
+        assert s.data("frame", "--out", out, "--clip", "A001_RAW.MOV")["source"] == "clip"
 
         photo = s.data("frame", "--out", out, "--source", "photo")
         assert photo["source"] == "photo" and photo["width"] == 4000 and s.read(out) == "FAKEJPG_PHOTO"
@@ -39,6 +85,68 @@ def test_frame_clip_and_photo_sources():
         s.exec("project.photo_album = None")
         s.err("TARGET_NOT_FOUND", "frame", "--out", out, "--source", "photo")
         s.err("INVALID_PARAMS", "frame", "--out", out, "--source", "bogus")
+
+
+def test_frame_and_thumbs_share_source_and_out_checks():
+    with Serval() as s:
+        out = s.path("x.jpg")
+        for cmd in ("frame", "thumbs"):
+            s.err("INVALID_PARAMS", cmd)
+            for flags in (
+                ("--source", "clip", "--clip", "A001_RAW.MOV", "--timeline", "Main Cut"),
+                ("--source", "photo", "--timeline", "Main Cut"),
+                ("--source", "timeline", "--clip", "A001_RAW.MOV"),
+                ("--target", "V1:0", "--clip", "A001_RAW.MOV"),
+            ):
+                s.err("INVALID_PARAMS", cmd, "--out", out, *flags)
+
+
+def test_export_frame_preview_fails_like_the_live_run():
+    with Serval() as s:
+        base = {"op": "export_frame", "out": s.path("new/frame.jpg")}
+        for opts, code in (
+            ({"source": "clip", "clip": "Nope"}, "TARGET_NOT_FOUND"),
+            ({"target": "V1:0", "offset": 99999}, "INVALID_PARAMS"),
+            ({"target": "V9:0"}, "TARGET_NOT_FOUND"),
+            ({"tc": "05:00:00:00"}, "INVALID_PARAMS"),
+            ({"timeline": "Nope"}, "TIMELINE_NOT_FOUND"),
+            ({"roi": [0.25, 0.25, 0.5]}, "INVALID_PARAMS"),
+            ({"roi": "0.25,0.25,0.5,0.5"}, "INVALID_PARAMS"),
+            ({"roi": [0.25, 0.25, 0.5, True]}, "INVALID_PARAMS"),
+        ):
+            for flags in (["--dry-run"], []):
+                s.fails({**base, **opts}, code, *flags)
+        item = s.op({**base, "target": "V1:2", "offset": 5}, "--dry-run")
+        assert item["wouldExecute"] and item["wouldAffectCount"] == 1 and item["frameOffset"] == 5, item
+        assert item["targets"] == [{"id": "v1-1", "name": "A002_REV.mov"}] and item["timeline"] == "Main Cut", item
+        whole = s.op({**base, "roi": [0, 0, 0.5, 1]}, "--dry-run")
+        assert whole["frameOffset"] == 48 and "wouldAffectCount" not in whole, whole
+        assert s.op({**base, "source": "photo"}, "--dry-run")["id"] == "photo-1"
+        assert not os.path.exists(s.path("new"))
+        s.op({**base, "roi": [0.25, 0, 0.5, 1]})
+        assert s.read(base["out"]) == "FAKEJPG:48:None:0.25"
+
+
+def test_max_dim_has_one_documented_spelling():
+    with Serval() as s:
+        out = s.path("dim.jpg")
+        s.data("frame", "--out", out, "--offset", "1", "--max-dim", "320")
+        assert s.read(out) == "FAKEJPG:1:320:None"
+        for op in ("export_frame", "export_thumbnails"):
+            base = {"op": op, "out": out, "target": "V1:0"}
+            s.exec(f"""
+item = timeline.GetItemListInTrack('video', 1)[0]
+item.opts = None
+def export(offsets, opts):
+    item.opts = opts
+    return {{'success': True}}
+item.ExportFrame = item.ExportThumbnails = export
+""")
+            assert "repairedParams" not in s.op({**base, "maxDim": 640})
+            assert s.exec("result = timeline.GetItemListInTrack('video', 1)[0].opts['maxDimension']") == 640
+            assert s.op({**base, "max_dim": 320})["repairedParams"] == ["max_dim->maxDim"]
+            assert s.exec("result = timeline.GetItemListInTrack('video', 1)[0].opts['maxDimension']") == 320
+            s.fails({**base, "maxDim": "wide"}, "INVALID_PARAMS")
 
 
 def test_thumbs_uniform_sampling():
@@ -105,13 +213,26 @@ def test_set_cdl_targets_node_by_label_and_blocks_missing_nodes():
 
         for node, reason in (("Missing", "node_label_not_found"), (5, "node_not_found")):
             spec = {"op": "set_cdl", "target": "V1:0", "node": node, "cdl": {**FULL, "Saturation": 0.5}}
-            dry = s.op(spec, "--dry-run")
+            dry = s.op(spec, "--dry-run", expect_ok=False)
             assert dry["wouldExecute"] is False and dry["targets"][0]["error"] == reason and dry["undo"] == [], dry
             s.fails(spec, "TARGET_NOT_FOUND")
         assert stored_cdl(s)["Saturation"] == 0.9
 
         s.op({"op": "set_node_label", "target": "V1:0", "node": 1, "label": "CDL"})
-        assert s.op({"op": "set_cdl", "target": "V1:0", "node": "CDL", "cdl": FULL}, "--dry-run")["targets"][0]["error"] == "node_label_ambiguous"
+        dry = s.op({"op": "set_cdl", "target": "V1:0", "node": "CDL", "cdl": FULL}, "--dry-run", expect_ok=False)
+        assert dry["targets"][0]["error"] == "node_label_ambiguous"
+
+
+def test_set_cdl_skips_transitions_and_generators_among_several_items():
+    with Serval() as s:
+        spec = {"op": "set_cdl", "target": {"track": "V1"}, "cdl": FULL}
+        for extra in (["--dry-run"], []):
+            res = s.op(spec, *extra)
+            assert [t["id"] for t in res["targets"]] == ["v1-0", "v1-1", "v1-2"], res
+            assert res["skippedCount"] == 2 and {i["id"]: i["reason"] for i in res["skipped"]} == {"tr-0": "no_node_graph", "v1-gen": "no_node_graph"}, res
+        assert stored_cdl(s) == {"NodeIndex": 1, **FULL}
+        s.fails({**spec, "target": {"ids": ["tr-0", "v1-gen"]}}, "TARGET_NOT_FOUND")
+        assert s.op({**spec, "target": "V1:1"}, "--dry-run", expect_ok=False)["targets"][0]["error"] == "no_node_graph"
 
 
 def test_set_cdl_returns_undo_ops_that_restore_the_node():
@@ -213,6 +334,33 @@ g.enabled[2] = False
         assert "inputDRT" not in cm and cm["colorSpaceTimelineGamma"] == "" and cm["separateColorSpaceAndGamma"] == "1", cm
         assert s.data("grade", "--target", "V1:1")["nodes"] == []
         s.err("INVALID_PARAMS", "grade", "--source", "timeline", "--target", "V1:0")
+
+
+def test_grade_shows_cdl_only_for_the_first_layer():
+    with Serval() as s:
+        s.op({"op": "set_cdl", "target": "V1:0", "node": 1, "cdl": FULL})
+        s.exec("project.photo_album.GetCurrentItem()._cdl = {'NodeIndex': 1, 'Slope': '1.2 1 1'}")
+        for subject in (("--target", "V1:0"), ("--source", "photo")):
+            for layer in ((), ("--layer", "1")):
+                grade = s.data("grade", *subject, *layer)
+                assert "cdl" in grade["nodes"][0] and "cdlUnavailable" not in grade, grade
+            second = s.data("grade", *subject, "--layer", "2")
+            assert "cdl" not in second["nodes"][0] and second["cdlUnavailable"] is True, second
+
+
+def test_grade_tc_skips_disabled_tracks_and_clips():
+    with Serval() as s:
+        at = ("grade", "--tc", "01:00:01:00")
+        s.exec("timeline.SetTrackEnable('video', 3, False)")
+        top = s.data(*at)
+        assert top["id"] == "v2-0" and "enabled" not in top, top
+        s.exec("timeline.GetItemListInTrack('video', 2)[0].SetClipEnabled(False)")
+        assert s.data(*at)["id"] == "v1-0"
+        for track, uid in (("2", "v2-0"), ("3", "v3-50p")):
+            named = s.data(*at, "--track", track)
+            assert named["id"] == uid and named["enabled"] is False, named
+        s.exec("timeline.SetTrackEnable('video', 1, False)")
+        assert "--track" in s.err("TARGET_NOT_FOUND", *at)["errorDetail"]["fix"]
 
 
 def test_grade_uses_timeline_custom_color_management():

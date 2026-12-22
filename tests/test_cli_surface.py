@@ -3,12 +3,13 @@ from __future__ import annotations
 import json
 import os
 import re
-import statistics
+import shutil
+import subprocess
 import sys
 import tempfile
 import textwrap
 
-from serval_harness import ROOT, run_cli, raw_socket_send, Serval
+from serval_harness import BIN, ROOT, run_cli, raw_socket_send, Serval
 
 
 def test_exec_stderr_and_sys_exit_isolation():
@@ -25,15 +26,26 @@ def test_socket_hardening():
         s.call("status")
         pid = s.pid
         raw_socket_send(s.env["SERVAL_SOCKET"], b"", expect_reply=False)
+        raw_socket_send(s.env["SERVAL_SOCKET"], b'{"id":1,"cmd":"shutdown","args":{}}', expect_reply=False)
         if sys.platform == "win32":
             unauth = json.loads(raw_socket_send(s.env["SERVAL_SOCKET"], b'{"id":1,"cmd":"ping","args":{}}\n').decode("utf-8"))
             assert unauth["ok"] is False and unauth["errorDetail"]["code"] == "UNAUTHORIZED", unauth
         big_payload = b'{"id":1,"cmd":"ping","args":{"pad":"' + (b"x" * (8 * 1024 * 1024 + 128)) + b'"}}\n'
         big = json.loads(raw_socket_send(s.env["SERVAL_SOCKET"], big_payload).decode("utf-8"))
         assert big["ok"] is False and big["errorDetail"]["code"] == "PAYLOAD_TOO_LARGE", big
-        res = s.err("SERIALIZATION_ERROR", "exec", "--code", r"result = '\ud800'")
-        assert res["errorDetail"]["retryable"] is False and "surrogates not allowed" in res["error"], res
-        assert s.pid == pid, "EOF, oversize and unserializable replies must not crash the daemon"
+        s.exec("type(project._mpis['proxy']).GetTranscription = lambda self: {1, 2}")
+        res = s.do_err("SERIALIZATION_ERROR", [{"op": "get_transcription", "media": ["A001_PROXY.mov"]}])
+        assert res["errorDetail"]["retryable"] is False and "not JSON serializable" in res["error"], res
+        assert s.pid == pid, "EOF, a cut-off request, oversize and unserializable replies must not stop the daemon"
+
+
+def test_lone_surrogates_do_not_discard_the_reply():
+    with Serval() as s:
+        assert s.data("exec", "--code", r"print('a\ud83d'); result = 'b\ud83d'") == {"output": "a?\n", "result": "b?"}
+        assert "ValueError: c?" in s.err("EXEC_ERROR", "exec", "--code", r"raise ValueError('c\ud83d')")["error"]
+        res = s.data("do", "--ops", r'[{"op":"create_timeline","name":"Cut \ud83d"}]')
+        assert res["results"][0]["result"] == {"timeline": "Cut ?"} and "auditError" not in res, res
+        assert s.audited_batches()[-1]["timeline"] == "Cut ?"
 
 
 def test_inspect_track_ops_and_diff():
@@ -73,10 +85,45 @@ def test_inspect_track_ops_and_diff():
         assert td["audio"][0]["name"] == "A01_DX"
 
         s.do([{"op": "duplicate_timeline", "name": "Diff_Target_v2"}, {"op": "set_timeline", "name": "Main Cut"}])
-        diff = s.data("diff", "--a", "Main Cut", "--b", "Diff_Target_v2", "--frames", "0,24", "--max-dim", "640")
+        diff = s.data("diff", "--a", "Main Cut", "--b", "Diff_Target_v2", "--frames", "0,24", "--max-dim", "320", "--out-dir", s.path("kept"))
         assert diff["allBitExact"] is True and diff["allIdentical"] is True
+        assert s.read(diff["frames"][0]["pathA"]) == "FAKEJPG:0:320:None"
+        assert {f["method"] for f in diff["frames"]} == {"byte_compare"}
         assert diff["restoredTimeline"] == "Main Cut"
         assert len(diff["frames"]) == 2
+
+
+def test_diff_reads_ffmpeg_output_with_undecodable_bytes():
+    with Serval() as s:
+        script = """import sys
+sys.stderr.buffer.write(b"Input 'caf\\x81.jpg'\\nPSNR y:40.1 u:41.2 v:42.3 average:40.5 min:1 max:9\\n")
+"""
+        if sys.platform == "win32":
+            s.write("bin/fake_ffmpeg.py", script)
+            s.write("bin/ffmpeg.cmd", f'@"{sys.executable}" "%~dp0fake_ffmpeg.py"\r\n')
+        else:
+            os.chmod(s.write("bin/ffmpeg", f"#!{sys.executable}\n{script}"), 0o700)
+        s.env["PATH"] = s.path("bin") + os.pathsep + s.env["PATH"]
+        s.exec("""
+def export(offset, opts):
+    with open(opts['filePath'], 'wb') as fh:
+        fh.write(b'other')
+    return {'success': True}
+project.GetTimelineByIndex(2).ExportFrame = export
+""")
+        diff = s.data("diff", "--a", "Main Cut", "--b", "Secondary Cut", "--frames", "0")
+        assert diff["frames"][0]["method"] == "ffmpeg_psnr" and diff["minPsnrDb"] == 40.5, diff
+        assert diff["allBitExact"] is False and diff["restoredTimeline"] == "Main Cut", diff
+
+
+def test_inspect_media_marks_a_truncated_folder_list():
+    with Serval() as s:
+        s.exec("for i in range(39): mp.AddSubFolder(mp.GetRootFolder(), f'Bin {i}')")
+        full = s.data("inspect", "--media")
+        assert len(full["mediaPool"]) == 40 and "mediaPoolTruncated" not in full
+        s.exec("mp.AddSubFolder(mp.GetRootFolder(), 'One more')")
+        cut = s.data("inspect", "--media")
+        assert len(cut["mediaPool"]) == 40 and cut["mediaPoolTruncated"] is True
 
 
 def test_frame_thumbs_and_exec_timeout_recycle():
@@ -87,13 +134,6 @@ def test_frame_thumbs_and_exec_timeout_recycle():
         thumbs_out = s.path("sheet.jpg")
         s.data("thumbs", "--out", thumbs_out, "--frames", "0,24,48,72")
         assert os.path.isfile(thumbs_out)
-
-        latencies = []
-        for _ in range(20):
-            res, ms = s.timed("status")
-            assert res["ok"]
-            latencies.append(ms)
-        print(f"[BENCH] 20x warm `serval status`: median={statistics.median(latencies):.2f} ms (min={min(latencies):.2f})")
 
         pid1 = s.pid
         s.do_err("TIMEOUT", [
@@ -211,6 +251,69 @@ def test_version_matches_manifests():
         assert p.returncode == 0 and p.stdout == f"serval {cargo_version}\n", (p.returncode, p.stdout)
 
 
+def test_doctor_reports_missing_daemon_script():
+    with Serval() as s:
+        env = {k: v for k, v in s.env.items() if k != "SERVAL_DAEMON"}
+        alone = shutil.copy(BIN, s.tmp)
+        p = subprocess.run([alone, "doctor", "--no-probe"], capture_output=True, encoding="utf-8", env=env, timeout=15)
+        doc = json.loads(p.stdout)["data"]
+        assert doc["daemonScript"] == {"path": None, "exists": False}, doc
+        assert sum("serval_daemon.py" in issue for issue in doc["issues"]) == 1, doc
+
+
+def test_doctor_trusts_the_live_probe_over_the_process_check():
+    if sys.platform != "win32":
+        with Serval() as s:
+            os.chmod(s.write("pgrep", "#!/bin/sh\nexit 1\n"), 0o700)
+            s.env["PATH"] = s.tmp + os.pathsep + os.environ["PATH"]
+            for flags, reported in (([], 0), (["--no-probe"], 1)):
+                doc = s.data("doctor", *flags)
+                assert doc["resolveProcessRunning"] is False, doc
+                assert sum("does not appear to be running" in issue for issue in doc["issues"]) == reported, doc
+
+
+def test_help_goes_to_stdout_only_when_asked_for():
+    with Serval() as s:
+        for args in (["--help"], ["-h"], ["help"], ["--pretty", "--help"]):
+            p, _ = run_cli(args, s.env)
+            assert p.returncode == 0 and "USAGE:" in p.stdout and not p.stderr, (args, p)
+        for args in ([], ["--pretty"]):
+            p, _ = run_cli(args, s.env)
+            assert p.returncode == 2 and "USAGE:" in p.stderr and not p.stdout, (args, p)
+
+
+def test_output_that_cannot_be_written():
+    with Serval() as s:
+        s.write("serval.log", "x" * 200_000)
+        for args, code in ((["--help"], 0), (["--version"], 0), (["daemon", "log"], 0), (["bogus"], 1)):
+            unread, closed = os.pipe()
+            os.close(unread)
+            p = subprocess.run([BIN, *args], stdout=closed, stderr=subprocess.PIPE, env=s.env)
+            os.close(closed)
+            assert p.returncode == code and not p.stderr, (args, p)
+        if os.path.exists("/dev/full"):
+            with open("/dev/full", "w") as full:
+                p = subprocess.run([BIN, "--version"], stdout=full, stderr=subprocess.PIPE, env=s.env)
+            assert p.returncode == 1 and b"Cannot write output" in p.stderr, p
+
+
+def test_non_utf8_argument_is_a_json_error():
+    if sys.platform == "win32":
+        return
+    with Serval() as s:
+        p = subprocess.run([BIN, "frame", "--out", b"\xff.jpg"], capture_output=True, env=s.env)
+        res = json.loads(p.stdout)
+        assert p.returncode == 1 and res["errorDetail"]["code"] == "CLI_ERROR" and "UTF-8" in res["error"], res
+
+
+def test_source_with_byte_order_mark():
+    with Serval() as s:
+        ops = "\ufeff" + json.dumps([{"op": "save_project"}])
+        assert s.data("do", "--dry-run", "--file", s.write("ops.json", ops))["failed"] == 0
+        assert s.data("do", "--dry-run", "--stdin", stdin=ops)["failed"] == 0
+        assert s.data("exec", "--file", s.write("script.py", "\ufeffresult = 7"))["result"] == 7
+
+
 def test_doctor_auto_actions_without_mode_and_launch_timeout():
     if sys.platform != "win32":
         with Serval() as s:
@@ -233,3 +336,30 @@ def test_doctor_auto_actions_without_mode_and_launch_timeout():
                 fh.write("\nimport time\ndef scriptapp(name):\n    time.sleep(2)\n    return _INSTANCE\n")
             late = s.call("launch", "--timeout", "1")
             assert late["ok"] is False and late["alreadyRunning"] is True and late["launched"] is False and late["connected"] is False, late
+            assert late["errorDetail"]["code"] == "DAEMON_TIMEOUT" and late["error"] == late["errorDetail"]["message"], late
+
+
+def test_launch_reports_why_it_could_not_connect():
+    if sys.platform == "win32":
+        return
+
+    def stub_resolve(s, running):
+        for name, script in (("pgrep", f"exit {0 if running else 1}"), ("open", f"touch '{s.path('opened')}'")):
+            os.chmod(s.write(name, f"#!/bin/sh\n{script}\n"), 0o700)
+        s.env["PATH"] = s.tmp + os.pathsep + os.environ["PATH"]
+
+    with Serval("mock_baseexc.py", SERVAL_HANDSHAKE_TIMEOUT="0.2") as s:
+        stub_resolve(s, running=True)
+        res = s.err("RESOLVE_NOT_RUNNING", "launch", "--timeout", "2")
+        assert res["alreadyRunning"] is True and res["connected"] is False and res["errorDetail"]["fix"], res
+
+    with Serval() as s:
+        stub_resolve(s, running=True)
+        s.env["SERVAL_PYTHON"] = s.path("no-python")
+        res = s.err("DAEMON_SPAWN_FAILED", "launch", "--timeout", "20")
+        assert res["alreadyRunning"] is True and res["ms"] < 10_000, res
+
+    with Serval() as s:
+        stub_resolve(s, running=False)
+        res = s.err("CLI_ERROR", "launch", "--timeout", str(2**64 - 1))
+        assert "--timeout" in res["error"] and not os.path.exists(s.path("opened")), res

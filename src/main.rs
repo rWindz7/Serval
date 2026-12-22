@@ -13,22 +13,14 @@ mod output;
 mod zip_read;
 
 use std::env;
+use std::ffi::OsString;
+use std::io::{self, Write};
 use std::process::ExitCode;
 
+use error::CliError;
 use output::Output;
 
-fn print_json(body: String, pretty: bool) {
-    let body = if pretty {
-        json::pretty(&body).unwrap_or(body)
-    } else {
-        body
-    };
-    println!("{body}");
-}
-
-fn print_help() {
-    eprintln!(
-        "\
+const HELP: &str = "\
 Serval — Fast CLI & Resident Daemon for DaVinci Resolve 21.2+
 
 USAGE:
@@ -60,31 +52,53 @@ COMMANDS:
                                           List LUT/DCTL files under Resolve's LUT folder, or read a DCTL source file
   extras                                  List Extras packages (AI models) and their install status
   diff --a TL1 [--b TL2] --frames 0,24,48 [--max-dim N] [--quality 1-100] [--out-dir DIR]
-                                          Compare two timelines frame-by-frame (ExportFrame + PSNR, restores active timeline)
+                                          Compare two timelines frame-by-frame (PSNR of JPEGs scaled to --max-dim, default 640; restores active timeline)
   fusion [--target SEL] [--comp NAME|N] [--timeline NAME]
                                           Read Fusion comps (tools, non-default inputs, links, keyframes) on timeline items
   jobs                                    Status of Resolve async jobs (scene cuts, subtitles, transcription,
                                           quick export, smart reframe, slate analysis, clone, render queue)
   exec [--code PY | --file PATH | --stdin] [--timeout SEC]
-                                          Run arbitrary Python in resident ResolvePython (zero cold start)
+                                          Run arbitrary Python in resident ResolvePython (zero cold start; timeout 0.5-300 s, default 30)
   api [QUERY] [--class NAME] [--stub resolve|fusion|ui|all] [--limit N]
                                           Pure-Rust local search over Resolve 21.2 API stubs (~4–5 ms)
   api --doc readme|dctl|fusion-ref [--section HEADING]
                                           Heading outline of a Developer doc, or one section of it
   api --changelog [--since VERSION]       Scripting API changelog sections, newest first
   daemon <status|start|stop|restart|log>  Manage resident background daemon
+  daemon <stop|restart> --force           Kill the daemon if a running command keeps it from exiting
 
 ENV:
   SERVAL_SOCKET       Unix socket path (default: /tmp/serval-<uid>.sock)
-  SERVAL_PID          Daemon PID file path (default: /tmp/serval-<uid>.pid)
+  SERVAL_PID          Daemon PID file path (default: /tmp/serval-<uid>.pid, or <SERVAL_SOCKET>.pid if that is set)
   SERVAL_LOG          Daemon log file path (default: /tmp/serval-<uid>.log)
   SERVAL_PYTHON       Python interpreter for daemon (default: ResolvePython)
   SERVAL_DAEMON       Override path to daemon/serval_daemon.py
-  SERVAL_API_DIR      Override directory containing DaVinciResolveScript.pyi, FusionTools.md and the --doc/--changelog files
+  SERVAL_API_DIR      Directory with DaVinciResolveScript.pyi, FusionTools.md and the --doc/--changelog files; replaces all default locations
+  SERVAL_RESOLVE_MCP  ResolveMCP binary that api reads the fusion and ui stubs from (default: the installed one)
   SERVAL_LUT_DIR      Override Resolve's LUT folder used by luts and the LUT file ops
-  SERVAL_AUDIT_LOG    JSONL write audit log path (default: ~/.local/state/serval/audit.jsonl; 'off' to disable)
-  RESOLVE_SCRIPT_LIB  Override path to fusionscript.so"
-    );
+  SERVAL_AUDIT_LOG    JSONL write audit log path (default: ~/.local/state/serval/audit.jsonl; 'off' to disable), read on every call
+  RESOLVE_SCRIPT_LIB  Override path to fusionscript.so
+";
+
+fn json_line(body: String, pretty: bool) -> String {
+    let body = if pretty {
+        json::pretty(&body).unwrap_or(body)
+    } else {
+        body
+    };
+    body + "\n"
+}
+
+/// A reader that has seen enough, such as `head`, closes the pipe early. That is not a failure.
+fn write_stdout(text: &str) -> bool {
+    let mut out = io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => {
+            let _ = writeln!(io::stderr(), "Cannot write output: {e}");
+            false
+        }
+        _ => true,
+    }
 }
 
 fn split_global_flags(args: &[String]) -> (bool, &[String]) {
@@ -95,45 +109,35 @@ fn split_global_flags(args: &[String]) -> (bool, &[String]) {
     (flag_count > 0, &args[flag_count..])
 }
 
+fn run(args: &[String]) -> Option<(String, bool)> {
+    let (pretty, rest) = split_global_flags(args);
+    let (sub, args) = rest.split_first()?;
+    Some(match sub.as_str() {
+        "-h" | "--help" | "help" => (HELP.to_string(), true),
+        "-V" | "--version" => (format!("serval {}\n", env!("CARGO_PKG_VERSION")), true),
+        _ => match cli::run(sub, args) {
+            Ok(Output::Text(text)) => (text, true),
+            Ok(Output::Json(reply)) => (json_line(reply.body, pretty), reply.ok),
+            Err(err) => (json_line(err.to_json(), pretty), false),
+        },
+    })
+}
+
 fn main() -> ExitCode {
-    let raw_args: Vec<String> = env::args().skip(1).collect();
-    if raw_args.is_empty() {
-        print_help();
-        return ExitCode::from(2);
-    }
-
-    let (pretty, rest) = split_global_flags(&raw_args);
-
-    if rest.is_empty() || matches!(rest[0].as_str(), "-h" | "--help" | "help") {
-        print_help();
-        return ExitCode::SUCCESS;
-    }
-
-    if matches!(rest[0].as_str(), "-V" | "--version") {
-        println!("serval {}", env!("CARGO_PKG_VERSION"));
-        return ExitCode::SUCCESS;
-    }
-
-    let sub = rest[0].as_str();
-    let args = &rest[1..];
-
-    let result = cli::run(sub, args);
-
-    let ok = match result {
-        Ok(Output::Text(text)) => {
-            print!("{text}");
-            true
-        }
-        Ok(Output::Json(reply)) => {
-            print_json(reply.body, pretty);
-            reply.ok
-        }
-        Err(err) => {
-            print_json(err.to_json(), pretty);
-            false
+    let args: Result<Vec<String>, OsString> =
+        env::args_os().skip(1).map(OsString::into_string).collect();
+    let outcome = match args {
+        Ok(args) => run(&args),
+        Err(arg) => {
+            let message = format!("Argument is not valid UTF-8: {}", arg.to_string_lossy());
+            Some((json_line(CliError::from(message).to_json(), false), false))
         }
     };
-    if ok {
+    let Some((text, ok)) = outcome else {
+        let _ = io::stderr().write_all(HELP.as_bytes());
+        return ExitCode::from(2);
+    };
+    if write_stdout(&text) && ok {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

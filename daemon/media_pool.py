@@ -1,10 +1,22 @@
 from __future__ import annotations
 
+import math
 import os
 import re
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from resolve_core import ServalError, abs_path, iter_values, live, safe, subfolders, tc_to_frames_or_none
+from resolve_core import (
+    ServalError,
+    Unmet,
+    abs_path,
+    iter_values,
+    live,
+    require_object,
+    safe,
+    subfolders,
+    tc_to_frames_or_none,
+    whole,
+)
 
 
 _STILL_TYPES = {
@@ -130,19 +142,48 @@ def iter_clips(root: Any) -> Iterator[Any]:
         yield from iter_values(live(folder.GetClipList, "Folder.GetClipList"))
 
 
-def append_info(mpi: Any, entry: Dict[str, Any]) -> Dict[str, Any]:
+def _append_info(mpi: Any, entry: Dict[str, Any]) -> Dict[str, Any]:
     info: Dict[str, Any] = {"mediaPoolItem": mpi}
-    for k in ("startFrame", "endFrame", "mediaType", "trackIndex", "recordFrame"):
-        if entry.get(k) is not None:
-            info[k] = entry[k]
+    for key, kind in (("startFrame", float), ("endFrame", float), ("mediaType", whole), ("trackIndex", whole), ("recordFrame", float)):
+        val = entry.get(key)
+        if val is None:
+            continue
+        try:
+            number = kind(val)
+            valid = math.isfinite(number) and (key != "trackIndex" or number >= 1)
+        except (TypeError, ValueError, OverflowError):
+            valid = False
+        if not valid:
+            wanted = "a frame number" if kind is float else "a whole number from 1"
+            raise ServalError(f"Clip {key!r} must be {wanted}, got {val!r}", code="INVALID_PARAMS")
+        info[key] = val if kind is float else number
     return info
+
+
+def append_infos(mp: Any, clips: List[Any]) -> List[Dict[str, Any]]:
+    index = MediaPoolIndex(mp)
+    entries = [{"mediaName": clip} if isinstance(clip, str) else require_object(clip, f"Clip entry #{i}") for i, clip in enumerate(clips)]
+    return [_append_info(index.find_entry(entry), entry) for entry in entries]
+
+
+def only_match(matches: List[Any], selector: str, wanted: Optional[str] = None) -> Any:
+    if not matches:
+        raise Unmet(f"MediaPoolItem not found by {selector}", code="TARGET_NOT_FOUND", kind="media", name=wanted)
+    if len(matches) > 1:
+        raise Unmet(
+            f"Ambiguous MediaPoolItem {selector} ({len(matches)} matches); use one of the ids in details.ids",
+            code="AMBIGUOUS_TARGET",
+            kind="unique_media",
+            details={"ids": [safe(c.GetUniqueId) for c in matches[:20]]},
+        )
+    return matches[0]
 
 
 class MediaPoolIndex:
     def __init__(self, mp: Any) -> None:
         self.by_id: Dict[str, Any] = {}
         self.by_name: Dict[str, List[Any]] = {}
-        self.by_path: Dict[str, Any] = {}
+        self.by_path: Dict[str, List[Any]] = {}
         for clip in iter_clips(live(mp.GetRootFolder, "MediaPool.GetRootFolder")):
             uid = safe(clip.GetUniqueId)
             name = safe(clip.GetName)
@@ -152,8 +193,8 @@ class MediaPoolIndex:
             if name:
                 self.by_name.setdefault(str(name), []).append(clip)
             if isinstance(fpath, str) and fpath:
-                self.by_path[os.path.realpath(fpath)] = clip
-                self.by_path[fpath] = clip
+                for key in {fpath, os.path.realpath(fpath)}:
+                    self.by_path.setdefault(key, []).append(clip)
 
     def find(
         self,
@@ -170,25 +211,13 @@ class MediaPoolIndex:
                 if len(pref) == 1:
                     return pref[0]
                 if len(pref) > 1:
-                    raise ServalError(f"Ambiguous mediaId prefix {media_id!r} ({len(pref)} matches)", code="AMBIGUOUS_TARGET")
-            raise ServalError(f"MediaPoolItem not found by id={media_id!r}", code="TARGET_NOT_FOUND")
+                    raise Unmet(f"Ambiguous mediaId prefix {media_id!r} ({len(pref)} matches)", code="AMBIGUOUS_TARGET", kind="unique_media")
+            raise Unmet(f"MediaPoolItem not found by id={media_id!r}", code="TARGET_NOT_FOUND", kind="media", target={"id": media_id})
         if media_path:
-            abs_p = abs_path(media_path)
-            real_p = os.path.realpath(abs_p)
-            for key in (media_path, abs_p, real_p):
-                if key in self.by_path:
-                    return self.by_path[key]
-            raise ServalError(f"MediaPoolItem not found by path={media_path!r}", code="TARGET_NOT_FOUND")
+            matches = self.by_path.get(os.path.realpath(abs_path(media_path))) or self.by_path.get(media_path, [])
+            return only_match(matches, f"path={media_path!r}")
         if media_name:
-            matches = self.by_name.get(media_name, [])
-            if len(matches) == 1:
-                return matches[0]
-            if len(matches) > 1:
-                raise ServalError(
-                    f"Ambiguous MediaPoolItem name={media_name!r} ({len(matches)} matches); use mediaId or mediaPath",
-                    code="AMBIGUOUS_TARGET",
-                )
-            raise ServalError(f"MediaPoolItem not found by name={media_name!r}", code="TARGET_NOT_FOUND")
+            return only_match(self.by_name.get(media_name, []), f"name={media_name!r}", media_name)
         raise ServalError("Specify mediaId, mediaPath, or mediaName", code="INVALID_PARAMS")
 
     def find_entry(self, entry: Any) -> Any:

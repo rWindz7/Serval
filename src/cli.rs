@@ -3,7 +3,7 @@ use std::io::{self, Read};
 
 use crate::api_docs;
 use crate::api_search;
-use crate::audit::read_audit_history;
+use crate::audit::{audit_log_path, read_audit_history};
 use crate::config::env_nonempty;
 use crate::daemon::{log_path, restart_daemon, rpc, rpc_no_spawn, stop_daemon};
 use crate::doctor::run_doctor;
@@ -17,7 +17,7 @@ fn read_stdin_all() -> Result<String, String> {
     io::stdin()
         .read_to_string(&mut s)
         .map_err(|e| format!("Failed to read stdin: {e}"))?;
-    Ok(s)
+    Ok(without_bom(s))
 }
 
 fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
@@ -28,6 +28,10 @@ fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str
 }
 
 fn parse_number(raw: &str, flag: &str) -> Result<String, String> {
+    parse_finite(raw, flag).map(|v| v.to_string())
+}
+
+fn parse_finite(raw: &str, flag: &str) -> Result<f64, String> {
     let v: f64 = raw
         .trim()
         .parse()
@@ -35,8 +39,7 @@ fn parse_number(raw: &str, flag: &str) -> Result<String, String> {
     if !v.is_finite() {
         return Err(format!("Non-finite number for {flag}: {raw}"));
     }
-    let normalized = if v == 0.0 { 0.0 } else { v };
-    Ok(format!("{normalized}"))
+    Ok(if v == 0.0 { 0.0 } else { v })
 }
 
 enum Field {
@@ -246,6 +249,13 @@ fn audit_args(args: &[String]) -> Result<(json::Obj, Option<usize>), CliError> {
     Ok((fields, history))
 }
 
+/// Windows PowerShell 5.1 starts the UTF-8 files it writes with a byte order mark.
+fn without_bom(text: String) -> String {
+    text.strip_prefix('\u{feff}')
+        .map(str::to_string)
+        .unwrap_or(text)
+}
+
 fn read_source<'a>(
     cmd: &str,
     args: &'a [String],
@@ -258,7 +268,7 @@ fn read_source<'a>(
             _ if inline.contains(&arg) => next_val(args, i, inline[0])?.to_string(),
             "--file" | "-f" => {
                 let p = next_val(args, i, "--file")?;
-                fs::read_to_string(p).map_err(|e| format!("Cannot read {p}: {e}"))?
+                without_bom(fs::read_to_string(p).map_err(|e| format!("Cannot read {p}: {e}"))?)
             }
             "--stdin" => read_stdin_all()?,
             _ if !arg.starts_with('-') && source.is_none() => arg.to_string(),
@@ -269,7 +279,11 @@ fn read_source<'a>(
     source.map_or_else(|| read_stdin_all().map_err(CliError::from), Ok)
 }
 
-fn do_payload_with(args: &[String], lut_dir: Option<String>) -> Result<String, CliError> {
+fn do_payload(
+    args: &[String],
+    lut_dir: Option<String>,
+    audit_log: Option<String>,
+) -> Result<String, CliError> {
     let (mut dry_run, mut snapshot, mut stop_on_error) = (false, false, true);
     let ops_json = read_source("do", args, &["--ops"], |arg, _| {
         match arg {
@@ -293,24 +307,16 @@ fn do_payload_with(args: &[String], lut_dir: Option<String>) -> Result<String, C
         .raw("snapshot", snapshot)
         .raw("stop_on_error", stop_on_error)
         .opt_str("lutDir", lut_dir)
+        .opt_str("auditLog", audit_log)
         .build())
 }
 
-fn lut_dir() -> Result<Option<String>, CliError> {
-    let Some(raw) = env_nonempty("SERVAL_LUT_DIR") else {
-        return Ok(None);
-    };
-    if raw.starts_with('~') || std::path::Path::new(&raw).is_absolute() {
-        return Ok(Some(raw));
-    }
-    let path =
-        std::path::absolute(raw).map_err(|e| format!("Cannot resolve SERVAL_LUT_DIR: {e}"))?;
-    let path = path.to_str().ok_or("LUT directory is not valid UTF-8")?;
-    Ok(Some(path.to_owned()))
+fn lut_dir() -> Option<String> {
+    env_nonempty("SERVAL_LUT_DIR")
 }
 
-fn do_payload(args: &[String]) -> Result<String, CliError> {
-    do_payload_with(args, lut_dir()?)
+fn audit_log() -> Option<String> {
+    audit_log_path().map(|p| p.display().to_string())
 }
 
 fn diff_payload(args: &[String]) -> Result<String, CliError> {
@@ -324,23 +330,27 @@ fn diff_payload(args: &[String]) -> Result<String, CliError> {
     Ok(fields.build())
 }
 
-fn exec_payload(args: &[String]) -> Result<(String, u64), CliError> {
-    let mut timeout: u64 = 30;
+fn exec_payload(args: &[String], audit_log: Option<String>) -> Result<(String, u64), CliError> {
+    let mut timeout = 30.0;
     let src = read_source("exec", args, &["--code", "-c"], |arg, i| {
         if arg != "--timeout" {
             return Ok(false);
         }
-        timeout = parse_int(next_val(args, i, "--timeout")?, "--timeout")?;
+        timeout = parse_finite(next_val(args, i, "--timeout")?, "--timeout")?;
         Ok(true)
     })?;
-    let payload = format!("{{\"code\":{},\"timeout\":{timeout}}}", json::escape(&src));
-    Ok((payload, timeout.saturating_add(10)))
+    let payload = json::Obj::default()
+        .str("code", &src)
+        .raw("timeout", timeout)
+        .opt_str("auditLog", audit_log)
+        .build();
+    Ok((payload, (timeout.ceil() as u64).saturating_add(10)))
 }
 
 fn cmd_api(args: &[String]) -> Result<Output, CliError> {
     let mut query: Vec<&str> = Vec::new();
     let mut class_filter = None;
-    let mut stub_filter = "all";
+    let mut stub_filter = None;
     let mut limit = None;
     let mut doc = None;
     let mut section = None;
@@ -352,7 +362,10 @@ fn cmd_api(args: &[String]) -> Result<Output, CliError> {
             _ if end_of_flags || !arg.starts_with('-') => query.push(arg),
             "--" => end_of_flags = true,
             "--class" | "-c" => class_filter = Some(next_val(args, i, "--class")?),
-            "--stub" => stub_filter = next_val(args, i, "--stub")?,
+            "--stub" => {
+                let stub = next_val(args, i, "--stub")?;
+                stub_filter = Some(api_search::Stub::parse_filter(stub)?);
+            }
             "--doc" => doc = Some(api_docs::Doc::parse(next_val(args, i, "--doc")?)?),
             "--section" => section = Some(next_val(args, i, "--section")?),
             "--changelog" => changelog = true,
@@ -367,6 +380,18 @@ fn cmd_api(args: &[String]) -> Result<Output, CliError> {
     if doc.is_some() && changelog {
         return Err("--doc cannot be combined with --changelog".into());
     }
+    let query = query.join(" ");
+    if (doc.is_some() || changelog)
+        && (!query.trim().is_empty()
+            || class_filter.is_some()
+            || stub_filter.is_some()
+            || limit.is_some())
+    {
+        return Err(
+            "A query, --class, --stub and --limit only apply to a stub search, not to --doc or --changelog"
+                .into(),
+        );
+    }
     if section.is_some() && doc.is_none() {
         return Err("--section requires --doc".into());
     }
@@ -378,31 +403,31 @@ fn cmd_api(args: &[String]) -> Result<Output, CliError> {
     } else if changelog {
         api_docs::read_changelog(since)?
     } else {
-        api_search::search_api(
-            &query.join(" "),
-            class_filter,
-            api_search::Stub::parse_filter(stub_filter)?,
-            limit,
-        )?
+        api_search::search_api(&query, class_filter, stub_filter.flatten(), limit)?
     };
     Ok(Output::Text(format!("{out}\n")))
 }
 
 fn cmd_daemon(args: &[String]) -> Result<Output, CliError> {
-    if args.len() > 1 {
-        return Err(format!("Unknown daemon argument: {}", args[1]).into());
-    }
     let action = args.first().map(|s| s.as_str()).unwrap_or("status");
+    let force = matches!(action, "stop" | "restart") && args.get(1).is_some_and(|a| a == "--force");
+    if let Some(extra) = args.get(1 + usize::from(force)) {
+        return Err(format!("Unknown daemon argument: {extra}").into());
+    }
     match action {
         "status" => rpc_no_spawn("ping", "{}", 5).map(Output::Json),
         "start" => rpc("ping", "{}", 10).map(Output::Json),
-        "stop" => stop_daemon(),
-        "restart" => restart_daemon(),
+        "stop" => stop_daemon(force).map(Output::Json),
+        "restart" => restart_daemon(force).map(Output::Json),
         "log" => {
             let lp = log_path();
-            let content = fs::read_to_string(&lp)
-                .unwrap_or_else(|_| format!("(no log yet at {})\n", lp.display()));
-            Ok(Output::Text(content))
+            match fs::read(&lp) {
+                Ok(bytes) => Ok(Output::Text(String::from_utf8_lossy(&bytes).into_owned())),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    Ok(Output::Text(format!("(no log yet at {})\n", lp.display())))
+                }
+                Err(e) => Err(format!("Cannot read {}: {e}", lp.display()).into()),
+            }
         }
         other => Err(
             format!("Unknown daemon action: {other} (use status|start|stop|restart|log)").into(),
@@ -443,21 +468,21 @@ pub fn run(sub: &str, args: &[String]) -> Result<Output, CliError> {
             }
             (fields.build(), 60)
         }
-        "do" => (do_payload(args)?, 300),
+        "do" => (do_payload(args, lut_dir(), audit_log())?, 300),
         "frame" => (parse_flags("frame", args, FRAME)?.build(), 120),
         "thumbs" => (parse_flags("thumbs", args, THUMBS)?.build(), 120),
         "diff" => (diff_payload(args)?, 180),
         "grade" => (parse_flags("grade", args, GRADE)?.build(), 60),
         "luts" => (
             parse_flags("luts", args, LUTS)?
-                .opt_str("lutDir", lut_dir()?)
+                .opt_str("lutDir", lut_dir())
                 .build(),
             30,
         ),
         "extras" => (parse_flags("extras", args, &[])?.build(), 30),
         "fusion" => (parse_flags("fusion", args, FUSION)?.build(), 60),
         "jobs" => (parse_flags("jobs", args, &[])?.build(), 30),
-        "exec" => exec_payload(args)?,
+        "exec" => exec_payload(args, audit_log())?,
         "api" => return cmd_api(args),
         "daemon" => return cmd_daemon(args),
         other => return Err(format!("Unknown command: {other} (run `serval --help`)").into()),
@@ -631,16 +656,35 @@ mod tests {
             "Unknown status flag: x"
         );
         assert_eq!(
-            do_payload_with(&args(&["--ops", r#"[{"op":"save_project"}]"#]), None).unwrap(),
-            r#"{"ops":[{"op":"save_project"}],"dry_run":false,"snapshot":false,"stop_on_error":true,"lutDir":null}"#
+            do_payload(&args(&["--ops", r#"[{"op":"save_project"}]"#]), None, None).unwrap(),
+            r#"{"ops":[{"op":"save_project"}],"dry_run":false,"snapshot":false,"stop_on_error":true,"lutDir":null,"auditLog":null}"#
         );
         assert_eq!(
-            do_payload_with(
+            do_payload(
                 &args(&["--ops", r#"[{"op":"save_project"}]"#]),
-                Some("/tmp/luts".into())
+                Some("/tmp/luts".into()),
+                Some("/tmp/audit.jsonl".into())
             )
             .unwrap(),
-            r#"{"ops":[{"op":"save_project"}],"dry_run":false,"snapshot":false,"stop_on_error":true,"lutDir":"/tmp/luts"}"#
+            r#"{"ops":[{"op":"save_project"}],"dry_run":false,"snapshot":false,"stop_on_error":true,"lutDir":"/tmp/luts","auditLog":"/tmp/audit.jsonl"}"#
+        );
+        assert_eq!(
+            exec_payload(
+                &args(&["--timeout", "5", "a = \"1\""]),
+                Some("/tmp/audit.jsonl".into())
+            )
+            .unwrap(),
+            (
+                r#"{"code":"a = \"1\"","timeout":5,"auditLog":"/tmp/audit.jsonl"}"#.to_string(),
+                15
+            )
+        );
+        assert_eq!(
+            exec_payload(&args(&["--timeout", "0.5", "a"]), None).unwrap(),
+            (
+                r#"{"code":"a","timeout":0.5,"auditLog":null}"#.to_string(),
+                11
+            )
         );
     }
 

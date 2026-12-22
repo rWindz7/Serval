@@ -7,6 +7,7 @@ from item_ops import apply_to_items
 from media_pool import MediaPoolIndex
 from resolve_core import (
     ServalError,
+    Unmet,
     abs_path,
     get_project,
     get_timeline,
@@ -28,7 +29,6 @@ PROJECT_JOB_GETTERS = {
 }
 
 _QUICK_EXPORT_FAILED = {"Render Failed", "Render Cancelled", "Upload Failed", "Upload Cancelled", "Unexpected"}
-UNKNOWN_TIMELINE: Any = object()
 
 
 def _status(owner: Any, getter: str, *args: Any) -> Any:
@@ -59,7 +59,7 @@ def op_detect_scene_cuts(resolve: Any, spec: Dict[str, Any]) -> Any:
     proj = get_project(resolve)
     tl = get_timeline(resolve, spec.get("timeline"), proj=proj)
     started = bool(resolve_method(tl, "DetectSceneCuts")())
-    return {"started": started, "status": job_status(proj, "sceneCuts")}
+    return {"ok": started, "started": started, "status": job_status(proj, "sceneCuts")}
 
 
 def op_create_subtitles(resolve: Any, spec: Dict[str, Any]) -> Any:
@@ -68,7 +68,7 @@ def op_create_subtitles(resolve: Any, spec: Dict[str, Any]) -> Any:
     opts = spec.get("options")
     fn = resolve_method(tl, "CreateSubtitlesFromAudio")
     started = bool(fn(opts) if opts else fn())
-    return {"started": started, "status": job_status(proj, "subtitles")}
+    return {"ok": started, "started": started, "status": job_status(proj, "subtitles")}
 
 
 def check_media_target(op: str, spec: Dict[str, Any]) -> None:
@@ -91,18 +91,21 @@ def media_items(resolve: Any, spec: Dict[str, Any]) -> List[Any]:
     items = resolve_target_items(get_timeline(resolve, spec.get("timeline")), spec.get("target"))
     mpis = {obj_key(mpi): mpi for mpi in (safe(it.GetMediaPoolItem) for it in items) if mpi is not None}
     if not mpis:
-        raise ServalError("Target timeline items have no media pool clips", code="TARGET_NOT_FOUND")
+        raise Unmet("Target timeline items have no media pool clips", code="TARGET_NOT_FOUND", kind="clip", target=spec.get("target"))
     return list(mpis.values())
 
 
-def check_transcribe(op: str, spec: Dict[str, Any]) -> None:
-    check_media_target(op, spec)
-    if "speakerDetection" in spec:
-        require(spec, "speakerDetection", bool, fix="Pass JSON true or false for 'speakerDetection'.")
+def check_renders_current(op: str, spec: Dict[str, Any]) -> None:
+    if spec.get("timeline") is not None:
+        raise ServalError(
+            f"{op} renders the current timeline and does not take 'timeline'",
+            code="INVALID_PARAMS",
+            fix='Run {"op": "set_timeline", "name": "..."} before it in the same batch.',
+        )
 
 
 def op_transcribe(resolve: Any, spec: Dict[str, Any]) -> Any:
-    args = (spec["speakerDetection"],) if "speakerDetection" in spec else ()
+    args = () if spec.get("speakerDetection") is None else (spec["speakerDetection"],)
     res = apply_to_items(media_items(resolve, spec), lambda mpi: resolve_method(mpi, "TranscribeAudio")(*args))
     res["status"] = job_status(get_project(resolve), "transcription")
     return res
@@ -112,37 +115,16 @@ def op_clear_transcription(resolve: Any, spec: Dict[str, Any]) -> Any:
     return apply_to_items(media_items(resolve, spec), lambda mpi: resolve_method(mpi, "ClearTranscription")())
 
 
-def check_get_transcription(op: str, spec: Dict[str, Any]) -> None:
-    check_media_target(op, spec)
-    if spec.get("useNestedClipTranscription") is not None:
-        require(
-            spec,
-            "useNestedClipTranscription",
-            bool,
-            fix="Pass JSON true or false for 'useNestedClipTranscription'.",
-        )
-
-
 def op_get_transcription(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-    use_nested = (
-        require(
-            spec,
-            "useNestedClipTranscription",
-            bool,
-            fix="Pass JSON true or false for 'useNestedClipTranscription'.",
-        )
-        if spec.get("useNestedClipTranscription") is not None
-        else False
-    )
     items: List[Dict[str, Any]] = []
     for mpi in media_items(resolve, spec):
         fn = resolve_method(mpi, "GetTranscription")
-        data = fn(True) if use_nested else fn()
+        data = fn(True) if spec.get("useNestedClipTranscription") else fn()
         items.append({"id": safe(mpi.GetUniqueId), "name": safe(mpi.GetName), "transcription": data})
     return {"items": items}
 
 
-def _quick_export_request(resolve: Any, spec: Dict[str, Any], *, resolve_timeline: bool = True) -> Dict[str, Any]:
+def _quick_export_request(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     proj = get_project(resolve)
     preset = spec["preset"]
     presets = [str(p) for p in iter_values(resolve_method(proj, "GetQuickExportRenderPresets")())]
@@ -159,30 +141,23 @@ def _quick_export_request(resolve: Any, spec: Dict[str, Any], *, resolve_timelin
         target_dir = require(spec, "targetDir", str)
         if target_dir.strip():
             settings["TargetDir"] = abs_path(target_dir)
-    for key, api_key, kind in (("customName", "CustomName", str), ("videoQuality", "VideoQuality", int)):
+    for key, api_key, kind in (("customName", "CustomName", str), ("videoQuality", "VideoQuality", int), ("enableUpload", "EnableUpload", bool)):
         if spec.get(key) is not None:
             settings[api_key] = require(spec, key, kind)
-    if "enableUpload" in spec:
-        settings["EnableUpload"] = require(spec, "enableUpload", bool, fix="Pass JSON true or false for 'enableUpload'.")
-    timeline_name = safe(get_timeline(resolve, proj=proj).GetName) if resolve_timeline else None
+    timeline_name = safe(get_timeline(resolve, proj=proj).GetName)
     return {"project": proj, "preset": preset, "settings": settings, "timeline": timeline_name}
 
 
-def preview_quick_export(resolve: Any, spec: Dict[str, Any], *, preview_timeline: Any = None) -> Dict[str, Any]:
-    req = _quick_export_request(resolve, spec, resolve_timeline=(preview_timeline is None))
-    uncertain = preview_timeline is UNKNOWN_TIMELINE
-    timeline = None if uncertain else (preview_timeline if preview_timeline is not None else req["timeline"])
-    out: Dict[str, Any] = {
+def preview_quick_export(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
+    req = _quick_export_request(resolve, spec)
+    return {
         "dryRun": True,
         "op": spec["op"],
         "wouldExecute": True,
         "preset": req["preset"],
         "settings": req["settings"],
-        "timeline": timeline,
+        "timeline": req["timeline"],
     }
-    if uncertain:
-        out["timelineDependsOnEarlierOp"] = True
-    return out
 
 
 def op_quick_export(resolve: Any, spec: Dict[str, Any]) -> Any:

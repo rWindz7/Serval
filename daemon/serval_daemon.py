@@ -2,23 +2,27 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import concurrent.futures
+import contextlib
 import hmac
 import json
 import os
+import pathlib
 import re
 import secrets
 import signal
 import socket
 import subprocess
 import sys
-import tempfile
+import threading
 import time
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
 
 _DAEMON_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DAEMON_DIR not in sys.path:
     sys.path.insert(0, _DAEMON_DIR)
+_NEUTRAL_DIR = pathlib.Path(_DAEMON_DIR).anchor
 
 import do_cmd  # noqa: E402
 import exec_sandbox  # noqa: E402
@@ -29,7 +33,8 @@ import fusion_ops  # noqa: E402
 import jobs  # noqa: E402
 import read_cmds  # noqa: E402
 import wf_conform  # noqa: E402
-from file_lock import acquire_lock, release_lock  # noqa: E402
+from audit_log import NOT_SENT, audit_log_context  # noqa: E402
+from file_lock import acquire_lock  # noqa: E402
 from resolve_core import ServalError, resolve_answers, resolve_crash  # noqa: E402
 from timed_call import call_with_timeout  # noqa: E402
 
@@ -172,7 +177,14 @@ class ResolveSession:
                     sys.path.append(mod_dir)
                 if os.path.isfile(lib_path):
                     os.environ.setdefault("RESOLVE_SCRIPT_LIB", lib_path)
-            import DaVinciResolveScript as dvr  # type: ignore
+            try:
+                import DaVinciResolveScript as dvr  # type: ignore
+            except ImportError as exc:
+                raise ServalError(
+                    f"Cannot load Resolve's scripting module: {exc}",
+                    code="SCRIPTING_MODULE_MISSING",
+                    fix="Run `serval doctor` to check the Resolve paths, and set RESOLVE_SCRIPT_LIB if Resolve is installed elsewhere.",
+                ) from exc
         self._dvr = dvr
         return self._dvr
 
@@ -307,14 +319,13 @@ def _ms_since(t0: float) -> float:
 
 
 def _error_envelope(req_id: Any, exc: BaseException, ms: float) -> Dict[str, Any]:
-    payload: Dict[str, Any] = {"id": req_id, "ok": False, "ms": ms, "error": str(exc)}
-    if isinstance(exc, ServalError):
-        payload["errorDetail"] = exc.to_dict()
-    return payload
+    if not isinstance(exc, ServalError):
+        exc = ServalError(f"{type(exc).__name__}: {exc}", code="INTERNAL_ERROR")
+    return {"id": req_id, "ok": False, "ms": ms, "error": str(exc), "errorDetail": exc.to_dict()}
 
 
 def _encode(resp: Dict[str, Any]) -> bytes:
-    return (json.dumps(resp, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+    return (json.dumps(resp, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8", "replace")
 
 
 def _read_line(conn: socket.socket, conn_timeout: float) -> bytes:
@@ -335,7 +346,7 @@ def _read_line(conn: socket.socket, conn_timeout: float) -> bytes:
         except socket.timeout:
             raise timed_out from None
         if not chunk:
-            return bytes(buf)
+            return b""  # The client gave up before the newline and was told that nothing ran.
         nl = chunk.find(b"\n")
         end = nl if nl != -1 else len(chunk)
         if len(buf) + end > MAX_LINE_BYTES:
@@ -352,11 +363,10 @@ def _send(conn: socket.socket, wire: bytes) -> None:
         pass
 
 
-def _drain(conn: socket.socket) -> None:
+def _drain(conn: socket.socket, deadline: float) -> None:
     try:
         conn.shutdown(socket.SHUT_WR)
-        end = time.monotonic() + 1.0
-        while (left := end - time.monotonic()) > 0:
+        while (left := deadline - time.monotonic()) > 0:
             conn.settimeout(left)
             if not conn.recv(65536):
                 break
@@ -389,6 +399,25 @@ def _name_crash_trigger(exc: ServalError, previous: Optional[Tuple[str, float, f
         retryable=exc.retryable,
         details={**(exc.details or {}), "afterCommand": {"cmd": cmd, "secondsAfter": secs}},
     )
+
+
+@contextlib.contextmanager
+def _working_dir(path: Any) -> Iterator[None]:
+    if path is not None:
+        try:
+            if not isinstance(path, str) or not os.path.isabs(path):
+                raise ValueError("not an absolute path")
+            os.chdir(path)
+        except (OSError, ValueError) as exc:
+            raise ServalError(
+                f"Cannot enter the caller's working directory {path!r}: {exc}",
+                code="INVALID_PARAMS",
+                fix="Run serval from a directory that exists and that the daemon can enter.",
+            ) from exc
+    try:
+        yield
+    finally:
+        os.chdir(_NEUTRAL_DIR)
 
 
 class ServalDaemon:
@@ -427,7 +456,8 @@ class ServalDaemon:
                 self.should_stop = True
                 data = {"stopping": True, "pid": os.getpid()}
             else:
-                data = self._dispatch_resolve(cmd, args)
+                with _working_dir(req.get("cwd")), audit_log_context(args.get("auditLog", NOT_SENT)):
+                    data = self._dispatch_resolve(cmd, args)
         except Exception as exc:
             if isinstance(exc, ServalError) and exc.code == "TIMEOUT":
                 self.should_stop = True
@@ -470,27 +500,6 @@ class ServalDaemon:
             self._last_command = (cmd, started, time.time())
             return result
 
-    def _is_socket_live(self) -> bool:
-        if not os.path.exists(self.socket_path):
-            return False
-        try:
-            if sys.platform == "win32":
-                with open(self.socket_path, "r", encoding="utf-8") as fh:
-                    port = int(json.load(fh).get("port", 0))
-                if not 0 < port <= 65535:
-                    return False
-                family = socket.AF_INET
-                addr: Any = ("127.0.0.1", port)
-            else:
-                family = socket.AF_UNIX
-                addr = self.socket_path
-            with socket.socket(family, socket.SOCK_STREAM) as probe:
-                probe.settimeout(0.5)
-                probe.connect(addr)
-                return True
-        except (OSError, ValueError, TypeError, AttributeError):
-            return False
-
     def _write_file_atomic(self, target_path: str, content: bytes) -> None:
         parent = os.path.dirname(target_path)
         if parent:
@@ -506,11 +515,12 @@ class ServalDaemon:
     def _write_pid_atomic(self) -> None:
         self._write_file_atomic(self.pid_path, f"{os.getpid()}\n".encode("utf-8"))
 
-    def _acquire_lock(self) -> int:
+    def _acquire_lock(self) -> None:
+        """Held until this process ends, so at most one daemon per socket is alive."""
         parent = os.path.dirname(self.lock_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        return acquire_lock(self.lock_path)
+        acquire_lock(self.lock_path)
 
     def _bind(self) -> socket.socket:
         family = socket.AF_INET if sys.platform == "win32" else socket.AF_UNIX
@@ -532,7 +542,7 @@ class ServalDaemon:
         srv.bind(("127.0.0.1", 0))
         port = int(srv.getsockname()[1])
         self._auth_token = secrets.token_hex(32)
-        srv.listen(32)
+        srv.listen(socket.SOMAXCONN)
         srv.settimeout(1.0)
         endpoint_payload = json.dumps(
             {"host": "127.0.0.1", "port": port, "token": self._auth_token, "pid": os.getpid()},
@@ -553,19 +563,29 @@ class ServalDaemon:
             pass
         self._socket_ino = os.stat(self.socket_path).st_ino
         self._write_pid_atomic()
-        srv.listen(32)
+        srv.listen(socket.SOMAXCONN)
         srv.settimeout(1.0)
 
-    def _remove_owned_endpoint(self) -> None:
+    def _owns_endpoint(self) -> bool:
         try:
             if sys.platform == "win32":
                 with open(self.socket_path, "r", encoding="utf-8") as fh:
-                    owned = json.load(fh).get("pid") == os.getpid()
-            else:
-                owned = self._socket_ino is not None and os.stat(self.socket_path).st_ino == self._socket_ino
-            if owned:
+                    return json.load(fh).get("pid") == os.getpid()
+            return os.stat(self.socket_path).st_ino == self._socket_ino
+        except (OSError, ValueError):
+            return False
+
+    def _restore_pid_file(self) -> None:
+        # macOS deletes old files in /tmp but keeps sockets, and `daemon stop --force` needs the PID.
+        if not os.path.exists(self.pid_path):
+            with contextlib.suppress(OSError):
+                self._write_pid_atomic()
+
+    def _remove_owned_endpoint(self) -> None:
+        try:
+            if self._owns_endpoint():
                 os.unlink(self.socket_path)
-        except (OSError, ValueError, TypeError):
+        except OSError:
             pass
         try:
             with open(self.pid_path, "r", encoding="utf-8") as fh:
@@ -575,19 +595,34 @@ class ServalDaemon:
         except OSError:
             pass
 
-    def serve(self) -> None:
-        lock_fd = self._acquire_lock()
+    def _refuse_backlog(self, srv: socket.socket) -> None:
+        stopping = ServalError(
+            "The daemon is stopping; this request was not executed", code="DAEMON_STOPPING", retryable=True
+        )
+        wire = _encode(_error_envelope(None, stopping, 0.0))
+        queued: List[socket.socket] = []
+        srv.setblocking(False)
         try:
-            if self._is_socket_live():
-                return
-            if os.path.exists(self.socket_path):
-                try:
-                    os.unlink(self.socket_path)
-                except OSError:
-                    pass
-            srv = self._bind()
-        finally:
-            release_lock(lock_fd)
+            while True:
+                queued.append(srv.accept()[0])
+        except OSError:
+            pass
+        for conn in queued:
+            conn.settimeout(0.5)
+            _send(conn, wire)
+        deadline = time.monotonic() + 0.5
+        for conn in queued:
+            with conn:
+                _drain(conn, deadline)
+
+    def serve(self) -> None:
+        self._acquire_lock()
+        if os.path.exists(self.socket_path):
+            try:
+                os.unlink(self.socket_path)
+            except OSError:
+                pass
+        srv = self._bind()
 
         def _on_signal(_signum: int, _frame: Any) -> None:
             self.should_stop = True
@@ -605,7 +640,10 @@ class ServalDaemon:
                 try:
                     conn, _ = srv.accept()
                 except socket.timeout:
-                    continue
+                    if self._owns_endpoint():
+                        self._restore_pid_file()
+                        continue
+                    break  # Nobody can reach this daemon any more, so give up the lock.
                 except OSError:
                     break
                 try:
@@ -613,16 +651,9 @@ class ServalDaemon:
                 except Exception:
                     pass
         finally:
-            try:
-                srv.close()
-            except OSError:
-                pass
-            cleanup_lock: Optional[int] = None
-            try:
-                cleanup_lock = self._acquire_lock()
-                self._remove_owned_endpoint()
-            finally:
-                release_lock(cleanup_lock)
+            self._remove_owned_endpoint()
+            self._refuse_backlog(srv)
+            srv.close()
 
     def _handle_conn(self, conn: socket.socket) -> None:
         conn_timeout = max(0.05, float(os.environ.get("SERVAL_CONN_TIMEOUT", "30.0")))
@@ -633,7 +664,7 @@ class ServalDaemon:
                 ms = round(conn_timeout * 1000, 2) if exc.code == "REQUEST_TIMEOUT" else 0.0
                 conn.settimeout(conn_timeout)
                 _send(conn, _encode(_error_envelope(None, exc, ms)))
-                _drain(conn)
+                _drain(conn, time.monotonic() + 1.0)
                 return
             except OSError:
                 return
@@ -643,7 +674,7 @@ class ServalDaemon:
             resp = self._respond(line)
             try:
                 wire = _encode(resp)
-            except (TypeError, ValueError) as exc:
+            except (TypeError, ValueError, RecursionError) as exc:
                 failed = ServalError(f"Response serialization failed: {exc}", code="SERIALIZATION_ERROR")
                 wire = _encode(_error_envelope(resp.get("id"), failed, resp.get("ms", 0.0)))
             _send(conn, wire)
@@ -660,32 +691,33 @@ class ServalDaemon:
                     return _error_envelope(req.get("id"), unauthorized, 0.0)
         except Exception as exc:
             return _error_envelope(None, ServalError(f"Invalid JSON request: {exc}", code="INVALID_JSON"), 0.0)
-        try:
-            return self.handle_request(req)
-        except Exception as exc:
-            internal = ServalError(f"Internal error: {type(exc).__name__}: {exc}", code="INTERNAL_ERROR")
-            return _error_envelope(req.get("id"), internal, 0.0)
+        return self.handle_request(req)
 
 
-def main() -> int:
-    if sys.platform == "win32":
-        state_dir = os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "serval")
-        default_sock = os.path.join(state_dir, "serval.endpoint")
-        default_pid = os.path.join(state_dir, "serval.pid")
-    else:
-        uid = os.getuid()
-        default_sock = f"/tmp/serval-{uid}.sock"
-        default_pid = f"/tmp/serval-{uid}.pid"
+def main() -> None:
     parser = argparse.ArgumentParser(prog="serval-daemon")
-    parser.add_argument("--socket", default=os.environ.get("SERVAL_SOCKET", default_sock))
-    parser.add_argument("--pid-file", default=os.environ.get("SERVAL_PID", default_pid))
+    parser.add_argument("--socket", required=True)
+    parser.add_argument("--pid-file", required=True)
     parser.add_argument("--mock", default=os.environ.get("SERVAL_MOCK_DVR"))
     args = parser.parse_args()
 
-    daemon = ServalDaemon(args.socket, args.pid_file, mock_module=args.mock)
+    daemon = ServalDaemon(
+        os.path.abspath(args.socket),
+        os.path.abspath(args.pid_file),
+        mock_module=os.path.abspath(args.mock) if args.mock else None,
+    )
+    os.chdir(_NEUTRAL_DIR)
     daemon.serve()
-    return 0
+    # Run exit handlers for a second at most, then leave without a regular interpreter shutdown: it waits for the threads and
+    # objects that scripts left behind, while this process still holds the daemon lock.
+    deadline = threading.Timer(1.0, os._exit, (0,))
+    deadline.daemon = True
+    deadline.start()
+    try:
+        atexit._run_exitfuncs()
+    finally:
+        os._exit(0)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()

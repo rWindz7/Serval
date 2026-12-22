@@ -3,11 +3,10 @@ from __future__ import annotations
 import json
 import os
 import select
-import subprocess
 import sys
 import time
 
-from serval_harness import BIN, run_cli, open_raw_conn, raw_socket_send, Serval
+from serval_harness import run_cli, open_raw_conn, raw_socket_send, Serval
 
 
 def expect_error(s, args, code, retryable, fix_has="", stdin=None):
@@ -46,23 +45,13 @@ def test_conflicting_dry_run_flags_rejected():
 def test_unexpected_handler_error_is_internal_error():
     with Serval() as s:
         s.exec(
-            "import sys\n"
-            "daemon_cls = sys.modules['__main__'].ServalDaemon\n"
-            "original = daemon_cls.handle_request\n"
-            "def handle_request(self, req):\n"
-            "    if req.get('cmd') == 'boom':\n"
-            "        raise RuntimeError('kaboom')\n"
-            "    return original(self, req)\n"
-            "daemon_cls.handle_request = handle_request\n"
-            "result = True"
+            "def broken(self):\n"
+            "    raise RuntimeError('kaboom')\n"
+            "type(resolve).GetExtrasPackages = broken"
         )
-        pid = s.pid
-        resp = raw_request(s, {"id": 42, "cmd": "boom"})
-        ed = resp["errorDetail"]
-        assert resp["id"] == 42 and resp["ok"] is False and ed["code"] == "INTERNAL_ERROR", resp
-        assert "RuntimeError" in ed["message"] and "kaboom" in ed["message"], resp
-        assert raw_request(s, {"id": 43, "cmd": "ping"})["ok"] is True
-        assert s.pid == pid
+        res = s.err("INTERNAL_ERROR", "extras")
+        assert res["error"] == res["errorDetail"]["message"] == "RuntimeError: kaboom", res
+        assert s.data("status")["connected"] is True
 
 
 def test_param_and_wire_validation():
@@ -74,9 +63,6 @@ def test_param_and_wire_validation():
         ):
             for extra in (["--dry-run"], []):
                 s.fails(spec, "INVALID_PARAMS", *extra)
-
-        r0 = s.do([{"op": "set_clip_color", "target": {"ids": 5}, "color": "Blue"}])["data"]["results"][0]
-        assert r0["ok"] is False and r0["errorDetail"]["code"], r0
 
         r0 = s.fails({"op": "set_clip_color", "target": {"ids": ["v1-1", "v1-typo"]}, "color": "Pink"}, "TARGET_NOT_FOUND")
         assert "v1-typo" in r0["error"], r0
@@ -119,6 +105,28 @@ def test_param_and_wire_validation():
         assert s.pid == pid, "a stalled client must not crash the daemon"
 
 
+def test_bad_selectors_are_invalid_params():
+    with Serval() as s:
+        for target in (
+            "",
+            " ",
+            {"name": ""},
+            {"track": "V1", "name": " "},
+            {"ids": 5},
+            {"ids": "v1-0"},
+            {"track": "V1", "index": "x"},
+            {"name": "A001", "index": [0]},
+            {"track": "V1", "index": 1.5},
+            {"track": "V1", "index": True},
+            {"trackType": "video", "trackIndex": 1.5},
+        ):
+            for extra in (["--dry-run"], []):
+                s.fails({"op": "delete_clips", "target": target}, "INVALID_PARAMS", *extra)
+            if isinstance(target, dict):
+                s.err("INVALID_PARAMS", "grade", "--target", json.dumps(target))
+        assert s.exec("result = timeline.deleted_clips") == []
+
+
 def test_cli_ipc_error_detail():
     with Serval() as s:
         expect_error(s, ["daemon", "status"], "DAEMON_NOT_RUNNING", True)
@@ -129,15 +137,7 @@ def test_cli_ipc_error_detail():
         expect_error(s, ["exec", "--stdin"], "PAYLOAD_TOO_LARGE", False, stdin="result = 1\n#" + "x" * (9 * 1024 * 1024))
         s.data("daemon", "status")
 
-        started = s.path("busy.started")
-        busy = subprocess.Popen(
-            [BIN, "exec", "--timeout", "20", "--code", f"import time\nopen({started!r}, 'w').close()\ntime.sleep(8)\nresult = 'done'"],
-            env=s.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
-        deadline = time.monotonic() + 10
-        while not os.path.exists(started):
-            assert time.monotonic() < deadline, "busy exec never started"
-            time.sleep(0.02)
+        busy = s.start_busy(6)
         expect_error(s, ["daemon", "status"], "DAEMON_TIMEOUT", False, "serval inspect")
         busy.communicate()
         expect_error(s, ["exec", "--code", "import os\nos._exit(0)"], "DAEMON_DISCONNECTED", False, "serval inspect")
@@ -160,6 +160,13 @@ def test_api_and_client_side_rejection():
         assert p.returncode == 0 and "def ExportFrame" in p.stdout, p.stdout
         p, _ = run_cli(["api", "SetStart"], s.env)
         assert p.returncode == 0 and "def SetStart" in p.stdout, p.stdout
+        s.write("README.md", "# Guide\n")
+        s.write("CHANGELOG.md", "# Changes\n## 1.0\n- one\n")
+        for flags in (["--doc", "readme"], ["--changelog"]):
+            p, _ = run_cli(["api", *flags, ""], s.env)
+            assert p.returncode == 0 and p.stdout, p.stdout
+            for extra in (["SetStart"], ["--class", "x"], ["--stub", "all"], ["--limit", "1"]):
+                assert "only apply to a stub search" in s.err("CLI_ERROR", "api", *flags, *extra)["error"]
         assert not os.path.exists(s.env["SERVAL_SOCKET"]), "api must not spawn the daemon"
 
         s.err("CLI_ERROR", "do", "--dry-run", "--stdin", stdin='[]},"cmd":"exec","args":{"code":"result=999"},"_":{"a":0')

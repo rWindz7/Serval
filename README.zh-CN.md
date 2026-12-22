@@ -6,7 +6,7 @@ Serval 让 AI agent、shell 脚本或人在命令行里编辑 DaVinci Resolve St
 
 ```text
 agent 或终端
-    │   serval  （Rust，单个 510 KB 二进制，不依赖任何 crate）
+    │   serval  （Rust，单个 590 KB 二进制，不依赖任何 crate）
     ▼
 Unix socket  /tmp/serval-<uid>.sock      Windows：127.0.0.1 TCP + 256 位令牌
     │
@@ -22,7 +22,7 @@ DaVinci Resolve Studio 21.2+
 - **一次调用读完整个工作区。** `serval inspect` 返回项目、当前时间线、每条轨道的元数据、片段，以及可选的 `--include-transcript` 转写文本与说话人。`serval audit` 返回只读的 conform 体检报告，包括离线素材、变速和倒放片段、分辨率和帧率不一致、启用中的 take，以及复合片段。`serval fusion`、`serval grade`（支持时间线、片段、照片、节点栈层及按时间码/轨道选片）、`serval luts`（含 `--read` 读取 DCTL 源文件）和 `serval jobs` 分别读取 Fusion 合成、带当前色彩管理设置的节点图、LUT/DCTL 文件，以及 AI 任务和渲染任务的状态。
 - **一次调用跑完一批编辑。** `serval do` 接收一个 JSON 操作列表，一次往返全部执行。它支持 95 种操作，覆盖修剪、变速、淡入淡出、转场、CDL 调色（含 ASC `.cc`/`.ccc`/`.cdl` 文件）、标记、复合片段内部编辑、渲染任务、基于 take 的 conform、Fusion 合成编辑、LUT/DCTL 文件、转写读取和 Resolve 的 AI 任务。默认在首个操作失败（包括返回结构化 `ok: false`）时停止后续步骤；传入 `--continue-on-error` 可继续执行。
 - **每次写入都能先预览、先备份。** `--dry-run` 只报告会改什么，不向 Resolve 写入任何东西。`--snapshot` 先复制一份时间线。Serval 从不自行调用 `SaveProject()`。
-- **agent 能看到结果。** `serval frame` 和 `serval thumbs` 用 Resolve 原生的 `ExportFrame` 和 `ExportThumbnails` 导出单帧或带标注的缩略图拼板，支持时间线（含时间码范围）、时间线片段、媒体池源片和相册，在任何页面都能用。`serval diff` 用 PSNR 逐帧比较两条时间线。
+- **agent 能看到结果。** `serval frame` 和 `serval thumbs` 用 Resolve 原生的 `ExportFrame` 和 `ExportThumbnails` 导出单帧或带标注的缩略图拼板，支持时间线（含时间码范围）、时间线片段、媒体池源片和相册，在任何页面都能用。`serval diff` 用 PSNR 逐帧比较两条时间线，比较的是缩放到 `--max-dim`（默认 640）的 JPEG。
 - **不开 Resolve 也能查 API。** `serval api` 用 Rust 搜索本地的 `DaVinciResolveScript.pyi`、`FusionTools.md`，以及 ResolveMCP 自带的 `fusion_api.pyi` 和 `ui_api.pyi`（`--stub resolve|fusion|ui|all`），约 6 ms。`serval api --doc` 和 `--changelog` 读取本地 Developer 目录里的 README、DCTL 与 Fusion 工具参考，以及脚本 API 更新日志。
 - **agent 能据此行动的错误信息。** 错误以 `{code, message, fix, retryable}` 返回。写错操作名时会给出最接近的几个名字。每次实际执行的 `serval do` 都会在本地 JSONL 审计日志里记一条，`serval audit --history` 可以读回。
 
@@ -30,7 +30,7 @@ DaVinci Resolve Studio 21.2+
 
 通过 MCP server 驱动 Resolve 的 agent，通常要为每个可能用到的 API 加载一份工具 schema，每次调用还要花一个模型回合。Serval 的做法不同：
 
-- agent 读一份 11.5 KB 的 `SKILL.md`，然后只调用一个二进制，没有工具 schema 要加载。
+- agent 读一份 `SKILL.md`（约 26 KB），然后只调用一个二进制，没有工具 schema 要加载。
 - 一次典型的编辑只要两个 agent 回合：先用 `serval inspect` 读状态，再用 `serval do --dry-run` 和 `serval do --snapshot` 预览并应用整批修改。
 - 守护进程一直连着 Resolve。每次调用不用启动 Python 进程，也不用重新做 `scriptapp("Resolve")` 握手。
 - 守护进程处理了 Resolve 脚本接口的各种怪癖，agent 不用自己再踩一遍。[针对 Resolve 实际行为的护栏](#针对-resolve-实际行为的护栏)一节列出了这些情况。
@@ -84,14 +84,14 @@ Intel Core i9-14900K，DaVinci Resolve Studio 21.2.1.7，本地项目库，2026-
 | Resolve 的行为 | Serval 的处理 |
 | :--- | :--- |
 | `DuplicateTimeline()` 会把当前时间线切到副本上，之后的编辑会落到备份里。 | `--snapshot` 复制后立即切回原时间线。 |
-| 非英文界面的 Resolve 会返回翻译过的 `ClipProperty("Type")`，比如静帧返回 `"静帧"`。 | Serval 能识别英文、中文、日文、德文、法文和西班牙文的静帧和复合片段类型，静帧还会按文件扩展名兜底判断。 |
+| 非英文界面的 Resolve 会返回翻译过的 `ClipProperty("Type")`，比如静帧返回 `"静帧"`。 | Serval 能识别英文、中文、日文、德文、法文和西班牙文的静帧类型，并按文件扩展名兜底判断。复合片段类型能识别英文、中文和日文；在 21.2.2 或更高版本上通过 `GetCompoundClip` 识别，不受语言影响。 |
 | `AddTake` 和 `SelectTakeByIndex` 会把 1 帧静帧钳住，不带范围的 `AddTake` 会截成 250 帧。 | Serval 显式传入范围，再用 `SetStart` 和 `SetEnd` 恢复原来的起止点，先扩后缩。 |
 | 对视音频链接的片段调用 `AddTake`，可能覆盖音频或造成音画不同步。 | Serval 先解除整个链接组，返回 `savedLinkGroups`，在 `finalize_takes` 里重新链接。 |
 | `AddTake` 对转场会失败，或者把转场弄坏。 | Serval 跳过转场，并比较修改前后每条轨道的转场数量。 |
-| `ReplaceClipPreserveSubClip` 会替换所有用到该素材的地方，包括倒放片段和帧率不同的片段。 | `replace_clip_safe --dry-run` 列出所有用到该片段的时间线，标出倒放片段，并用 `ffprobe` 比较帧率和帧数。实际执行时会比较修改前后视频轨上的片段位置。 |
-| `AppendToTimeline` 会覆盖目标位置上已有的片段。 | `batch_append` 先检查目标轨道，遇到冲突就拦下，或在 `--dry-run` 里报告。 |
+| `ReplaceClipPreserveSubClip` 会替换所有用到该素材的地方，包括倒放片段和帧率不同的片段。 | `replace_clip_safe --dry-run` 报告该片段在整个项目和当前时间线里的使用次数，标出当前时间线上的倒放片段，并用 `ffprobe` 比较帧率和帧数。实际执行时会比较修改前后视频轨上的片段位置。 |
+| `AppendToTimeline` 会覆盖目标位置上已有的片段。 | `batch_append` 先检查目标轨道，遇到冲突就拦下，或在 `--dry-run` 里报告。静帧必须写明帧范围。 |
 | `MoveClips` 大批量移动时可能漏掉片段。 | `batch_move_clips` 每次最多移动 60 个片段，并逐个读回片段所在的文件夹。 |
-| `SetRenderSettings` 收到 `ReplaceExistingFilesInPlace` 时会返回 `False`，`MarkOut` 是闭区间。 | Serval 去掉这个键并给出警告，`MarkOut` 设为 `endFrame - 1`。 |
+| `SetRenderSettings` 收到 `ReplaceExistingFilesInPlace` 时会返回 `False`，`MarkOut` 是闭区间，前一个任务的设置会带到下一个任务。 | Serval 去掉这个键并给出警告，`MarkOut` 设为 `endFrame - 1`；如果某个任务漏写了前面任务设过的键，就拒绝执行；指定了 `preset` 时改为在该任务前重新加载预设。 |
 | 对复合片段（21.2.2），`SetTrackLock`、`SetTrackEnable`、`DeleteClips` 和 `SetCurrentTimecode` 要先用 `OpenInTimeline` 在时间线标签页里打开才会生效。 | 需要打开的 `compound_*` 操作会先打开复合片段，完成后切回原时间线和原页面，并返回 `restored`。 |
 | 有些操作（比如 `ApplyAutoColor`）不在调色页面时不起作用。 | Serval 切到操作需要的页面，完成后切回原页面。 |
 | Resolve 的脚本对象遇到不存在的方法名时返回 `None`，拼错的方法名要到调用时才报 `'NoneType' object is not callable`。 | 操作返回 `UNSUPPORTED_API`，并写明类名和方法名。`serval exec` 会附上提示，建议用 `serval api` 核对。 |
@@ -162,6 +162,8 @@ serval status
 ```
 
 `serval doctor` 检查 Resolve 路径、两项脚本偏好设置（External scripting 和 Automatic scripted actions）、守护进程和实际连接。能用但会放宽安全性的设置（Network 脚本模式、Allow all）列在 `warnings` 里。`serval status` 会在守护进程没运行时启动它。`serval launch` 会在 Resolve 没运行时启动它，并等到 Serval 连上。
+
+更新 Serval 之后，运行 `serval daemon restart` 让新版本生效。
 
 ## 示例
 
@@ -249,21 +251,26 @@ serval exec --code "result = {'project': project.GetName(), 'timelines': project
 serval daemon status    # 也可以是 start、stop、restart、log
 ```
 
+`stop` 和 `restart` 不会打断正在执行的命令，此时返回 `DAEMON_BUSY`，守护进程在命令结束后退出。加 `--force` 后，如果命令约 8 秒内没有结束，就强制结束守护进程；命令可能只执行了一半，之后请用 `serval inspect` 检查时间线。
+
 ## 环境变量
 
 | 变量 | 用途 |
 | :--- | :--- |
 | `SERVAL_PYTHON` | 守护进程使用的 Python 解释器，默认是 Resolve 自带的 `ResolvePython`。 |
-| `SERVAL_DAEMON` | `daemon/serval_daemon.py` 的路径。 |
-| `SERVAL_API_DIR` | 存放 `DaVinciResolveScript.pyi`、`FusionTools.md`，以及 `api --doc` 和 `--changelog` 所读文件的目录。 |
-| `SERVAL_LUT_DIR` | Resolve 的 LUT 目录，供 `serval luts` 和 LUT 文件操作使用。每次调用都以 CLI 的当前工作目录为基准解析相对路径。 |
-| `SERVAL_SOCKET`、`SERVAL_PID`、`SERVAL_LOG` | 守护进程的 socket（Windows 上是端点文件）、PID 文件和日志文件。 |
-| `SERVAL_AUDIT_LOG` | JSONL 审计日志路径。默认是 `~/.local/state/serval/audit.jsonl`，Windows 上是 `%LOCALAPPDATA%\serval\audit.jsonl`。设为 `off` 可关闭日志。 |
+| `SERVAL_DAEMON` | `daemon/serval_daemon.py` 的路径，文件必须存在。 |
+| `SERVAL_API_DIR` | 存放 `DaVinciResolveScript.pyi`、`FusionTools.md`，以及 `api --doc` 和 `--changelog` 所读文件的目录。设置后会取代所有默认位置，包括已安装的 ResolveMCP。 |
+| `SERVAL_RESOLVE_MCP` | ResolveMCP 二进制的路径，`serval api` 从中读取 `fusion_api.pyi` 和 `ui_api.pyi`。默认用 Resolve 安装目录里的那一份。 |
+| `SERVAL_LUT_DIR` | Resolve 的 LUT 目录，供 `serval luts` 和 LUT 文件操作使用。 |
+| `SERVAL_SOCKET`、`SERVAL_PID`、`SERVAL_LOG` | 守护进程的 socket（Windows 上是端点文件）、PID 文件和日志文件。只设置 `SERVAL_SOCKET` 时，PID 文件是 `<SERVAL_SOCKET>.pid`。 |
+| `SERVAL_AUDIT_LOG` | JSONL 审计日志路径。默认是 `~/.local/state/serval/audit.jsonl`，Windows 上是 `%LOCALAPPDATA%\serval\audit.jsonl`。设为 `off` 可关闭日志。每次调用都会读取它，修改后不用重启守护进程。 |
 | `RESOLVE_SCRIPT_LIB` | Resolve 的 `fusionscript.so` 或 `fusionscript.dll` 路径。 |
+
+命令行参数、操作和脚本里的相对路径，都以运行 `serval` 时所在的目录为基准。
 
 ## 测试
 
-测试不需要 Resolve。它们用编译好的二进制对接一个 mock Resolve，这个 mock 复现了护栏表里的各种行为。共有 25 个 Rust 单元测试和 33 个端到端用例，在 macOS 上全部通过。Windows 11 上跳过 2 个只适用于 Unix 的单元测试，其余 23 个和全部 33 个端到端用例都通过。
+测试不需要 Resolve。它们用编译好的二进制对接一个 mock Resolve，这个 mock 复现了护栏表里的各种行为。CI 在 macOS、Windows 和 Linux 上运行这些测试。
 
 ```bash
 cargo build --release

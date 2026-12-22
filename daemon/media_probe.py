@@ -107,7 +107,7 @@ def mpi_probe_info(mpi: Any, props: Optional[Dict[str, Any]] = None) -> Optional
 
 def probe_mismatches(old: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
     out: List[str] = []
-    if old.get("fps") and new.get("fps") and abs(old["fps"] - new["fps"]) > 0.05:
+    if old.get("fps") and new.get("fps") and abs(old["fps"] - new["fps"]) > 0.01:
         out.append(f"fps_mismatch:{old['fps']}->{new['fps']}")
     if old.get("nbFrames") and new.get("nbFrames") and old["nbFrames"] != new["nbFrames"]:
         out.append(f"frame_count_mismatch:{old['nbFrames']}->{new['nbFrames']}")

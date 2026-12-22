@@ -7,6 +7,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from resolve_core import (
     ServalError,
+    Unmet,
     abs_path,
     expose_ordered_dict_to_bridge,
     get_timeline,
@@ -146,8 +147,8 @@ def _comp_ref(item: Any, ref: Any) -> Tuple[int, str, Any]:
     return idx, names[idx - 1], comp
 
 
-def comp_ref_failures(items: List[Any], ref: Any) -> List[Dict[str, Any]]:
-    return _apply_items(items, lambda item: {"comp": _comp_ref(item, ref)[1]})["failed"]
+def check_comp_refs(items: List[Any], ref: Any) -> Dict[str, Any]:
+    return _apply_items(items, lambda item: {"comp": _comp_ref(item, ref)[1]})
 
 
 def cmd_fusion(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -177,16 +178,8 @@ def cmd_fusion(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     return {"timeline": safe(tl.GetName), "count": len(rows), "items": rows}
 
 
-def _per_item(
-    resolve: Any,
-    spec: Dict[str, Any],
-    fn: Callable[[Any], Dict[str, Any]],
-    *,
-    items: Optional[List[Any]] = None,
-) -> Dict[str, Any]:
-    if items is None:
-        items = resolve_target_items(get_timeline(resolve, spec.get("timeline")), spec.get("target"))
-    return _apply_items(items, fn)
+def _per_item(resolve: Any, spec: Dict[str, Any], fn: Callable[[Any], Dict[str, Any]]) -> Dict[str, Any]:
+    return _apply_items(resolve_target_items(get_timeline(resolve, spec.get("timeline")), spec.get("target")), fn)
 
 
 def _apply_items(items: List[Any], fn: Callable[[Any], Dict[str, Any]]) -> Dict[str, Any]:
@@ -251,7 +244,7 @@ def _apply_inputs(comp: Any, tool: Any, tool_name: Any, inputs: Dict[str, Any], 
 
 def op_add_fusion_comp(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     def add(item: Any) -> Dict[str, Any]:
-        if item.AddFusionComp() is None:
+        if resolve_method(item, "AddFusionComp")() is None:
             raise ItemFailed("add_failed")
         names = _comp_names(item)
         return {"comp": names[-1] if names else None, "compCount": len(names)}
@@ -262,7 +255,7 @@ def op_add_fusion_comp(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
 def check_import_file(op: str, spec: Dict[str, Any]) -> None:
     path = abs_path(spec["path"])
     if not os.path.isfile(path):
-        raise ServalError(f"{op}: file not found: {path}", code="FILE_NOT_FOUND")
+        raise Unmet(f"{op}: file not found: {path}", code="FILE_NOT_FOUND", kind="file", name=path)
 
 
 def op_import_fusion_comp(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
@@ -270,7 +263,7 @@ def op_import_fusion_comp(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
 
     def imp(item: Any) -> Dict[str, Any]:
         before = _comp_names(item)
-        if item.ImportFusionComp(path) is None:
+        if resolve_method(item, "ImportFusionComp")(path) is None:
             raise ItemFailed("import_failed", path=path)
         after = _comp_names(item)
         return {"comps": after, "added": len(after) > len(before)}
@@ -281,9 +274,11 @@ def op_import_fusion_comp(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
 def require_single_target(resolve: Any, spec: Dict[str, Any]) -> List[Any]:
     items = resolve_target_items(get_timeline(resolve, spec.get("timeline")), spec.get("target"))
     if len(items) != 1:
-        raise ServalError(
+        raise Unmet(
             f"{spec['op']} needs a target that resolves to exactly one item, got {len(items)}",
             code="INVALID_PARAMS",
+            kind="clip",
+            target=spec.get("target"),
             fix="Narrow 'target' to one item, e.g. {\"id\": \"...\"} or \"V2:0\".",
         )
     return items
@@ -295,11 +290,11 @@ def op_export_fusion_comp(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
 
     def export(item: Any) -> Dict[str, Any]:
         idx, name, _comp = _comp_ref(item, spec.get("comp"))
-        if not item.ExportFusionComp(path, idx):
+        if not resolve_method(item, "ExportFusionComp")(path, idx):
             raise ItemFailed("export_failed", path=path)
         return {"comp": name, "path": path}
 
-    return _per_item(resolve, spec, export, items=items)
+    return _apply_items(items, export)
 
 
 def comp_name_op(method: str, reason: str, extra: Callable[[Dict[str, Any]], Tuple[Any, ...]] = lambda spec: ()) -> Callable[[Any, Dict[str, Any]], Any]:
@@ -320,7 +315,7 @@ def op_create_fusion_clip(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     tl = get_timeline(resolve, spec.get("timeline"))
     items = resolve_target_items(tl, spec.get("target"))
     expected = max(int(it.GetEnd()) for it in items) - min(int(it.GetStart()) for it in items)
-    clip = tl.CreateFusionClip(items)
+    clip = resolve_method(tl, "CreateFusionClip")(items)
     out: Dict[str, Any] = {"ok": clip is not None, "count": len(items), "id": safe(clip.GetUniqueId) if clip else None}
     got = safe(clip.GetDuration) if clip else None
     if got is not None and int(got) != expected:

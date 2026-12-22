@@ -256,6 +256,12 @@ def test_fusion_comp_preview_checks_comp_exists():
             res = s.op(spec, "--dry-run", expect_ok=False)
             assert res["failed"][0]["reason"] == "no_fusion_comp", (spec, res)
 
+        s.exec("track = timeline._tracks['video'][2]\ntrack.extend(type(track[0])(f'x-{i}', 'X', i, i + 1, 'video', 2) for i in range(60))")
+        many = {"op": "delete_fusion_comp", "target": {"name": "X"}, "comp": 1}
+        for extra in (["--dry-run"], []):
+            res = s.op(many, *extra, expect_ok=False)
+            assert res["failedCount"] == 60 and len(res["failed"]) == 50, res
+
         chained = s.do([
             {"op": "add_fusion_comp", "target": "V1:0"},
             {"op": "fusion_add_tool", "target": "V1:0", "id": "Blur"},

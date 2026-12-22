@@ -28,7 +28,7 @@ class MockGraph:
     def ResetAllGrades(self): self.reset_count += 1; return True
 
 class MockMediaPoolItem:
-    def __init__(self, uid, name, file_path, clip_type="Video", fps="24", res="1920x1080",
+    def __init__(self, uid, name, file_path, clip_type="Video + Audio", fps="24", res="1920x1080",
                  start_tc="01:00:00:00", frames="240", usage="1", online_status=None, transcription=None):
         self._uid = uid
         self._name = name
@@ -37,7 +37,10 @@ class MockMediaPoolItem:
             "Type": clip_type,
             "FPS": fps,
             "Frames": frames,
-            "Resolution": res,
+            "Resolution": "" if clip_type == "Audio" else res,
+            "Video Codec": "" if clip_type == "Audio" or clip_type in _COMPOUND_TYPES else "ProRes",
+            "Audio Codec": "" if clip_type == "Video" or clip_type in _STILL_TYPES else "Linear PCM",
+            "Audio Ch": "0" if clip_type == "Video" or clip_type in _STILL_TYPES else "2",
             "Start TC": start_tc,
             "Duration": "00:00:10:00",
             "Usage": usage,
@@ -280,6 +283,8 @@ class MockItem(MockFusionHost):
         self._selected_take = 0
         self._invalidated = False
         self._decomposed = None
+        self.position_calls = []
+        self.silence_calls = []
 
     def _check_valid(self):
         if self._invalidated:
@@ -356,6 +361,7 @@ class MockItem(MockFusionHost):
                 lk._invalidated = True
         return True
     def SetPosition(self, pos, lk=True, sf=False):
+        self.position_calls.append((dict(pos), lk, sf))
         if "startFrame" in pos:
             d = self._end - self._start
             self._start = int(pos["startFrame"])
@@ -409,7 +415,7 @@ class MockItem(MockFusionHost):
         if layer is None or layer == 1:
             return self._graph
         return self._layer_graphs.get(layer)
-    def GetTrackTypeAndIndex(self): return [self._tt, self._ti]
+    def GetTrackTypeAndIndex(self): return ["video" if self._tt in ("transition", "generator") else self._tt, self._ti]
     def GetCDL(self, idx):
         if self._cdl.get("NodeIndex") == idx:
             return dict(self._cdl)
@@ -426,6 +432,7 @@ class MockItem(MockFusionHost):
         self._auto_color_page = _INSTANCE.GetCurrentPage()
         return self._auto_color_page == "color"
     def RippleDeleteSilence(self, opts=None):
+        self.silence_calls.append(opts)
         return self._tt != "transition"
     def GetLinkedItems(self): return list(self._linked)
     def AddTake(self, mpi, start_frame=None, end_frame=None):
@@ -525,13 +532,17 @@ class MockTimeline:
         self.link_calls = []
         self.exports = []
         self.deleted_clips = []
+        self.ripple_deletes = []
+        self.normalized = []
         self.graph = MockGraph()
 
     def GetUniqueId(self): return self._uid
     def GetName(self): return self._name
     def GetNodeGraph(self): return self.graph
     def GetStartFrame(self): return 86400
-    def GetEndFrame(self): return 87000
+    def GetEndFrame(self):
+        items = [item for tracks in self._tracks.values() for track in tracks.values() for item in track]
+        return max((item.GetEnd() for item in items), default=self.GetStartFrame())
     def GetStartTimecode(self): return self._start_tc
     def GetCurrentTimecode(self): return self._tc
     def SetCurrentTimecode(self, tc): self._tc = tc; return True
@@ -569,6 +580,18 @@ class MockTimeline:
         return it
     def InsertFusionCompositionIntoTimeline(self): return self._insert_fusion("Fusion Composition")
     def InsertFusionGeneratorIntoTimeline(self, name): return self._insert_fusion(name) if name == "Noise Gradient" else None
+    def InsertFusionTitleIntoTimeline(self, name): return self._insert_fusion(name) if name == "Text+" else None
+    def _insert_plain(self, name, known):
+        if name != known:
+            return None
+        track = self._tracks["video"].setdefault(1, [])
+        track.append(MockItem(f"gen-{len(track)}", name, self.GetEndFrame(), self.GetEndFrame() + 72, "generator", 1))
+        return track[-1]
+    def InsertTitleIntoTimeline(self, name): return self._insert_plain(name, "Text")
+    def InsertGeneratorIntoTimeline(self, name): return self._insert_plain(name, "Solid Color")
+    def NormalizeAudioLevel(self, items, opts=None):
+        self.normalized.append(([it.GetUniqueId() for it in items], opts))
+        return True
     def CreateFusionClip(self, items):
         if not items:
             return None
@@ -582,6 +605,10 @@ class MockTimeline:
     def DeleteGaps(self): self.gaps_deleted += 1; return True
     def DeleteClips(self, items, ripple=False):
         self.deleted_clips.extend([it.GetUniqueId() for it in items])
+        self.ripple_deletes.append(ripple)
+        for track in self._tracks.values():
+            for idx, clips in track.items():
+                track[idx] = [c for c in clips if c not in items]
         return True
     def MoveItems(self, items, pos, lk=True, sf=False):
         self.moved_groups.append(([it.GetUniqueId() for it in items], dict(pos), bool(lk), bool(sf)))
@@ -605,6 +632,11 @@ class MockTimeline:
         if tt == "audio":
             self._track_subtypes[new_idx] = sub or "stereo"
         return True
+    def DeleteTrack(self, tt, idx):
+        kept = [clips for i, clips in self._tracks[tt].items() if i != idx]
+        found = len(kept) < len(self._tracks[tt])
+        self._tracks[tt] = dict(enumerate(kept, 1))
+        return found
     def DuplicateTimeline(self, name):
         if self._proj is not None and any(t.GetName() == name for t in self._proj._timelines):
             return None  # Real Resolve rejects duplicate timeline names!
@@ -682,12 +714,7 @@ class MockCompoundClip(MockTimeline):
     def SetCurrentTimecode(self, tc): return self._is_open() and MockTimeline.SetCurrentTimecode(self, tc)
     def DeleteGaps(self): return self._is_open() and MockTimeline.DeleteGaps(self)
     def DeleteClips(self, items, ripple=False):
-        if not self._is_open():
-            return False
-        for track in self._tracks.values():
-            for idx, clips in track.items():
-                track[idx] = [c for c in clips if c not in items]
-        return MockTimeline.DeleteClips(self, items, ripple)
+        return self._is_open() and MockTimeline.DeleteClips(self, items, ripple)
     def AddMarker(self, frame, color, name, note, dur, custom=None):
         if frame in self._markers:
             return False
@@ -770,7 +797,7 @@ class MockMediaPool:
     def ImportMedia(self, items):
         self.last_import_media = list(items)
         imported = []
-        for idx, entry in enumerate(items):
+        for entry in items:
             if isinstance(entry, dict):
                 # Real Resolve 21.2.1 returns [] for dict entries without StartIndex/EndIndex!
                 if "StartIndex" not in entry or "EndIndex" not in entry:
@@ -778,12 +805,12 @@ class MockMediaPool:
                 fp = entry["FilePath"]
             else:
                 fp = str(entry)
-            mpi = MockMediaPoolItem(f"mpi-imp-{idx}", os.path.basename(fp), fp)
+            mpi = MockMediaPoolItem(f"mpi-imp-{len(self._current_folder._clips)}", os.path.basename(fp), fp)
             self._current_folder._clips.append(mpi)
             imported.append(mpi)
         return imported
     def MoveClips(self, clips, target_folder):
-        for c in clips:
+        for c in clips[:60]:  # Real Resolve can drop items from larger batches!
             for f in self._all_folders:
                 if c in f._clips:
                     f._clips.remove(c)
@@ -804,9 +831,9 @@ class MockMediaPool:
                 track.append(it)
                 return it
             mtype = info.get("mediaType")
-            if mtype == 2:
+            if mtype == 2 or mpi.GetClipProperty("Resolution") == "":
                 out.append(_append("audio", "a"))
-            elif mtype == 1:
+            elif mtype == 1 or mpi.GetClipProperty("Audio Ch") == "0":
                 out.append(_append("video", "v"))
             else:
                 # Unset mediaType appends BOTH video and audio!
@@ -814,6 +841,8 @@ class MockMediaPool:
                 _append("audio", "a")
         return out
     def CreateEmptyTimeline(self, name, tc=None):
+        if any(t.GetName() == name for t in self._proj._timelines):
+            return None
         tl = MockTimeline(name, proj=self._proj, empty=True)
         self._proj._timelines.append(tl)
         self._proj._current = tl
@@ -876,16 +905,16 @@ class MockProject:
             ],
         }
         self._mpis = {
-            "proxy": MockMediaPoolItem("mpi-proxy-0001", "A001_PROXY.mov", "/nonexistent/offline/A001_PROXY.mov", "Video", "24", "1280x720", "01:00:00:00", frames="240", transcription=proxy_transcription),
-            "raw": MockMediaPoolItem("mpi-raw-0002", "A001_RAW.MOV", raw_file, "Video", "24", "3840x2160", "01:00:00:00", frames="240"),
-            "rev": MockMediaPoolItem("mpi-rev-0003", "A002_REV.mov", rev_file, "Video", "24", "1920x1080", "01:00:00:00", frames="240", usage="3"),
+            "proxy": MockMediaPoolItem("mpi-proxy-0001", "A001_PROXY.mov", "/nonexistent/offline/A001_PROXY.mov", "Video + Audio", "24", "1280x720", "01:00:00:00", frames="240", transcription=proxy_transcription),
+            "raw": MockMediaPoolItem("mpi-raw-0002", "A001_RAW.MOV", raw_file, "Video + Audio", "24", "3840x2160", "01:00:00:00", frames="240"),
+            "rev": MockMediaPoolItem("mpi-rev-0003", "A002_REV.mov", rev_file, "Video + Audio", "24", "1920x1080", "01:00:00:00", frames="240", usage="3"),
             "still_old": MockMediaPoolItem("mpi-still-0004", "Title_Old.png", still_old_file, "Still", "24", "1920x1080", frames="1"),
             "still_new": MockMediaPoolItem("mpi-still-0005", "Title_v2.png", still_new_file, "静帧", "24", "1920x1080", frames="1"),
-            "vfx_seq": MockMediaPoolItem("mpi-seq-0006", "VFX: Shot 01", seq_pattern, "Video", "24", "1920x1080", "01:00:00:00", frames="50"),
+            "vfx_seq": MockMediaPoolItem("mpi-seq-0006", "VFX: Shot 01", seq_pattern, "Video + Audio", "24", "1920x1080", "01:00:00:00", frames="50"),
             "compound": MockMediaPoolItem("mpi-comp-0007", "Compound_01", "", "Compound", "24", "1920x1080", "01:00:00:00", frames="100"),
-            "proxy_50p": MockMediaPoolItem("mpi-50p-p-0008", "A003_50P_PROXY.mov", proxy_50p_file, "Video", "48", "1920x1080", "01:00:00:00", frames="480"),
-            "raw_50p": MockMediaPoolItem("mpi-50p-r-0009", "A003_50P_RAW.MOV", raw_50p_file, "Video", "48", "3840x2160", "01:00:00:00", frames="480"),
-            "late_raw": MockMediaPoolItem("mpi-late-0010", "A004_LATE_RAW.MOV", late_raw_file, "Video", "24", "3840x2160", "02:00:00:00", frames="240"),
+            "proxy_50p": MockMediaPoolItem("mpi-50p-p-0008", "A003_50P_PROXY.mov", proxy_50p_file, "Video + Audio", "48", "1920x1080", "01:00:00:00", frames="480"),
+            "raw_50p": MockMediaPoolItem("mpi-50p-r-0009", "A003_50P_RAW.MOV", raw_50p_file, "Video + Audio", "48", "3840x2160", "01:00:00:00", frames="480"),
+            "late_raw": MockMediaPoolItem("mpi-late-0010", "A004_LATE_RAW.MOV", late_raw_file, "Video + Audio", "24", "3840x2160", "02:00:00:00", frames="240"),
         }
         self._current = MockTimeline("Main Cut", self._mpis, proj=self)
         self._secondary = MockTimeline("Secondary Cut", self._mpis, proj=self, empty=True)
@@ -894,7 +923,7 @@ class MockProject:
         self._mp = MockMediaPool(self, self._mpis)
         self._rendering = False
         self._render_mode = 1
-        self._last_render_settings = None
+        self._render_settings = {}
         self.render_jobs = []
         self.loaded_presets = []
         self.start_render_calls = 0
@@ -947,20 +976,25 @@ class MockProject:
     def GetMediaPool(self): return self._mp
     def IsRenderingInProgress(self): return self._rendering
     def GetRenderJobList(self): return list(self.render_jobs)
-    def LoadRenderPreset(self, name): self.loaded_presets.append(name); return True
+    def LoadRenderPreset(self, name):
+        self.loaded_presets.append(name)
+        self._render_settings = {}
+        self._render_mode = 1
+        return True
     def SetCurrentRenderMode(self, m): self._render_mode = m; return True
     def SetRenderSettings(self, s):
         if "ReplaceExistingFilesInPlace" in s:
             return False
-        self._last_render_settings = dict(s)
+        self._render_settings.update(s)
         return True
     def AddRenderJob(self):
         jid = f"job-{len(self.render_jobs)+1:03d}"
         self.render_job_timelines.append(self._current.GetName())
-        self.render_jobs.append({"id": jid, "JobId": jid, "mode": self._render_mode, "settings": dict(self._last_render_settings or {})})
+        self.render_jobs.append({"id": jid, "JobId": jid, "mode": self._render_mode, "settings": dict(self._render_settings)})
         return jid
     def StartRendering(self, ids=None):
         self.start_render_calls += 1
+        self.started_job_ids = ids
         self.start_render_timelines.append(self._current.GetName())
         self._rendering = True
         return True
@@ -970,9 +1004,13 @@ class MockPM:
     def __init__(self, proj):
         self._proj = proj
         self.save_calls = 0
+        self.load_calls = []
     def GetCurrentProject(self): return self._proj
     def GetCurrentProjectLibrary(self): return {"ProjectLibraryType": "PostgreSQL", "ProjectLibraryName": "Studio_Shared_Lib", "IpAddress": "192.0.2.10"}
     def SaveProject(self): self.save_calls += 1; return True
+    def LoadProject(self, name):
+        self.load_calls.append(name)
+        return self._proj if name == self._proj.GetName() else None
 
 class MockMediaStorage:
     def GetCloneStatus(self): return {"JobStatus": "Complete", "CompletionPercentage": 100.0}

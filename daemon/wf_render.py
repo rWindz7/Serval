@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Set
 
-from resolve_core import ServalError, abs_path, as_current_timeline, get_project, get_timeline, obj_key, require, require_object, safe
+from batch_preview import marker, may_appear
+from resolve_core import ServalError, abs_path, as_current_timeline, flag, get_project, get_timeline, obj_key, require, require_object, safe
 
 
 EXPORT_FORMAT_MAP = {
@@ -54,13 +55,17 @@ def _strip_replace_in_place(settings: Dict[str, Any], warnings: List[str], where
         warnings.append(f"stripped_ReplaceExistingFilesInPlace{where}_to_prevent_Resolve_SetRenderSettings_False")
 
 
-def _mark_frame(job_idx: int, key: str, value: Any) -> Optional[int]:
-    if value is None:
-        return None
-    frame = int(value)
-    if frame < 0:
-        raise ServalError(f"Render job #{job_idx}: {key} must be >= 0 (got {frame})", code="INVALID_PARAMS")
-    return frame
+def _check_marks(job_idx: int, s: Dict[str, Any]) -> None:
+    for key, api_key in (("markIn", "MarkIn"), ("markOut", "MarkOut")):
+        if s.get(api_key) is not None:
+            s[api_key] = int(s[api_key])
+            if s[api_key] < 0:
+                raise ServalError(f"Render job #{job_idx}: {key} must be >= 0 (got {s[api_key]})", code="INVALID_PARAMS")
+    if s.get("MarkIn") is not None and s.get("MarkOut") is not None and s["MarkIn"] > s["MarkOut"]:
+        raise ServalError(
+            f"Render job #{job_idx}: markIn ({s['MarkIn']}) > markOut ({s['MarkOut']})",
+            code="INVALID_PARAMS",
+        )
 
 
 _RENDER_SETTING_FIELDS = (
@@ -77,12 +82,12 @@ def _base_render_settings(spec: Dict[str, Any], target_dir: str, warnings: List[
     _strip_replace_in_place(settings, warnings, "")
     for key, api_key, kind in _RENDER_SETTING_FIELDS:
         if spec.get(key) is not None:
-            settings[api_key] = kind(spec[key])
+            settings[api_key] = require(spec, key, bool) if kind is bool else kind(spec[key])
     settings["TargetDir"] = target_dir
     return settings
 
 
-def _render_job_settings(idx: int, job: Any, base_settings: Dict[str, Any], warnings: List[str]) -> Dict[str, Any]:
+def _render_job_settings(idx: int, job: Any, base_settings: Dict[str, Any], tl: Any, warnings: List[str]) -> Dict[str, Any]:
     require_object(job, f"Render job #{idx}")
     s = dict(base_settings)
     if job.get("name"):
@@ -98,26 +103,50 @@ def _render_job_settings(idx: int, job: Any, base_settings: Dict[str, Any], warn
             )
         if mark_out is None:
             mark_out = ef_int - 1  # Resolve MarkOut is inclusive while GetEnd() is exclusive
-    mark_in = _mark_frame(idx, "markIn", job.get("markIn"))
-    mark_out = _mark_frame(idx, "markOut", mark_out)
-    if mark_in is not None and mark_out is not None and mark_in > mark_out:
-        raise ServalError(
-            f"Render job #{idx}: markIn ({mark_in}) > markOut ({mark_out})",
-            code="INVALID_PARAMS",
-        )
-    if mark_in is None and mark_out is None:
-        s.setdefault("SelectAllFrames", True)
-    else:
-        s["SelectAllFrames"] = False
-        if mark_in is not None:
-            s["MarkIn"] = mark_in
-        if mark_out is not None:
-            s["MarkOut"] = mark_out
+    for api_key, mark in (("MarkIn", job.get("markIn")), ("MarkOut", mark_out)):
+        if mark is not None:
+            s[api_key] = mark
+            s["SelectAllFrames"] = False
     if job.get("settings"):
         extra = dict(job["settings"])
         _strip_replace_in_place(extra, warnings, f"_from_job_{idx}")
         s.update(extra)
+    s = {key: val for key, val in s.items() if val is not None}
+    marked = "MarkIn" in s or "MarkOut" in s
+    # Resolve ignores the marks while SelectAllFrames is on.
+    s.setdefault("SelectAllFrames", not marked)
+    if marked and not s["SelectAllFrames"]:
+        if "MarkIn" not in s:
+            s["MarkIn"] = tl.GetStartFrame()
+        if "MarkOut" not in s:
+            s["MarkOut"] = tl.GetEndFrame() - 1
+            if int(s["MarkIn"]) > s["MarkOut"]:
+                if not may_appear("range"):
+                    raise ServalError(
+                        f"Render job #{idx}: markIn ({s['MarkIn']}) is after the last timeline frame ({s['MarkOut']})", code="INVALID_PARAMS"
+                    )
+                s["MarkOut"] = None  # The timeline end that an earlier op of the batch sets.
+    _check_marks(idx, s)
     return s
+
+
+def _preset_loads(jobs: List[Dict[str, Any]], preset: Any) -> List[bool]:
+    """Which jobs need the preset (re)loaded: SetRenderSettings merges, so a job inherits every key it omits."""
+    loads: List[bool] = []
+    current: Set[str] = set()
+    for idx, s in enumerate(jobs):
+        inherited = current - set(s)
+        if s["SelectAllFrames"]:
+            inherited -= {"MarkIn", "MarkOut"}
+        if inherited and not preset:
+            raise ServalError(
+                f"Render job #{idx} omits {', '.join(sorted(inherited))}, which an earlier job sets; Resolve would render it with the earlier value",
+                code="INVALID_PARAMS",
+                fix="Set the same keys on every job ('name' sets CustomName), or pass 'preset' so that it is reloaded between jobs.",
+            )
+        current = set(s) if inherited else current | set(s)
+        loads.append(idx == 0 or bool(inherited))
+    return loads
 
 
 def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
@@ -134,23 +163,23 @@ def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool)
     if not isinstance(jobs, list):
         raise ServalError("'jobs' must be a list of render job objects", code="INVALID_PARAMS")
 
-    start_render = bool(spec.get("startRender", False))
+    start_render = flag(spec, "startRender", False)
+    normalized_jobs = [_render_job_settings(idx, j, base_settings, tl, warnings) for idx, j in enumerate(jobs)]
+    preset_loads = _preset_loads(normalized_jobs, preset)
+
     export_spec = spec.get("exportTimeline")
+    export: Dict[str, Any] = {}
     if export_spec is not None:
         export_spec = dict(require_object(export_spec, "'exportTimeline'"))
         if "timeline" not in export_spec and spec.get("timeline") is not None:
             export_spec["timeline"] = spec.get("timeline")
-
-    normalized_jobs = [_render_job_settings(idx, j, base_settings, warnings) for idx, j in enumerate(jobs)]
-
-    def with_export(out: Dict[str, Any]) -> Dict[str, Any]:
-        if export_spec:
-            out["exportTimeline"] = op_export_timeline(resolve, export_spec, dry_run=dry_run)
-        return out
+        export = {"exportTimeline": op_export_timeline(resolve, export_spec, dry_run=True)}
 
     if dry_run:
-        return with_export({
+        pending = any(s.get("MarkOut", 0) is None for s in normalized_jobs)
+        return {
             "dryRun": True,
+            **(marker("range") if pending else {}),
             "timeline": safe(tl.GetName),
             "preset": preset,
             "renderMode": render_mode,
@@ -159,52 +188,50 @@ def op_batch_render_ranges(resolve: Any, spec: Dict[str, Any], *, dry_run: bool)
             "startRender": start_render and len(normalized_jobs) > 0,
             "warnings": warnings,
             "jobs": normalized_jobs,
-        })
+            **export,
+        }
 
-    if not normalized_jobs:
-        return with_export({
-            "dryRun": False,
-            "timeline": safe(tl.GetName),
-            "queuedJobIds": [],
-            "started": False,
-            "warnings": warnings,
-        })
-
-    os.makedirs(target_dir, exist_ok=True)
-    prev_tl = safe(proj.GetCurrentTimeline)
     queued_ids: List[str] = []
-    with as_current_timeline(proj, tl):
-        if preset and not proj.LoadRenderPreset(str(preset)):
-            raise ServalError(f"LoadRenderPreset({preset!r}) returned False", code="RENDER_PRESET_FAILED")
-        if render_mode is not None and not proj.SetCurrentRenderMode(int(render_mode)):
-            raise ServalError(f"SetCurrentRenderMode({render_mode!r}) returned False", code="RENDER_MODE_FAILED")
-        for idx, s in enumerate(normalized_jobs):
-            if not proj.SetRenderSettings(s):
-                raise ServalError(
-                    f"SetRenderSettings failed for job #{idx} settings={s}",
-                    code="RENDER_SETTINGS_FAILED",
-                    details={"jobIndex": idx, "queuedJobIds": queued_ids},
-                )
-            jid = proj.AddRenderJob()
-            if not jid:
-                raise ServalError(
-                    f"AddRenderJob failed for job #{idx} settings={s}",
-                    code="ADD_RENDER_JOB_FAILED",
-                    details={"jobIndex": idx, "queuedJobIds": queued_ids},
-                )
-            queued_ids.append(str(jid))
+    prev_tl = safe(proj.GetCurrentTimeline)
+    if normalized_jobs:
+        os.makedirs(target_dir, exist_ok=True)
+        with as_current_timeline(proj, tl):
+            for idx, s in enumerate(normalized_jobs):
+                details = {"jobIndex": idx, "queuedJobIds": queued_ids}
+                if preset_loads[idx]:
+                    if preset and not proj.LoadRenderPreset(str(preset)):
+                        raise ServalError(f"LoadRenderPreset({preset!r}) returned False", code="RENDER_PRESET_FAILED", details=details)
+                    if render_mode is not None and not proj.SetCurrentRenderMode(int(render_mode)):
+                        raise ServalError(f"SetCurrentRenderMode({render_mode!r}) returned False", code="RENDER_MODE_FAILED", details=details)
+                if not proj.SetRenderSettings(s):
+                    raise ServalError(f"SetRenderSettings failed for job #{idx} settings={s}", code="RENDER_SETTINGS_FAILED", details=details)
+                jid = proj.AddRenderJob()
+                if not jid:
+                    raise ServalError(f"AddRenderJob failed for job #{idx} settings={s}", code="ADD_RENDER_JOB_FAILED", details=details)
+                queued_ids.append(str(jid))
     cur_tl = safe(proj.GetCurrentTimeline)
     timeline_restored = prev_tl is not None and cur_tl is not None and obj_key(cur_tl) == obj_key(prev_tl)
 
-    started = False
-    if start_render and queued_ids:
-        started = bool(proj.StartRendering(queued_ids))
-
-    return with_export({
+    # From here on the jobs are in the queue, so a failure must still return their ids.
+    must_start = start_render and bool(queued_ids)
+    started = must_start and bool(safe(lambda: proj.StartRendering(queued_ids), False))
+    ok = started or not must_start
+    if export_spec is not None:
+        try:
+            export = {"exportTimeline": op_export_timeline(resolve, export_spec, dry_run=False)}
+        except Exception as exc:
+            export = {"exportTimeline": {"ok": False, "error": f"{type(exc).__name__}: {exc}"}}
+        ok = ok and export["exportTimeline"]["ok"]
+    out: Dict[str, Any] = {
         "dryRun": False,
+        "ok": ok,
         "timeline": safe(tl.GetName),
         "queuedJobIds": queued_ids,
         "started": started,
         "timelineRestored": timeline_restored,
         "warnings": warnings,
-    })
+        **export,
+    }
+    if queued_ids and not ok:
+        out["note"] = "The jobs in queuedJobIds are already in the render queue; running this op again would queue them twice."
+    return out

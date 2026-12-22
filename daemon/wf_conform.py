@@ -4,15 +4,19 @@ import functools
 import os
 from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
+from batch_preview import marker, may_appear, pending_marker
 from media_pool import (
     MediaPoolIndex,
     clip_props,
+    compound_of,
     is_compound_clip,
     is_still_clip,
     is_virtual_clip,
     media_path_exists,
 )
 from resolve_core import (
+    ServalError,
+    flag,
     get_project,
     get_timeline,
     items_by_id,
@@ -122,12 +126,13 @@ def op_conform_audit(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Di
 
             props = _clip_props(mpi, props_cache)
             clip_type = props.get("Type")
-            if is_compound_clip(clip_type):
+            fpath = props.get("File Path") or ""
+            is_compound = is_compound_clip(clip_type) or (not fpath and compound_of(it) is not None)
+            if is_compound:
                 compounds.append(entry())
 
-            fpath = props.get("File Path") or ""
             missing_path = _offline_path(props, clip_type, fpath)
-            if missing_path is not None:
+            if missing_path is not None and not is_compound:
                 offline.append({**entry(), "filePath": missing_path})
 
             if tt == "video":
@@ -147,7 +152,7 @@ def op_conform_audit(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Di
                 c_fps = props.get("FPS")
                 if c_fps is not None:
                     cf = parse_fps(c_fps, tl_fps)
-                    if abs(cf - tl_fps) > 0.05:
+                    if abs(cf - tl_fps) > 0.01:
                         fps_mismatch.append({**entry(), "clipFps": cf, "timelineFps": tl_fps})
 
                 takes = int(safe(it.GetTakesCount, 0) or 0)
@@ -222,6 +227,20 @@ def _mapping_target(entry: Dict[str, Any]) -> Any:
     return None
 
 
+def _check_take_entry(index: int, entry: Dict[str, Any]) -> None:
+    flag(entry, "useLeftOffset", False)
+    for key in ("startFrame", "endFrame"):
+        val = entry.get(key)
+        if val is not None and type(val) is not int and not (isinstance(val, float) and val.is_integer()):
+            raise ServalError(f"Mapping #{index}: {key} must be a whole frame number, got {val!r}", code="INVALID_PARAMS")
+    if entry.get("endFrame") is not None and entry.get("startFrame") is None:
+        raise ServalError(
+            f"Mapping #{index}: endFrame needs startFrame",
+            code="INVALID_PARAMS",
+            fix="Add startFrame, the first source frame of the take (0 for a still).",
+        )
+
+
 def _already_conformed(cur_mpi: Any, cur_props: Dict[str, Any], src: _TakeSource) -> bool:
     if safe(cur_mpi.GetUniqueId) == src.uid:
         return True
@@ -246,7 +265,7 @@ def _take_range(
         if ef is None:
             ef = int(sf) + int(round(dur_before))
         return sf, ef, None
-    if sf is not None or ef is not None:
+    if sf is not None:
         return sf, ef, None
     cur_fps = parse_fps(cur_props.get("FPS"), tl_fps)
     cur_tc_frames = tc_to_frames_or_none(cur_props.get("Start TC"), cur_fps)
@@ -344,6 +363,8 @@ def _plan_take(
     sf, ef, negative_offset = _take_range(entry, cur_props, src, tl_fps, dur_before, left_offset)
     if negative_offset is not None:
         warnings.append(f"negative_start_tc_offset(calc_left={negative_offset}); new media starts after proxy in-point")
+    elif sf is None:
+        warnings.append("no_tc_alignment; the take starts at the first frame of the new media (pass startFrame or useLeftOffset=true)")
 
     link_objs, linked_ids = _link_group(it)
     row = {
@@ -370,10 +391,15 @@ def _apply_take(tl: Any, it: Any, src: _TakeSource, plan: _TakePlan, options: _T
     if options.unlink_audio and len(link_objs) > 1:
         unlinked = bool(safe(lambda: tl.SetClipsLinked(link_objs, False), False))
 
-    if not _add_take(it, src.mpi, plan.row["startFrame"], plan.row["endFrame"], options.allow_tail_fallback):
+    error = "AddTake returned False"
+    try:
+        added = _add_take(it, src.mpi, plan.row["startFrame"], plan.row["endFrame"], options.allow_tail_fallback)
+    except Exception as exc:
+        added, error = False, f"AddTake raised {type(exc).__name__}: {exc}"
+    if not added:
         if unlinked:
             safe(lambda: tl.SetClipsLinked(link_objs, True))
-        return _TakeOutcome(False, {**plan.row, "error": "AddTake returned False"}, None)
+        return _TakeOutcome(False, {**plan.row, "error": error}, None)
 
     warnings = list(plan.row["warnings"])
     selected_idx = _select_last_take(it, warnings) if options.select_new else None
@@ -440,15 +466,18 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
     tl = get_timeline(resolve, spec.get("timeline"), proj=proj)
     tl_fps = timeline_fps(tl, proj)
     mappings = require_list(spec, "mappings", "add_take_conform")
-    skip_if_matched = bool(spec.get("skipIfMatched", True))
+    skip_if_matched = flag(spec, "skipIfMatched", True)
     options = _TakeOptions(
-        unlink_audio=bool(spec.get("unlinkAudio", True)),
-        select_new=bool(spec.get("selectNewTake", True)),
-        allow_tail_fallback=bool(spec.get("allowTailFallback", False)),
-        restore_still_range=bool(spec.get("restoreStillRange", True)),
+        unlink_audio=flag(spec, "unlinkAudio", True),
+        select_new=flag(spec, "selectNewTake", True),
+        allow_tail_fallback=flag(spec, "allowTailFallback", False),
+        restore_still_range=flag(spec, "restoreStillRange", True),
         color_after=spec.get("colorAfter"),
     )
     limit = spec.get("limit")
+    for m_idx, entry in enumerate(mappings):
+        if isinstance(entry, dict):
+            _check_take_entry(m_idx, entry)
 
     mp_index = MediaPoolIndex(mp)
     transitions_before = _count_transitions(tl)
@@ -462,6 +491,14 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
 
     take_limit = int(limit) if limit is not None else None
     takes_attempted = 0
+
+    def _lookup_failed(exc: Exception, m_idx: int, target: Any) -> None:
+        pending = pending_marker(exc)
+        row = {"mappingIndex": m_idx, "target": target}
+        if pending:
+            planned.append({**row, **pending})
+        else:
+            failed.append({**row, "error": str(exc)})
 
     def _take_limit_reached() -> bool:
         return take_limit is not None and takes_attempted >= take_limit
@@ -481,7 +518,7 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
         except StaleHandleError:
             raise
         except Exception as exc:
-            failed.append({"mappingIndex": m_idx, "target": target_sel, "error": str(exc)})
+            _lookup_failed(exc, m_idx, target_sel)
             continue
 
         # AddTake fails on transitions or corrupts them.
@@ -501,7 +538,7 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
                 media_path=entry.get("newMediaPath"),
             )
         except Exception as exc:
-            failed.append({"mappingIndex": m_idx, "target": target_sel, "error": str(exc)})
+            _lookup_failed(exc, m_idx, target_sel)
             continue
         src = _take_source(new_mpi, tl_fps, props_cache)
 
@@ -515,14 +552,17 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
 
             takes_attempted += 1
             plan = _plan_take(it, cur_props, entry, src, tl_fps)
-            if dry_run:
-                planned.append(plan.row)
-                continue
             if plan.negative_offset is not None and not options.allow_tail_fallback:
+                if dry_run and may_appear("in_point", target_sel):
+                    planned.append({**plan.row, **marker("in_point")})
+                    continue
                 failed.append({
                     **plan.row,
                     "error": f"Computed negative startFrame ({plan.negative_offset}); new media starts after proxy in-point (pass allowTailFallback=true or explicit startFrame to override)",
                 })
+                continue
+            if dry_run:
+                planned.append(plan.row)
                 continue
 
             outcome = _apply_take(tl, it, src, plan, options)
@@ -535,6 +575,7 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
 
     base: Dict[str, Any] = {
         "dryRun": dry_run,
+        "ok": not failed,
         "timeline": safe(tl.GetName),
         ("wouldConform" if dry_run else "succeededCount"): len(planned if dry_run else succeeded),
         "skippedCount": len(skipped),
@@ -602,9 +643,12 @@ def op_finalize_takes(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> D
             objs = [id_map[str(i)] for i in grp if str(i) in id_map]
             if len(objs) >= 2 and bool(safe(lambda g=objs: tl.SetClipsLinked(g, True), False)):
                 restored_groups += 1
+            else:
+                failed.append({"linkGroup": grp, "error": "SetClipsLinked failed, or fewer than two of these clips are on the timeline"})
 
     return {
         "dryRun": False,
+        "ok": not failed,
         "timeline": safe(tl.GetName),
         "finalized": finalized,
         "failedCount": len(failed),

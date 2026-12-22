@@ -1,8 +1,10 @@
-#[cfg(windows)]
+use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 #[cfg(windows)]
 use std::net::TcpStream;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -16,6 +18,8 @@ const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 const SENT_REQUEST_FIX: &str = "The daemon may still be executing this request; for write commands run `serval inspect` to verify state before deciding whether to retry.";
 
+pub const BUSY_FIX: &str = "Retry when the running command has finished. `serval daemon stop --force` kills the daemon; that can leave the command half done, so run `serval inspect` afterwards.";
+
 #[cfg(unix)]
 type Stream = UnixStream;
 #[cfg(windows)]
@@ -26,10 +30,31 @@ pub struct ClientConn {
     token: Option<String>,
 }
 
+fn labelled(e: io::Error, doing: String) -> io::Error {
+    io::Error::new(e.kind(), format!("Failed to {doing}: {e}"))
+}
+
 #[cfg(unix)]
-pub fn connect_endpoint(sock: &Path) -> Result<ClientConn, String> {
-    let stream = UnixStream::connect(sock)
-        .map_err(|e| format!("Failed to connect to {}: {e}", sock.display()))?;
+pub fn uid() -> u32 {
+    extern "C" {
+        fn getuid() -> u32;
+    }
+    unsafe { getuid() }
+}
+
+#[cfg(unix)]
+pub fn connect_endpoint(sock: &Path) -> io::Result<ClientConn> {
+    let label = |e| labelled(e, format!("connect to {}", sock.display()));
+    let owner = fs::symlink_metadata(sock).map_err(label)?.uid();
+    if owner != uid() {
+        // Any local user can create a socket in /tmp and wait for our requests there.
+        let refused = format!("it belongs to another user (uid {owner})");
+        return Err(label(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            refused,
+        )));
+    }
+    let stream = UnixStream::connect(sock).map_err(label)?;
     Ok(ClientConn {
         stream,
         token: None,
@@ -37,12 +62,13 @@ pub fn connect_endpoint(sock: &Path) -> Result<ClientConn, String> {
 }
 
 #[cfg(windows)]
-pub fn connect_endpoint(endpoint_file: &Path) -> Result<ClientConn, String> {
+pub fn connect_endpoint(endpoint_file: &Path) -> io::Result<ClientConn> {
     let text = fs::read_to_string(endpoint_file)
-        .map_err(|e| format!("Failed to read endpoint {}: {e}", endpoint_file.display()))?;
-    let (port, token) = parse_endpoint(&text, endpoint_file)?;
+        .map_err(|e| labelled(e, format!("read endpoint {}", endpoint_file.display())))?;
+    let (port, token) = parse_endpoint(&text, endpoint_file)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let stream = TcpStream::connect(("127.0.0.1", port))
-        .map_err(|e| format!("Failed to connect to 127.0.0.1:{port}: {e}"))?;
+        .map_err(|e| labelled(e, format!("connect to 127.0.0.1:{port}")))?;
     Ok(ClientConn {
         stream,
         token: Some(token),
@@ -80,20 +106,33 @@ pub fn call(
     timeout_secs: u64,
 ) -> Result<Reply, CliError> {
     let ClientConn { stream, token } = conn;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout_secs)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let timeout = Some(Duration::from_secs(timeout_secs));
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
 
-    let token_field = match token {
-        Some(t) => format!(",\"token\":{}", json::escape(&t)),
-        None => String::new(),
-    };
-    let line = format!(
-        "{{\"id\":1,\"cmd\":{},\"args\":{}{}}}\n",
-        json::escape(cmd),
-        args_json,
-        token_field
-    );
-    exchange(stream, &line)
+    let cwd = env::current_dir().ok();
+    let cwd = cwd.as_deref().and_then(Path::to_str);
+    exchange(stream, &request_line(cmd, args_json, cwd, token.as_deref()))
+}
+
+fn request_line(cmd: &str, args_json: &str, cwd: Option<&str>, token: Option<&str>) -> String {
+    let mut request = json::Obj::default()
+        .raw("id", 1)
+        .str("cmd", cmd)
+        .raw("args", args_json);
+    for (key, value) in [("cwd", cwd), ("token", token)] {
+        if let Some(value) = value {
+            request = request.str(key, value);
+        }
+    }
+    request.build() + "\n"
+}
+
+fn timed_out(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
 }
 
 fn exchange<S: Read + Write>(mut stream: S, line: &str) -> Result<Reply, CliError> {
@@ -106,6 +145,15 @@ fn exchange<S: Read + Write>(mut stream: S, line: &str) -> Result<Reply, CliErro
         ));
     }
     if let Err(e) = stream.write_all(line.as_bytes()) {
+        if timed_out(&e) {
+            return Err(CliError::new(
+                "DAEMON_BUSY",
+                "The daemon is busy and did not read the request in time; it was not executed"
+                    .into(),
+                true,
+                Some(BUSY_FIX),
+            ));
+        }
         let mut resp = String::new();
         let _ = BufReader::new(stream).read_line(&mut resp);
         if let Ok(ok) = reply_ok(&resp) {
@@ -123,9 +171,10 @@ fn exchange<S: Read + Write>(mut stream: S, line: &str) -> Result<Reply, CliErro
     let sent =
         |code: &'static str, msg: String| CliError::new(code, msg, false, Some(SENT_REQUEST_FIX));
     let read_failed = |e: io::Error| {
-        let code = match e.kind() {
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => "DAEMON_TIMEOUT",
-            _ => "DAEMON_DISCONNECTED",
+        let code = if timed_out(&e) {
+            "DAEMON_TIMEOUT"
+        } else {
+            "DAEMON_DISCONNECTED"
         };
         sent(code, format!("Socket read failed: {e}"))
     };
@@ -197,8 +246,17 @@ mod tests {
         );
     }
 
-    fn request_line() -> String {
-        "{\"id\":1,\"cmd\":\"do\",\"args\":{}}\n".to_string()
+    fn sample_request() -> String {
+        request_line("do", "{}", None, None)
+    }
+
+    #[test]
+    fn request_line_carries_cwd_and_token_only_when_known() {
+        assert_eq!(sample_request(), "{\"id\":1,\"cmd\":\"do\",\"args\":{}}\n");
+        assert_eq!(
+            request_line("ping", "{}", Some(r"C:\a b"), Some("abc")),
+            r#"{"id":1,"cmd":"ping","args":{},"cwd":"C:\\a b","token":"abc"}"#.to_owned() + "\n"
+        );
     }
 
     fn assert_error(err: &CliError, code: &str, retryable: bool, fix: bool) {
@@ -244,7 +302,7 @@ mod tests {
         client
             .set_read_timeout(Some(std::time::Duration::from_millis(100)))
             .unwrap();
-        let err = exchange(client, &request_line()).unwrap_err();
+        let err = exchange(client, &sample_request()).unwrap_err();
         assert_error(&err, "DAEMON_TIMEOUT", false, true);
     }
 
@@ -257,7 +315,7 @@ mod tests {
                 .read_line(&mut line)
                 .unwrap();
         });
-        let err = exchange(client, &request_line()).unwrap_err();
+        let err = exchange(client, &sample_request()).unwrap_err();
         peer.join().unwrap();
         assert_error(&err, "DAEMON_DISCONNECTED", false, true);
     }
@@ -269,7 +327,7 @@ mod tests {
         let reply = "{\"id\":null,\"ok\":false,\"error\":\"too big\",\"errorDetail\":{\"code\":\"PAYLOAD_TOO_LARGE\",\"message\":\"too big\",\"retryable\":false}}\n";
         server.write_all(reply.as_bytes()).unwrap();
         drop(server);
-        let reply_out = exchange(client, &request_line())
+        let reply_out = exchange(client, &sample_request())
             .map_err(|e| e.message)
             .unwrap();
         assert_eq!(reply_out.body, reply.trim_end());
@@ -278,10 +336,60 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn request_the_daemon_never_reads_is_dropped_as_not_executed() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let started = std::time::Instant::now();
+        let err = exchange(client, &format!("{}\n", "x".repeat(1024 * 1024))).unwrap_err();
+        assert_error(&err, "DAEMON_BUSY", true, true);
+        assert!(started.elapsed() < Duration::from_secs(4));
+        let mut partial = Vec::new();
+        server.read_to_end(&mut partial).unwrap();
+        assert!(!partial.contains(&b'\n'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn call_waits_as_long_to_send_as_to_receive() {
+        let (stream, mut server) = UnixStream::pair().unwrap();
+        let client = stream.try_clone().unwrap();
+        server.write_all(b"{\"ok\":true}\n").unwrap();
+        let conn = ClientConn {
+            stream,
+            token: None,
+        };
+        assert!(call(conn, "do", "{}", 300).unwrap().ok);
+        assert_eq!(
+            client.write_timeout().unwrap(),
+            Some(Duration::from_secs(300))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_of_another_user_is_refused() {
+        if uid() != 0 {
+            let err = connect_endpoint(Path::new("/")).err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(
+                err.to_string(),
+                "Failed to connect to /: it belongs to another user (uid 0)"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn write_failure_without_reply_is_connection_failed() {
         let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
         drop(server);
-        let err = exchange(client, &request_line()).unwrap_err();
+        let err = exchange(client, &sample_request()).unwrap_err();
         assert_error(&err, "DAEMON_CONNECTION_FAILED", false, false);
     }
 }

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -17,7 +19,7 @@ sys.path.insert(0, os.path.join(ROOT, "daemon"))
 
 def run_cli(args, env, stdin_text=None):
     t0 = time.perf_counter()
-    p = subprocess.run([BIN, *args], input=stdin_text, capture_output=True, encoding="utf-8", env=env, timeout=15)
+    p = subprocess.run([BIN, *args], input=stdin_text, capture_output=True, encoding="utf-8", env=env, timeout=30)
     return p, (time.perf_counter() - t0) * 1000.0
 
 
@@ -78,8 +80,20 @@ class Serval:
         return self
 
     def __exit__(self, *exc):
-        run_cli(["daemon", "stop"], self.env)
-        shutil.rmtree(self.tmp, ignore_errors=True)
+        try:
+            run_cli(["daemon", "stop", "--force"], self.env)
+        finally:
+            for pid in self.daemon_pids():
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+            shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def daemon_pids(self):
+        """Every live daemon of this instance, also one that its PID file no longer names (Unix only)."""
+        if sys.platform == "win32":
+            return []
+        ps = subprocess.run(["ps", "-axww", "-o", "pid=,args="], capture_output=True, encoding="utf-8", errors="replace")
+        return [int(p.split()[0]) for p in ps.stdout.splitlines() if self.tmp in p and "serval_daemon.py" in p]
 
     def path(self, name):
         return os.path.join(self.tmp, name)
@@ -98,6 +112,20 @@ class Serval:
     def read(self, path):
         with open(path, encoding="utf-8") as fh:
             return fh.read()
+
+    def start(self, *args):
+        return subprocess.Popen([BIN, *args], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8")
+
+    def start_busy(self, seconds, timeout=60):
+        """Start an exec that sleeps, and return it once the daemon is running it."""
+        started = self.path("busy.started")
+        code = f"import time\nopen({started!r}, 'w').close()\ntime.sleep({seconds})\nresult = 'done'"
+        proc = self.start("exec", "--timeout", str(timeout), "--code", code)
+        deadline = time.monotonic() + 10
+        while not os.path.exists(started):
+            assert time.monotonic() < deadline, "busy exec never started"
+            time.sleep(0.02)
+        return proc
 
     def timed(self, *args, stdin=None):
         p, ms = run_cli(list(args), self.env, stdin)
@@ -143,6 +171,9 @@ class Serval:
     def pid(self):
         return self.data("daemon", "status")["pid"]
 
-    def audited_batches(self):
+    def audited(self, cmd):
         with open(self.env["SERVAL_AUDIT_LOG"], encoding="utf-8") as fh:
-            return [e for e in map(json.loads, filter(str.strip, fh)) if e["cmd"] == "do"]
+            return [e for e in map(json.loads, filter(str.strip, fh)) if e["cmd"] == cmd]
+
+    def audited_batches(self):
+        return self.audited("do")

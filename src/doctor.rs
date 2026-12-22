@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use crate::api_search;
+use crate::api_search::find_developer_file;
 use crate::audit::audit_log_path;
 use crate::config::{env_nonempty, win_resolve_dir};
 use crate::daemon::{find_daemon_script, find_python, rpc, socket_path};
@@ -188,15 +188,9 @@ pub fn run_doctor(no_probe: bool) -> Output {
     let t0 = Instant::now();
     let python = find_python();
     let python_exists = command_exists(&python);
-    let (daemon_path, daemon_exists) = match find_daemon_script() {
-        Ok(p) => (p.display().to_string(), true),
-        Err(e) => (e, false),
-    };
+    let daemon_script = find_daemon_script();
 
-    let api_stub = api_search::stub_sources(Some(api_search::Stub::Resolve))
-        .into_iter()
-        .next()
-        .map(|(_, p)| p);
+    let api_stub = find_developer_file("Scripting", "DaVinciResolveScript.pyi");
 
     let mut lib_candidates: Vec<PathBuf> = vec![
         PathBuf::from("/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Libraries/Fusion/fusionscript.so"),
@@ -214,11 +208,10 @@ pub fn run_doctor(no_probe: bool) -> Output {
     let prefs = read_scripting_prefs();
     let (pref_issues, warnings) = prefs.issues_and_warnings();
     let audit_path = audit_log_path();
-    let mock_dvr_active = env_nonempty("SERVAL_MOCK_DVR").is_some();
 
     let mut issues: Vec<String> = Vec::new();
-    if !daemon_exists {
-        issues.push("Cannot locate daemon/serval_daemon.py (set SERVAL_DAEMON).".into());
+    if let Err(e) = &daemon_script {
+        issues.push(e.clone());
     }
     if !python_exists {
         issues.push(format!(
@@ -228,17 +221,16 @@ pub fn run_doctor(no_probe: bool) -> Output {
     if api_stub.is_none() {
         issues.push("DaVinciResolveScript.pyi not found (`serval api` needs Resolve Developer stubs or SERVAL_API_DIR).".into());
     }
-    if !resolve_running && !mock_dvr_active {
-        issues.push("DaVinci Resolve process does not appear to be running.".into());
-    }
     issues.extend(pref_issues);
 
+    let mut probe_ok = false;
     let probe_json = if no_probe {
         Obj::default().raw("skipped", true).build()
     } else {
         let tp = Instant::now();
         match rpc("status", "{}", 10) {
             Ok(Reply { body, ok }) => {
+                probe_ok = ok;
                 let ms = tp.elapsed().as_secs_f64() * 1000.0;
                 if !ok {
                     issues.push(
@@ -257,6 +249,10 @@ pub fn run_doctor(no_probe: bool) -> Output {
             }
         }
     };
+
+    if !resolve_running && !probe_ok {
+        issues.push("DaVinci Resolve process does not appear to be running.".into());
+    }
 
     let sock = socket_path();
     let sock_exists = sock.exists();
@@ -285,8 +281,8 @@ pub fn run_doctor(no_probe: bool) -> Output {
         .raw(
             "daemonScript",
             Obj::default()
-                .str("path", &daemon_path)
-                .raw("exists", daemon_exists)
+                .opt_str("path", daemon_script.clone().ok().map(display))
+                .raw("exists", daemon_script.is_ok())
                 .build(),
         )
         .raw(
