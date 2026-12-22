@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from serval_harness import BIN, ROOT, Serval
@@ -37,6 +38,37 @@ def test_skill_sync_and_tc_math():
     assert core.tc_to_frames("01:00:00:00", 29.97) == 108000
     assert core.tc_to_frames("01:59:59:23", 24) == 172799
     assert [core.tc_to_frames_or_none(tc, 24) for tc in ("01:00:00:24", "01:00:60:00", "01:60:00:00")] == [None] * 3
+
+
+def test_drop_frame_timelines_count_dropped_frames():
+    import resolve_core as core
+
+    def offset(settings, project_settings=None):
+        tl = SimpleNamespace(GetStartFrame=lambda: 107892, GetStartTimecode=lambda: "01:00:00:00", GetSettings=lambda: settings)
+        proj = SimpleNamespace(GetSettings=lambda: project_settings or {}, GetSetting=(project_settings or {}).get)
+        tl.GetSetting = settings.get
+        return core.timeline_tc_to_offset(tl, "01:01:00:02", 29.97, proj)
+
+    assert offset({"timelineDropFrameTimecode": "1"}) == 1800
+    assert offset({"timelineDropFrameTimecode": "0"}) == 1802
+    assert offset({}, {"timelineDropFrameTimecode": "1"}) == 1800
+
+
+def test_resolve_bridge_finds_ordered_dict_in_main():
+    main = "import collections, sys\nmain = vars(sys.modules['__main__'])\n"
+    with Serval(SERVAL_AUDIT_LOG="off") as s:
+        assert s.exec(main + "result = main.get('OrderedDict') is collections.OrderedDict") is True
+        s.exec(main + """
+cls = type(timeline.GetItemListInTrack('video', 3)[0].GetFusionCompByIndex(1))
+real = cls.CopySettings
+def copy_settings(self, what=None):
+    main['OrderedDict']
+    return real(self, what)
+cls.CopySettings = copy_settings
+del main['OrderedDict']
+""")
+        tool = s.data("fusion", "--target", "V3:0")["items"][0]["comps"][0]["tools"][0]
+        assert tool["inputs"], tool
 
 
 def test_daemon_stdlib_only():
