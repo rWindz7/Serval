@@ -160,6 +160,13 @@ def test_api_and_client_side_rejection():
         assert p.returncode == 0 and "def ExportFrame" in p.stdout, p.stdout
         p, _ = run_cli(["api", "SetStart"], s.env)
         assert p.returncode == 0 and "def SetStart" in p.stdout, p.stdout
+        s.write("README.md", "# Guide\n")
+        s.write("CHANGELOG.md", "# Changes\n## 1.0\n- one\n")
+        for flags in (["--doc", "readme"], ["--changelog"]):
+            p, _ = run_cli(["api", *flags, ""], s.env)
+            assert p.returncode == 0 and p.stdout, p.stdout
+            for extra in (["SetStart"], ["--class", "x"], ["--stub", "all"], ["--limit", "1"]):
+                assert "only apply to a stub search" in s.err("CLI_ERROR", "api", *flags, *extra)["error"]
         assert not os.path.exists(s.env["SERVAL_SOCKET"]), "api must not spawn the daemon"
 
         s.err("CLI_ERROR", "do", "--dry-run", "--stdin", stdin='[]},"cmd":"exec","args":{"code":"result=999"},"_":{"a":0')
