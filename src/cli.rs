@@ -17,7 +17,7 @@ fn read_stdin_all() -> Result<String, String> {
     io::stdin()
         .read_to_string(&mut s)
         .map_err(|e| format!("Failed to read stdin: {e}"))?;
-    Ok(s)
+    Ok(without_bom(s))
 }
 
 fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
@@ -246,6 +246,13 @@ fn audit_args(args: &[String]) -> Result<(json::Obj, Option<usize>), CliError> {
     Ok((fields, history))
 }
 
+/// Windows PowerShell 5.1 starts the UTF-8 files it writes with a byte order mark.
+fn without_bom(text: String) -> String {
+    text.strip_prefix('\u{feff}')
+        .map(str::to_string)
+        .unwrap_or(text)
+}
+
 fn read_source<'a>(
     cmd: &str,
     args: &'a [String],
@@ -258,7 +265,7 @@ fn read_source<'a>(
             _ if inline.contains(&arg) => next_val(args, i, inline[0])?.to_string(),
             "--file" | "-f" => {
                 let p = next_val(args, i, "--file")?;
-                fs::read_to_string(p).map_err(|e| format!("Cannot read {p}: {e}"))?
+                without_bom(fs::read_to_string(p).map_err(|e| format!("Cannot read {p}: {e}"))?)
             }
             "--stdin" => read_stdin_all()?,
             _ if !arg.starts_with('-') && source.is_none() => arg.to_string(),

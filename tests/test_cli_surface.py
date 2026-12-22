@@ -3,11 +3,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import textwrap
 
-from serval_harness import ROOT, run_cli, raw_socket_send, Serval
+from serval_harness import BIN, ROOT, run_cli, raw_socket_send, Serval
 
 
 def test_exec_stderr_and_sys_exit_isolation():
@@ -201,6 +202,48 @@ def test_version_matches_manifests():
     for flag in ("--version", "-V"):
         p, _ = run_cli([flag], dict(os.environ))
         assert p.returncode == 0 and p.stdout == f"serval {cargo_version}\n", (p.returncode, p.stdout)
+
+
+def test_help_goes_to_stdout_only_when_asked_for():
+    with Serval() as s:
+        for args in (["--help"], ["-h"], ["help"], ["--pretty", "--help"]):
+            p, _ = run_cli(args, s.env)
+            assert p.returncode == 0 and "USAGE:" in p.stdout and not p.stderr, (args, p)
+        for args in ([], ["--pretty"]):
+            p, _ = run_cli(args, s.env)
+            assert p.returncode == 2 and "USAGE:" in p.stderr and not p.stdout, (args, p)
+
+
+def test_output_that_cannot_be_written():
+    with Serval() as s:
+        s.write("serval.log", "x" * 200_000)
+        for args, code in ((["--help"], 0), (["--version"], 0), (["daemon", "log"], 0), (["bogus"], 1)):
+            unread, closed = os.pipe()
+            os.close(unread)
+            p = subprocess.run([BIN, *args], stdout=closed, stderr=subprocess.PIPE, env=s.env)
+            os.close(closed)
+            assert p.returncode == code and not p.stderr, (args, p)
+        if os.path.exists("/dev/full"):
+            with open("/dev/full", "w") as full:
+                p = subprocess.run([BIN, "--version"], stdout=full, stderr=subprocess.PIPE, env=s.env)
+            assert p.returncode == 1 and b"Cannot write output" in p.stderr, p
+
+
+def test_non_utf8_argument_is_a_json_error():
+    if sys.platform == "win32":
+        return
+    with Serval() as s:
+        p = subprocess.run([BIN, "frame", "--out", b"\xff.jpg"], capture_output=True, env=s.env)
+        res = json.loads(p.stdout)
+        assert p.returncode == 1 and res["errorDetail"]["code"] == "CLI_ERROR" and "UTF-8" in res["error"], res
+
+
+def test_source_with_byte_order_mark():
+    with Serval() as s:
+        ops = "\ufeff" + json.dumps([{"op": "save_project"}])
+        assert s.data("do", "--dry-run", "--file", s.write("ops.json", ops))["failed"] == 0
+        assert s.data("do", "--dry-run", "--stdin", stdin=ops)["failed"] == 0
+        assert s.data("exec", "--file", s.write("script.py", "\ufeffresult = 7"))["result"] == 7
 
 
 def test_doctor_auto_actions_without_mode_and_launch_timeout():
