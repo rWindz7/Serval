@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import collections
 import contextlib
+from contextvars import ContextVar
 import math
 import os
 import sys
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
 from timed_call import call_with_timeout
 
@@ -49,6 +50,14 @@ class StaleHandleError(ServalError):
             fix="Verify DaVinci Resolve is running and re-run `serval inspect`.",
             retryable=True,
         )
+
+
+class DependsOnEarlierOp(ServalError):
+    """What a previewed op needs exists only after an earlier op of the batch has run."""
+
+    def __init__(self, message: str, *, code: str, **preview: Any) -> None:
+        super().__init__(message, code=code)
+        self.preview = preview
 
 
 def resolve_answers(handle: Any) -> bool:
@@ -241,7 +250,45 @@ def get_project(resolve: Any) -> Any:
     return proj
 
 
+UNKNOWN_TIMELINE: Any = object()
+
+
+class PreviewState(NamedTuple):
+    """What the ops previewed so far in a dry run would have changed."""
+
+    current: Any = None
+    created: Tuple[Any, ...] = ()
+    other_project: bool = False
+    playhead_moved: bool = False
+
+
+_PREVIEW_STATE: ContextVar[PreviewState] = ContextVar("serval_preview_state", default=PreviewState())
+
+
+@contextlib.contextmanager
+def preview_state(state: PreviewState) -> Iterator[None]:
+    token = _PREVIEW_STATE.set(state)
+    try:
+        yield
+    finally:
+        _PREVIEW_STATE.reset(token)
+
+
+def _pending_timeline(name: Any) -> DependsOnEarlierOp:
+    name = None if name is UNKNOWN_TIMELINE else name
+    return DependsOnEarlierOp(
+        f"Timeline {name!r} depends on an earlier operation",
+        code="TIMELINE_NOT_FOUND",
+        timeline=name,
+        timelineDependsOnEarlierOp=True,
+    )
+
+
 def get_timeline(resolve: Any, name: Optional[str] = None, *, proj: Any = None) -> Any:
+    preview = _PREVIEW_STATE.get()
+    name = name or preview.current
+    if preview.other_project or name is UNKNOWN_TIMELINE:
+        raise _pending_timeline(name)
     proj = get_project(resolve) if proj is None else proj
     if name:
         count = int(proj.GetTimelineCount() or 0)
@@ -249,6 +296,8 @@ def get_timeline(resolve: Any, name: Optional[str] = None, *, proj: Any = None) 
             tl = proj.GetTimelineByIndex(i)
             if tl is not None and safe(tl.GetName) == name:
                 return tl
+        if name in preview.created or UNKNOWN_TIMELINE in preview.created:
+            raise _pending_timeline(name)
         raise ServalError(f"Timeline not found: {name!r}", code="TIMELINE_NOT_FOUND")
     tl = proj.GetCurrentTimeline()
     if tl is None:
@@ -478,6 +527,12 @@ def _pick_index(items: List[Any], index: Any, out_of_range: str) -> List[Any]:
 
 def resolve_target_items(tl: Any, target: Any) -> List[Any]:
     if target is None or target == "playhead":
+        if _PREVIEW_STATE.get().playhead_moved:
+            raise DependsOnEarlierOp(
+                "The playhead position depends on an earlier operation",
+                code="TARGET_NOT_FOUND",
+                targetDependsOnEarlierOp=True,
+            )
         cur = live(tl.GetCurrentVideoItem, "Timeline.GetCurrentVideoItem")
         if cur is None:
             raise ServalError("No video item at playhead", code="TARGET_NOT_FOUND")

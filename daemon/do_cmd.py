@@ -6,18 +6,20 @@ import time
 from typing import Any, Dict, List, Optional
 
 from resolve_core import (
+    UNKNOWN_TIMELINE,
+    PreviewState,
     ServalError,
     StaleHandleError,
     get_project,
     get_timeline,
     live,
     obj_key,
+    preview_state,
     require_object,
     safe,
     stopped_answering,
 )
 from audit_log import append_audit_log
-from jobs import UNKNOWN_TIMELINE
 from lut_files import lut_dir_context
 from ops import run_op
 
@@ -119,34 +121,26 @@ def is_dry_run(args: Dict[str, Any]) -> bool:
     return bool(args.get("dry_run", False))
 
 
-def _next_preview_timeline(current: Any, spec: Dict[str, Any]) -> Any:
-    if spec.get("dryRun", spec.get("dry_run", False)):
-        return current
-    op = spec.get("op")
-    if op in ("set_timeline", "create_timeline", "duplicate_timeline"):
-        name = spec.get("name")
-        return name if isinstance(name, str) and name.strip() else UNKNOWN_TIMELINE
-    if op == "import_timeline":
-        opts = spec.get("options")
-        name = spec.get("timelineName")
-        if name is None and isinstance(opts, dict):
-            name = opts.get("timelineName")
-        return name if isinstance(name, str) and name.strip() else UNKNOWN_TIMELINE
+def _next_preview_state(state: PreviewState, spec: Dict[str, Any]) -> PreviewState:
+    op = spec["op"]
+    if op == "load_project":
+        return state._replace(other_project=True)
+    if op == "set_timecode":
+        return state._replace(playhead_moved=True)
+    created = _created_timeline(spec)
+    if created is not None:
+        return state._replace(current=created, created=state.created + (created,))
+    if op == "set_timeline":
+        return state._replace(current=spec["name"])
     if op in ("detect_scene_cuts", "create_subtitles"):
-        name = spec.get("timeline")
-        return name if isinstance(name, str) and name.strip() else current
-    if op in ("exec", "load_project"):
-        return UNKNOWN_TIMELINE
-    return current
+        return state._replace(current=spec.get("timeline") or state.current)
+    return state
 
 
 _COMP_CHANGING_OPS = frozenset({
     "add_fusion_comp", "import_fusion_comp", "rename_fusion_comp", "delete_fusion_comp", "create_fusion_clip", "exec", "load_project",
+    "insert_fusion_composition", "insert_fusion_generator", "insert_fusion_title",
 })
-
-
-def _changes_comps(spec: Dict[str, Any]) -> bool:
-    return not spec.get("dryRun", spec.get("dry_run", False)) and spec.get("op") in _COMP_CHANGING_OPS
 
 
 def cmd_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -206,20 +200,19 @@ def _run_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
                 _add_abort_details(exc, [])
             raise
 
-    preview_tl: Any = None
+    state = PreviewState()
     comps_unsettled = False
     for idx, spec in enumerate(ops):
         t0 = time.perf_counter()
         op = spec.get("op") if isinstance(spec, dict) else None
         try:
             obj_spec = require_object(spec, f"Operation #{idx}")
-            context = {"preview_timeline": preview_tl, "comps_unsettled": comps_unsettled} if dry_run else {}
-            res = run_op(resolve, obj_spec, dry_run=dry_run, **context)
+            with preview_state(state):
+                res = run_op(resolve, obj_spec, dry_run=dry_run, comps_unsettled=comps_unsettled)
             step_ok = not (isinstance(res, dict) and res.get("ok") is False)
-            if step_ok and dry_run:
-                next_tl = _next_preview_timeline(preview_tl, obj_spec)
-                comps_unsettled = comps_unsettled or next_tl is not preview_tl or _changes_comps(obj_spec)
-                preview_tl = next_tl
+            if step_ok and dry_run and not obj_spec.get("dryRun", obj_spec.get("dry_run", False)):
+                state = _next_preview_state(state, obj_spec)
+                comps_unsettled = comps_unsettled or op in _COMP_CHANGING_OPS
             outcome: Dict[str, Any] = {"result": res}
         except Exception as exc:
             step_ok = False
