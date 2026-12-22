@@ -124,10 +124,10 @@ def op_import_media(resolve: Any, spec: Dict[str, Any]) -> Any:
         index = MediaPoolIndex(mp)
         imported = {obj_key(x) for x in items}
         for path in short:
-            clip = index.by_path.get(path) or index.by_path.get(os.path.realpath(path))
-            if clip is None:
+            clips = index.by_path.get(path) or index.by_path.get(os.path.realpath(path))
+            if not clips:
                 failed.append({"path": path, "error": "not imported"})
-            elif obj_key(clip) not in imported:
+            elif imported.isdisjoint(map(obj_key, clips)):
                 already.append(path)
     return {
         "ok": not failed,

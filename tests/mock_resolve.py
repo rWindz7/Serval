@@ -795,7 +795,7 @@ class MockMediaPool:
     def ImportMedia(self, items):
         self.last_import_media = list(items)
         imported = []
-        for idx, entry in enumerate(items):
+        for entry in items:
             if isinstance(entry, dict):
                 # Real Resolve 21.2.1 returns [] for dict entries without StartIndex/EndIndex!
                 if "StartIndex" not in entry or "EndIndex" not in entry:
@@ -803,7 +803,7 @@ class MockMediaPool:
                 fp = entry["FilePath"]
             else:
                 fp = str(entry)
-            mpi = MockMediaPoolItem(f"mpi-imp-{idx}", os.path.basename(fp), fp)
+            mpi = MockMediaPoolItem(f"mpi-imp-{len(self._current_folder._clips)}", os.path.basename(fp), fp)
             self._current_folder._clips.append(mpi)
             imported.append(mpi)
         return imported
