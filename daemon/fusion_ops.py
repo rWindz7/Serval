@@ -251,7 +251,7 @@ def _apply_inputs(comp: Any, tool: Any, tool_name: Any, inputs: Dict[str, Any], 
 
 def op_add_fusion_comp(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     def add(item: Any) -> Dict[str, Any]:
-        if item.AddFusionComp() is None:
+        if resolve_method(item, "AddFusionComp")() is None:
             raise ItemFailed("add_failed")
         names = _comp_names(item)
         return {"comp": names[-1] if names else None, "compCount": len(names)}
@@ -270,7 +270,7 @@ def op_import_fusion_comp(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
 
     def imp(item: Any) -> Dict[str, Any]:
         before = _comp_names(item)
-        if item.ImportFusionComp(path) is None:
+        if resolve_method(item, "ImportFusionComp")(path) is None:
             raise ItemFailed("import_failed", path=path)
         after = _comp_names(item)
         return {"comps": after, "added": len(after) > len(before)}
@@ -295,7 +295,7 @@ def op_export_fusion_comp(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
 
     def export(item: Any) -> Dict[str, Any]:
         idx, name, _comp = _comp_ref(item, spec.get("comp"))
-        if not item.ExportFusionComp(path, idx):
+        if not resolve_method(item, "ExportFusionComp")(path, idx):
             raise ItemFailed("export_failed", path=path)
         return {"comp": name, "path": path}
 
@@ -320,7 +320,7 @@ def op_create_fusion_clip(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     tl = get_timeline(resolve, spec.get("timeline"))
     items = resolve_target_items(tl, spec.get("target"))
     expected = max(int(it.GetEnd()) for it in items) - min(int(it.GetStart()) for it in items)
-    clip = tl.CreateFusionClip(items)
+    clip = resolve_method(tl, "CreateFusionClip")(items)
     out: Dict[str, Any] = {"ok": clip is not None, "count": len(items), "id": safe(clip.GetUniqueId) if clip else None}
     got = safe(clip.GetDuration) if clip else None
     if got is not None and int(got) != expected:

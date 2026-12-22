@@ -56,8 +56,7 @@ def items_op(
 def op_delete_clips(resolve: Any, spec: Dict[str, Any]) -> Any:
     tl = get_timeline(resolve, spec.get("timeline"))
     items = resolve_target_items(tl, spec.get("target"))
-    ripple = bool(spec.get("ripple", False))
-    return {"ok": bool(tl.DeleteClips(items, ripple)), "count": len(items)}
+    return {"ok": bool(resolve_method(tl, "DeleteClips")(items, bool(spec.get("ripple", False)))), "count": len(items)}
 
 
 def op_trim(resolve: Any, spec: Dict[str, Any]) -> Any:
@@ -71,6 +70,7 @@ def op_trim(resolve: Any, spec: Dict[str, Any]) -> Any:
     left_off = float(spec["leftOffset"]) if spec.get("leftOffset") is not None else None
     right_off = float(spec["rightOffset"]) if spec.get("rightOffset") is not None else None
     results = []
+    failed: List[Dict[str, Any]] = []
     for it in items:
         r: Dict[str, Any] = {"id": safe(it.GetUniqueId)}
         cur_s = safe(it.GetStart)
@@ -85,29 +85,23 @@ def op_trim(resolve: Any, spec: Dict[str, Any]) -> Any:
         else:
             new_e = None
 
-        if new_s is not None and new_e is not None and new_s >= new_e:
-            raise ServalError(
-                f"trim target start ({new_s}) must be less than end ({new_e})",
-                code="INVALID_PARAMS",
-            )
-
+        edits = [("start", "SetStart", new_s), ("end", "SetEnd", new_e), ("left", "SetLeftOffset", left_off), ("right", "SetRightOffset", right_off)]
         # Expand-first ordering so moving [100, 200] -> [250, 350] does not fail SetStart >= cur_end.
-        expand_first = new_e is not None and cur_e is not None and new_e > float(cur_e)
-        if expand_first:
-            r["end"] = bool(it.SetEnd(new_e, subframe, linked))
-        if new_s is not None:
-            r["start"] = bool(it.SetStart(new_s, subframe, linked))
-        if new_e is not None and not expand_first:
-            r["end"] = bool(it.SetEnd(new_e, subframe, linked))
-
-        if left_off is not None:
-            r["left"] = bool(it.SetLeftOffset(left_off, subframe, linked))
-        if right_off is not None:
-            r["right"] = bool(it.SetRightOffset(right_off, subframe, linked))
+        if new_e is not None and cur_e is not None and new_e > float(cur_e):
+            edits[0], edits[1] = edits[1], edits[0]
+        refused = []
+        for key, method, val in edits:
+            if val is None:
+                continue
+            r[key] = bool(resolve_method(it, method)(val, subframe, linked))
+            if not r[key]:
+                refused.append(method)
+        if refused:
+            failed.append({"id": r["id"], "name": safe(it.GetName), "error": f"{', '.join(refused)} returned False"})
         r["startAfter"] = safe(it.GetStart)
         r["endAfter"] = safe(it.GetEnd)
         results.append(r)
-    return {"results": results}
+    return {"ok": not failed, "results": results, "failedCount": len(failed), "failed": failed[:50]}
 
 
 def _move_position(spec: Dict[str, Any]) -> Dict[str, Any]:
@@ -126,9 +120,9 @@ def op_move(resolve: Any, spec: Dict[str, Any]) -> Any:
     linked = bool(spec.get("linked", True))
     subframe = bool(spec.get("subframe", False))
     if len(items) == 1:
-        ok = bool(items[0].SetPosition(pos, linked, subframe))
+        ok = bool(resolve_method(items[0], "SetPosition")(pos, linked, subframe))
     else:
-        ok = bool(tl.MoveItems(items, pos, linked, subframe))
+        ok = bool(resolve_method(tl, "MoveItems")(items, pos, linked, subframe))
     return {"ok": ok, "count": len(items)}
 
 
@@ -145,7 +139,7 @@ def op_move_items(resolve: Any, spec: Dict[str, Any]) -> Any:
             pos["startFrame"] = min(starts)
     move_linked_items = bool(spec.get("moveLinkedItems", spec.get("linked", False)))
     subframe = bool(spec.get("subframePrecision", spec.get("subframe", False)))
-    ok = bool(tl.MoveItems(items, pos, move_linked_items, subframe))
+    ok = bool(resolve_method(tl, "MoveItems")(items, pos, move_linked_items, subframe))
     return {"ok": ok, "count": len(items), "position": pos, "moveLinkedItems": move_linked_items}
 
 
@@ -163,7 +157,7 @@ def op_add_transition(resolve: Any, spec: Dict[str, Any]) -> Any:
     created = []
     rejected = []
     for it in items:
-        tr = it.AddTransition(opts)
+        tr = resolve_method(it, "AddTransition")(opts)
         if tr is None:
             rejected.append(safe(it.GetUniqueId))
         else:
@@ -185,11 +179,8 @@ def op_add_transition(resolve: Any, spec: Dict[str, Any]) -> Any:
 def op_add_effect(resolve: Any, spec: Dict[str, Any]) -> Any:
     tl = get_timeline(resolve, spec.get("timeline"))
     items = resolve_target_items(tl, spec.get("target"))
-    added = 0
-    for it in items:
-        if it.AddEffect(spec["category"], spec["id"]) is not None:
-            added += 1
-    return {"added": added, "count": len(items)}
+    res = apply_to_items(items, lambda it: resolve_method(it, "AddEffect")(spec["category"], spec["id"]) is not None)
+    return {**res, "added": res["applied"]}
 
 
 def op_set_clip_color(resolve: Any, spec: Dict[str, Any]) -> Any:
@@ -209,7 +200,7 @@ def op_set_clip_color(resolve: Any, spec: Dict[str, Any]) -> Any:
             if safe(it.GetType) == "generator":
                 skipped_generators += 1
                 continue
-            if bool(it.SetClipColor(str(color))):
+            if resolve_method(it, "SetClipColor")(str(color)):
                 updated += 1
             else:
                 failed_rows.append({"id": str(cid), "error": "SetClipColor returned False"})
@@ -231,7 +222,7 @@ def op_set_clip_color(resolve: Any, spec: Dict[str, Any]) -> Any:
     color = spec["color"]
     non_gen = [it for it in items if safe(it.GetType) != "generator"]
     skipped_gen = len(items) - len(non_gen)
-    res = apply_to_items(non_gen, lambda it: it.SetClipColor(color))
+    res = apply_to_items(non_gen, lambda it: resolve_method(it, "SetClipColor")(color))
     if skipped_gen:
         res["skippedGenerators"] = skipped_gen
         res["note"] = _GENERATOR_COLOR_NOTE
@@ -255,8 +246,8 @@ def op_add_marker(resolve: Any, spec: Dict[str, Any]) -> Any:
     tl = get_timeline(resolve, spec.get("timeline"))
     args = marker_args(spec)
     if spec.get("target") is not None:
-        return apply_to_items(resolve_target_items(tl, spec["target"]), lambda it: it.AddMarker(*args))
-    return {"ok": bool(tl.AddMarker(*args))}
+        return apply_to_items(resolve_target_items(tl, spec["target"]), lambda it: resolve_method(it, "AddMarker")(*args))
+    return {"ok": bool(resolve_method(tl, "AddMarker")(*args))}
 
 
 def op_delete_marker(resolve: Any, spec: Dict[str, Any]) -> Any:
@@ -264,16 +255,16 @@ def op_delete_marker(resolve: Any, spec: Dict[str, Any]) -> Any:
     frame_id = spec["frame"]
     if spec.get("target") is not None:
         items = resolve_target_items(tl, spec["target"])
-        return apply_to_items(items, lambda it: it.DeleteMarkerAtFrame(frame_id))
-    return {"ok": bool(tl.DeleteMarkerAtFrame(frame_id))}
+        return apply_to_items(items, lambda it: resolve_method(it, "DeleteMarkerAtFrame")(frame_id))
+    return {"ok": bool(resolve_method(tl, "DeleteMarkerAtFrame")(frame_id))}
 
 
 def op_normalize_audio(resolve: Any, spec: Dict[str, Any]) -> Any:
     tl = get_timeline(resolve, spec.get("timeline"))
     items = resolve_target_items(tl, spec.get("target"))
     opts = spec.get("options")
-    ok = bool(tl.NormalizeAudioLevel(items, opts) if opts else tl.NormalizeAudioLevel(items))
-    return {"ok": ok, "count": len(items)}
+    ok = resolve_method(tl, "NormalizeAudioLevel")(items, *([opts] if opts else []))
+    return {"ok": bool(ok), "count": len(items)}
 
 
 def speed_args(spec: Dict[str, Any]) -> Tuple[Any, ...]:
@@ -300,9 +291,8 @@ def fades_args(spec: Dict[str, Any]) -> Tuple[Any, ...]:
 def op_apply_auto_color(resolve: Any, spec: Dict[str, Any]) -> Any:
     tl = get_timeline(resolve, spec.get("timeline"))
     items = resolve_target_items(tl, spec.get("target"))
-    auto_guard = bool(spec.get("pageGuard", True))
-    with page_guard(resolve, "color" if auto_guard else None) as switched:
-        out_ac = apply_to_items(items, lambda it: it.ApplyAutoColor())
+    with page_guard(resolve, "color" if bool(spec.get("pageGuard", True)) else None) as switched:
+        out_ac = apply_to_items(items, lambda it: resolve_method(it, "ApplyAutoColor")())
     if switched:
         out_ac["pageGuarded"] = "color"
     return out_ac

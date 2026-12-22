@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any, Callable, Dict, Tuple
 
 from item_ops import marker_args
-from resolve_core import ServalError, get_project, get_timeline, resolve_target_items, safe
+from resolve_core import ServalError, get_project, get_timeline, obj_key, resolve_method, resolve_target_items, safe
 from timeline_ops import TrackApply, apply_tracks
 
 CompoundFn = Callable[[Any, Dict[str, Any]], Dict[str, Any]]
@@ -52,7 +52,7 @@ def _run_opened(resolve: Any, cc: Any, run: Callable[[], Dict[str, Any]]) -> Dic
     proj = get_project(resolve)
     prev_tl = safe(proj.GetCurrentTimeline)
     prev_page = safe(resolve.GetCurrentPage)
-    if not safe(cc.OpenInTimeline):
+    if not safe(resolve_method(cc, "OpenInTimeline")):
         raise ServalError(
             "CompoundClip.OpenInTimeline returned False",
             code="COMPOUND_OPEN_FAILED",
@@ -62,9 +62,13 @@ def _run_opened(resolve: Any, cc: Any, run: Callable[[], Dict[str, Any]]) -> Dic
     try:
         result = run()
     finally:
-        tl_back = prev_tl is None or bool(safe(lambda: proj.SetCurrentTimeline(prev_tl)))
+        tl_back = (
+            prev_tl is None
+            or bool(safe(lambda: proj.SetCurrentTimeline(prev_tl)))
+            or obj_key(safe(proj.GetCurrentTimeline)) == obj_key(prev_tl)
+        )
         page_back = not prev_page or safe(resolve.GetCurrentPage) == prev_page or bool(safe(lambda: resolve.OpenPage(prev_page)))
-    return {**result, "restored": tl_back and page_back}
+    return {**result, "ok": result["ok"] and tl_back, "restored": tl_back and page_back}
 
 
 def compound_op(fn: CompoundFn, *, opens: bool) -> Callable[[Any, Dict[str, Any]], Dict[str, Any]]:
@@ -94,11 +98,11 @@ def tracks(apply: TrackApply) -> CompoundFn:
 
 
 def rename(cc: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-    return {"ok": bool(cc.SetName(str(spec["name"]))), "name": safe(cc.GetName)}
+    return {"ok": bool(resolve_method(cc, "SetName")(str(spec["name"]))), "name": safe(cc.GetName)}
 
 
 def add_marker(cc: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
-    return {"ok": bool(cc.AddMarker(*marker_args(spec)))}
+    return {"ok": bool(resolve_method(cc, "AddMarker")(*marker_args(spec)))}
 
 
 def check_delete_marker(op: str, spec: Dict[str, Any]) -> None:
@@ -109,9 +113,9 @@ def check_delete_marker(op: str, spec: Dict[str, Any]) -> None:
 
 def delete_marker(cc: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     key, method = next((k, m) for k, m in _MARKER_DELETERS if spec.get(k) is not None)
-    return {"ok": bool(getattr(cc, method)(spec[key]))}
+    return {"ok": bool(resolve_method(cc, method)(spec[key]))}
 
 
 def delete_clips(cc: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     items = resolve_target_items(cc, spec["target"])
-    return {"ok": bool(cc.DeleteClips(items, bool(spec.get("ripple", False)))), "count": len(items)}
+    return {"ok": bool(resolve_method(cc, "DeleteClips")(items, bool(spec.get("ripple", False)))), "count": len(items)}

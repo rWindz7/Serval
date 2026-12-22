@@ -59,7 +59,7 @@ def op_detect_scene_cuts(resolve: Any, spec: Dict[str, Any]) -> Any:
     proj = get_project(resolve)
     tl = get_timeline(resolve, spec.get("timeline"), proj=proj)
     started = bool(resolve_method(tl, "DetectSceneCuts")())
-    return {"started": started, "status": job_status(proj, "sceneCuts")}
+    return {"ok": started, "started": started, "status": job_status(proj, "sceneCuts")}
 
 
 def op_create_subtitles(resolve: Any, spec: Dict[str, Any]) -> Any:
@@ -68,7 +68,7 @@ def op_create_subtitles(resolve: Any, spec: Dict[str, Any]) -> Any:
     opts = spec.get("options")
     fn = resolve_method(tl, "CreateSubtitlesFromAudio")
     started = bool(fn(opts) if opts else fn())
-    return {"started": started, "status": job_status(proj, "subtitles")}
+    return {"ok": started, "started": started, "status": job_status(proj, "subtitles")}
 
 
 def check_media_target(op: str, spec: Dict[str, Any]) -> None:

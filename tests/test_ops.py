@@ -2,7 +2,145 @@ from __future__ import annotations
 
 from serval_harness import Serval
 
+_RESET = "vars(resolve).clear()\nresolve.__init__()"
 _V1 = "timeline.GetItemListInTrack('video', 1)[0]"
+_FULL_CDL = {"Slope": "1.1 1 1", "Offset": "0 0 0", "Power": "1 1 1", "Saturation": 0.9}
+_TRACK = {"trackType": "video", "trackIndex": 2}
+
+
+def _steps(s, specs):
+    res = s.do(specs, "--continue-on-error")
+    assert res["ok"], res
+    return res["data"]["results"]
+
+
+def _on_fresh_mock(s, patch, spec):
+    return _steps(s, [{"op": "exec", "code": _RESET}, {"op": "exec", "code": patch}, spec])[2]
+
+
+def test_refused_resolve_calls_fail_the_step():
+    with Serval() as s:
+        new_media = s.write("new.mov", b"media")
+        two_clips = {"op": "append_clips", "clips": ["A001_RAW.MOV", "A002_REV.mov"]}
+        for patch, spec, key, value in (
+            ("resolve.OpenPage = lambda p: False", {"op": "open_page", "page": "color"}, "changed", False),
+            ("pm.SaveProject = lambda: False", {"op": "save_project"}, "saved", False),
+            ("mp.ImportMedia = lambda items: []", {"op": "import_media", "paths": [new_media]}, "imported", 0),
+            ("mp.AppendToTimeline = lambda infos: []", two_clips, "appended", 0),
+            ("mp.AppendToTimeline = lambda infos: [timeline.GetCurrentVideoItem()]", two_clips, "appended", 1),
+            ("mp.SetCurrentFolder = lambda folder: False", {"op": "create_bin", "name": "Day1"}, "folder", "Day1"),
+            ("project.AddRenderJob = lambda: ''", {"op": "add_render_job"}, "jobId", ""),
+            ("project.StartRendering = lambda *a: False", {"op": "start_render"}, "started", False),
+            ("timeline.DetectSceneCuts = lambda: False", {"op": "detect_scene_cuts"}, "started", False),
+            ("timeline.CreateSubtitlesFromAudio = lambda *a: False", {"op": "create_subtitles"}, "started", False),
+            (f"{_V1}.AddEffect = lambda *a: None", {"op": "add_effect", "target": {"ids": ["v1-0", "v1-1"]}, "category": "ofx", "id": "Blur"}, "added", 1),
+            (f"{_V1}.SetEnd = lambda *a: False", {"op": "trim", "target": {"ids": ["v1-0", "v1-1"]}, "duration": 24}, "failedCount", 1),
+        ):
+            step = _on_fresh_mock(s, patch, spec)
+            assert step["ok"] is False and step["result"][key] == value, (patch, step)
+
+        rows = {op: _on_fresh_mock(s, f"{_V1}.{method} = lambda *a: None", spec)["result"]["failed"] for op, method, spec in (
+            ("add_effect", "AddEffect", {"op": "add_effect", "target": "V1:0", "category": "ofx", "id": "Blur"}),
+            ("trim", "SetEnd", {"op": "trim", "target": "V1:0", "start": 86410, "duration": 24}),
+        )}
+        assert rows["add_effect"] == [{"id": "v1-0", "name": "A001_PROXY.mov", "error": "Resolve call returned False"}], rows
+        assert rows["trim"] == [{"id": "v1-0", "name": "A001_PROXY.mov", "error": "SetEnd returned False"}], rows
+
+        stopped = s.do([{"op": "exec", "code": f"{_RESET}\nresolve.GetProjectManager().SaveProject = lambda: False"}, {"op": "save_project"}, {"op": "delete_clips", "target": "all"}])["data"]
+        assert stopped["failed"] == 1 and stopped["executed"] == 2, stopped
+
+
+def test_missing_resolve_methods_are_named():
+    with Serval() as s:
+        item, target = _V1, {"target": "V1:0"}
+        comp_file = s.write("in.comp", "{}")
+        for owner, method, spec in (
+            ("resolve", "OpenPage", {"op": "open_page", "page": "color"}),
+            ("pm", "SaveProject", {"op": "save_project"}),
+            ("pm", "LoadProject", {"op": "load_project", "name": "X"}),
+            ("project", "SetCurrentTimeline", {"op": "set_timeline", "name": "Secondary Cut"}),
+            ("project", "LoadRenderPreset", {"op": "load_render_preset", "name": "X"}),
+            ("project", "SetRenderSettings", {"op": "set_render_settings", "settings": {"MarkIn": 0}}),
+            ("project", "AddRenderJob", {"op": "add_render_job"}),
+            ("project", "StartRendering", {"op": "start_render"}),
+            ("project", "StopRendering", {"op": "stop_render"}),
+            ("mp", "CreateEmptyTimeline", {"op": "create_timeline", "name": "New"}),
+            ("mp", "ImportTimelineFromFile", {"op": "import_timeline", "path": comp_file}),
+            ("mp", "ImportMedia", {"op": "import_media", "paths": [comp_file]}),
+            ("mp", "AddSubFolder", {"op": "create_bin", "name": "Day1"}),
+            ("mp", "SetCurrentFolder", {"op": "create_bin", "name": "Day1"}),
+            ("mp", "AppendToTimeline", {"op": "append_clips", "clips": ["A001_RAW.MOV"]}),
+            ("timeline", "DuplicateTimeline", {"op": "duplicate_timeline", "name": "Copy"}),
+            ("timeline", "SetCurrentTimecode", {"op": "set_timecode", "tc": "01:00:03:00"}),
+            ("timeline", "AddTrack", {"op": "add_track"}),
+            ("timeline", "DeleteTrack", {"op": "delete_track", **_TRACK}),
+            ("timeline", "SetTrackName", {"op": "set_track_name", **_TRACK, "name": "X"}),
+            ("timeline", "SetTrackEnable", {"op": "set_track_enabled", **_TRACK, "enabled": True}),
+            ("timeline", "SetTrackLock", {"op": "set_track_locked", **_TRACK, "locked": True}),
+            ("timeline", "DeleteClips", {"op": "delete_clips", **target}),
+            ("timeline", "DeleteGaps", {"op": "delete_gaps"}),
+            ("timeline", "MoveItems", {"op": "move_items", **target, "trackIndex": 2}),
+            ("timeline", "AddMarker", {"op": "add_marker", "frame": 5}),
+            ("timeline", "DeleteMarkerAtFrame", {"op": "delete_marker", "frame": 48}),
+            ("timeline", "NormalizeAudioLevel", {"op": "normalize_audio", **target}),
+            ("timeline", "CreateFusionClip", {"op": "create_fusion_clip", **target}),
+            (item, "SetStart", {"op": "trim", **target, "start": 86410}),
+            (item, "SetEnd", {"op": "trim", **target, "duration": 24}),
+            (item, "SetLeftOffset", {"op": "trim", **target, "leftOffset": 5}),
+            (item, "SetRightOffset", {"op": "trim", **target, "rightOffset": 5}),
+            (item, "SetPosition", {"op": "move", **target, "startFrame": 90000}),
+            (item, "AddTransition", {"op": "add_transition", **target}),
+            (item, "AddEffect", {"op": "add_effect", **target, "category": "ofx", "id": "Blur"}),
+            (item, "SetClipColor", {"op": "set_clip_color", **target, "color": "Teal"}),
+            (item, "SetClipColor", {"op": "set_clip_color", "mapping": {"v1-0": "Teal"}}),
+            (item, "AddMarker", {"op": "add_marker", **target, "frame": 5}),
+            (item, "DeleteMarkerAtFrame", {"op": "delete_marker", **target, "frame": 5}),
+            (item, "ApplyAutoColor", {"op": "apply_auto_color", **target}),
+            (item, "SetCDL", {"op": "set_cdl", **target, "cdl": _FULL_CDL}),
+            (item, "AddFusionComp", {"op": "add_fusion_comp", **target}),
+            (item, "ImportFusionComp", {"op": "import_fusion_comp", **target, "path": comp_file}),
+            ("project._mpis['compound'].compound", "OpenInTimeline", {"op": "compound_delete_clips", "compound": "V2:1", **target}),
+            ("project._mpis['compound'].compound", "DeleteClips", {"op": "compound_delete_clips", "compound": "V2:1", **target}),
+            ("project._mpis['compound'].compound", "SetName", {"op": "compound_rename", "compound": "V2:1", "name": "X"}),
+            ("project._mpis['compound'].compound", "AddMarker", {"op": "compound_add_marker", "compound": "V2:1", "frame": 5}),
+            ("project._mpis['compound'].compound", "DeleteMarkersByColor", {"op": "compound_delete_marker", "compound": "V2:1", "color": "Red"}),
+        ):
+            step = _on_fresh_mock(s, f"{owner}.{method} = None", spec)
+            detail = step.get("errorDetail") or {}
+            assert detail.get("code") == "UNSUPPORTED_API" and detail["details"]["method"] == method, (method, step)
+
+
+def test_import_media_payloads_and_media_already_in_the_pool():
+    with Serval() as s:
+        plain, seq = s.write("a.mov", b"x"), s.path("seq.%04d.exr")
+        sequence = {"FilePath": seq, "StartIndex": 1, "EndIndex": 9}
+        s.exec("calls = mp.import_calls = []\nreal = mp.ImportMedia\ndef record(items, calls=calls, real=real):\n    calls.append(items)\n    return real(items)\nmp.ImportMedia = record")
+        res = s.op({"op": "import_media", "paths": [plain, {"FilePath": plain}, sequence]})
+        assert res["imported"] == 3 and s.exec("result = mp.import_calls") == [[plain, plain], [sequence]], res
+
+        s.exec("real = mp.ImportMedia\nmp.ImportMedia = lambda items, real=real: real([i for i in items if str(i).endswith('/new.mov')])")
+        again = s.op({"op": "import_media", "paths": [{"FilePath": plain}]})
+        assert again == {"ok": True, "imported": 0, "names": [], "alreadyInPool": [plain], "failedCount": 0, "failed": []}, again
+        missing = s.path("missing.mov")
+        mixed = s.op({"op": "import_media", "paths": [plain, s.path("new.mov"), missing]}, expect_ok=False)
+        assert mixed["names"] == ["new.mov"] and mixed["alreadyInPool"] == [plain], mixed
+        assert mixed["failed"] == [{"path": missing, "error": "not imported"}], mixed
+        for bad in ([5], [{}], [{"FilePath": 5}], [""]):
+            for flags in (["--dry-run"], []):
+                s.fails({"op": "import_media", "paths": bad}, "INVALID_PARAMS", *flags)
+
+
+def test_compound_op_that_cannot_restore_the_timeline_stops_the_batch():
+    batch = [{"op": "compound_delete_clips", "compound": "V2:1", "target": "V1:0"}, {"op": "delete_clips", "target": "V1:0"}]
+    with Serval() as s:
+        s.exec("project.SetCurrentTimeline = lambda tl: False")
+        res = s.do(batch)["data"]
+        assert res["executed"] == 1 and res["results"][0]["result"]["ok"] is False and res["results"][0]["result"]["restored"] is False, res
+
+    with Serval() as s:
+        s.exec("cc = project._mpis['compound'].compound\ncc.OpenInTimeline = cc._is_open = lambda: True\nproject.SetCurrentTimeline = lambda tl: False")
+        res = s.op(batch[0])
+        assert res["ok"] is True and res["restored"] is True, res
 
 
 def test_edit_ops_reach_resolve_with_the_right_arguments():

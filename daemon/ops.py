@@ -19,7 +19,7 @@ import wf_media
 import wf_render
 import wf_replace
 from exec_sandbox import cmd_exec
-from resolve_core import ServalError, abs_path, get_project, get_timeline, page_guard, require, require_list, resolve_target_items, safe
+from resolve_core import ServalError, abs_path, get_timeline, page_guard, require, require_list, resolve_target_items, safe
 
 
 _TEXT = "non-empty string"
@@ -107,10 +107,17 @@ def _check_numeric(spec: Dict[str, Any], numeric: Dict[str, Callable[[Any], Any]
             )
 
 
+def _is_text_or_texts(val: Any) -> bool:
+    texts = [val] if isinstance(val, str) else val
+    return isinstance(texts, list) and bool(texts) and all(isinstance(t, str) and t.strip() for t in texts)
+
+
 def _check_import_media(op: str, spec: Dict[str, Any]) -> None:
     paths = spec.get("paths")
-    if not (paths.strip() if isinstance(paths, str) else isinstance(paths, list) and paths):
-        raise ServalError("import_media requires non-empty 'paths'", code="INVALID_PARAMS")
+    if isinstance(paths, list):
+        paths = [p.get("FilePath") if isinstance(p, dict) else p for p in paths]
+    if not _is_text_or_texts(paths):
+        raise ServalError(f"{op} requires non-empty 'paths': file paths or {{FilePath, StartIndex, EndIndex}} objects", code="INVALID_PARAMS")
 
 
 def _check_trim(op: str, spec: Dict[str, Any]) -> None:
@@ -125,6 +132,11 @@ def _check_trim(op: str, spec: Dict[str, Any]) -> None:
             "trim requires at least one of 'start', 'end', 'duration', 'leftOffset', or 'rightOffset'",
             code="INVALID_PARAMS",
         )
+    start, end, duration = (float(v) if (v := spec.get(k)) is not None else None for k in ("start", "end", "duration"))
+    if duration is not None and duration <= 0:
+        raise ServalError(f"trim 'duration' must be greater than 0, got {duration}", code="INVALID_PARAMS")
+    if start is not None and end is not None and start >= end:
+        raise ServalError(f"trim 'start' ({start}) must be less than 'end' ({end})", code="INVALID_PARAMS")
 
 
 def _check_move(op: str, spec: Dict[str, Any]) -> None:
@@ -257,9 +269,9 @@ def _standard(
     def run(resolve: Any, spec: Dict[str, Any], *, dry_run: bool, **context: Any) -> Any:
         op = spec["op"]
         _check_required(op, spec, required)
+        _check_numeric(spec, numeric or {})
         if check:
             check(op, spec)
-        _check_numeric(spec, numeric or {})
         if dry_run:
             return preview(resolve, spec, **context)
         return fn(resolve, spec)
@@ -300,14 +312,14 @@ OPS: Dict[str, Op] = {
     "set_color_space_batch": Op(wf_media.op_set_color_space_batch),
     "rename_bin": Op(wf_media.op_rename_bin, aliases=(("folderPath", "path"),)),
     "decompose_compound": Op(wf_media.op_decompose_compound),
-    "open_page": _standard(lambda r, s: {"changed": bool(r.OpenPage(str(s["page"])))}, required=(("page", _TEXT),)),
+    "open_page": _standard(timeline_ops.op_open_page, required=(("page", _TEXT),)),
     "save_project": _standard(timeline_ops.op_save_project),
     "load_project": _standard(timeline_ops.op_load_project, required=_NAME),
     "set_timeline": _standard(timeline_ops.op_set_timeline, required=_NAME),
     "create_timeline": _standard(timeline_ops.op_create_timeline, required=_NAME),
     "duplicate_timeline": _standard(timeline_ops.op_duplicate_timeline, required=_NAME),
     "set_timecode": _standard(
-        timeline_ops.tl_ok(lambda tl, s: tl.SetCurrentTimecode(s["tc"])),
+        timeline_ops.tl_ok("SetCurrentTimecode", lambda s: (s["tc"],)),
         aliases=(("timecode", "tc"),),
         required=(("tc", _TEXT),),
     ),
@@ -317,7 +329,7 @@ OPS: Dict[str, Op] = {
     "append_clips": _standard(timeline_ops.op_append_clips, check=lambda op, spec: require_list(spec, "clips", op)),
     "add_track": _standard(timeline_ops.op_add_track),
     "delete_track": _standard(
-        timeline_ops.tl_ok(lambda tl, s: tl.DeleteTrack(s["trackType"], s["trackIndex"])),
+        timeline_ops.tl_ok("DeleteTrack", lambda s: (s["trackType"], s["trackIndex"])),
         required=_TRACK_ID,
     ),
     "set_track_name": _standard(
@@ -356,7 +368,7 @@ OPS: Dict[str, Op] = {
     "compound_delete_marker": _compound(compound_ops.delete_marker, aliases=_FRAME_ALIASES, check=compound_ops.check_delete_marker),
     "compound_delete_clips": _compound(compound_ops.delete_clips, opens=True, required=(("target", (str, dict)),)),
     "delete_clips": _standard(item_ops.op_delete_clips),
-    "delete_gaps": _standard(timeline_ops.tl_ok(lambda tl, _s: tl.DeleteGaps())),
+    "delete_gaps": _standard(timeline_ops.tl_ok("DeleteGaps")),
     "trim": _standard(
         item_ops.op_trim,
         aliases=(("startFrame", "start"), ("endFrame", "end")),
@@ -480,9 +492,9 @@ OPS: Dict[str, Op] = {
         required=(("source", str),),
         preview=lambda r, s: {"dryRun": True, **timeline_ops.op_validate_dctl(r, s)},
     ),
-    "load_render_preset": _standard(timeline_ops.proj_ok(lambda p, s: p.LoadRenderPreset(s["name"])), required=_NAME),
-    "set_render_settings": _standard(timeline_ops.proj_ok(lambda p, s: p.SetRenderSettings(dict(s["settings"]))), required=(("settings", dict),)),
-    "add_render_job": _standard(lambda r, _s: {"jobId": get_project(r).AddRenderJob()}),
+    "load_render_preset": _standard(timeline_ops.proj_ok("LoadRenderPreset", lambda s: (s["name"],)), required=_NAME),
+    "set_render_settings": _standard(timeline_ops.proj_ok("SetRenderSettings", lambda s: (s["settings"],)), required=(("settings", dict),)),
+    "add_render_job": _standard(timeline_ops.op_add_render_job),
     "start_render": _standard(timeline_ops.op_start_render),
     "stop_render": _standard(timeline_ops.op_stop_render),
     "export_frame": _standard(read_cmds.cmd_frame, required=(("out", _TEXT),), numeric={"offset": int, "max_dim": int, "quality": int}),
