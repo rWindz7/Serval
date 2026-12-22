@@ -57,6 +57,20 @@ struct Heading<'a> {
     line: usize,
 }
 
+fn numbered_level(title: &str) -> usize {
+    let number = title
+        .split_once([')', '.'])
+        .map_or("", |(number, _)| number);
+    let all = |test: fn(char) -> bool| !number.is_empty() && number.chars().all(test);
+    if all(|c| matches!(c, 'I' | 'V' | 'X')) {
+        1
+    } else if all(|c| c.is_ascii_digit()) {
+        2
+    } else {
+        3
+    }
+}
+
 fn headings<'a>(lines: &[&'a str], format: Format) -> Vec<Heading<'a>> {
     match format {
         Format::Markdown => {
@@ -93,7 +107,7 @@ fn headings<'a>(lines: &[&'a str], format: Format) -> Vec<Heading<'a>> {
                     && !title.is_empty()
                     && !title.chars().all(|c| c == '-' || c == '='))
                 .then_some(Heading {
-                    level: 1,
+                    level: numbered_level(title),
                     title,
                     line: i,
                 })
@@ -281,6 +295,32 @@ Second body.
         );
         let first = render_doc(TXT, Format::Underlined, Some("first")).unwrap();
         assert_eq!(first, "A) First part:\n--------------\nFirst body.");
+    }
+
+    #[test]
+    fn underlined_text_headings_nest_by_numbering() {
+        let txt = "\
+II) Types:
+----------
+Encryption:
+-----------
+IV) ACES DCTL:
+==============
+Intro.
+1. Adding a File:
+-----------------
+Adding body.
+2. Using (a) File
+-----------------
+i) Not a part:
+--------------
+";
+        assert_eq!(
+            render_doc(txt, Format::Underlined, None).unwrap(),
+            "II) Types:\n    Encryption:\nIV) ACES DCTL:\n  1. Adding a File:\n  2. Using (a) File\n    i) Not a part:"
+        );
+        let aces = render_doc(txt, Format::Underlined, Some("IV) ACES DCTL:")).unwrap();
+        assert!(aces.contains("Adding body."), "{aces}");
     }
 
     #[test]
