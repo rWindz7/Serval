@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import contextlib
 import itertools
-import threading
 import time
 from typing import Any, Dict, List, Optional
 
@@ -11,6 +10,7 @@ from resolve_core import (
     StaleHandleError,
     get_project,
     get_timeline,
+    live,
     obj_key,
     require_object,
     safe,
@@ -24,19 +24,31 @@ from ops import run_op
 
 _ABORT_CODES = ("TIMEOUT", "CONNECTION_LOST")
 _SNAPSHOT_COUNTER = itertools.count(1)
-_SNAPSHOT_LOCK = threading.Lock()
 
 
 def _next_snapshot_name(base_name: Optional[str]) -> str:
     safe_base = base_name if (isinstance(base_name, str) and base_name.strip()) else "timeline"
-    with _SNAPSHOT_LOCK:
-        seq = next(_SNAPSHOT_COUNTER)
-    return f"{safe_base}_serval_snap_{time.strftime('%Y%m%d_%H%M%S')}_{seq}"
+    return f"{safe_base}_serval_snap_{time.strftime('%Y%m%d_%H%M%S')}_{next(_SNAPSHOT_COUNTER)}"
+
+
+def _created_timeline(spec: Dict[str, Any]) -> Any:
+    op = spec.get("op")
+    name = spec.get("name")
+    if op == "import_timeline":
+        opts = spec.get("options")
+        name = spec.get("timelineName")
+        if name is None and isinstance(opts, dict):
+            name = opts.get("timelineName")
+    elif op == "exec":
+        name = None
+    elif op not in ("create_timeline", "duplicate_timeline"):
+        return None
+    return name if isinstance(name, str) and name.strip() else UNKNOWN_TIMELINE
 
 
 def _collect_snapshot_timelines(resolve: Any, ops_list: List[Any], proj: Any) -> List[Any]:
     explicit_names: List[str] = []
-    switch_names = set()
+    may_be_missing = set()
     uses_current = False
     for spec in ops_list:
         if not isinstance(spec, dict):
@@ -47,9 +59,10 @@ def _collect_snapshot_timelines(resolve: Any, ops_list: List[Any], proj: Any) ->
             if tl_name not in explicit_names:
                 explicit_names.append(tl_name)
             if is_switch:
-                switch_names.add(tl_name)
+                may_be_missing.add(tl_name)
         else:
             uses_current = True
+        may_be_missing.add(_created_timeline(spec))
 
     targets: List[Any] = []
     seen_keys = set()
@@ -62,7 +75,7 @@ def _collect_snapshot_timelines(resolve: Any, ops_list: List[Any], proj: Any) ->
         try:
             tl = get_timeline(resolve, name, proj=proj)
         except ServalError as exc:
-            if exc.code == "TIMELINE_NOT_FOUND" and name in switch_names:
+            if exc.code == "TIMELINE_NOT_FOUND" and may_be_missing & {name, UNKNOWN_TIMELINE}:
                 continue
             raise
         k = obj_key(tl)
@@ -75,19 +88,31 @@ def _collect_snapshot_timelines(resolve: Any, ops_list: List[Any], proj: Any) ->
 def _create_snapshots(resolve: Any, ops: List[Any], dry_run: bool, names: List[str]) -> None:
     proj = get_project(resolve)
     orig_cur = safe(proj.GetCurrentTimeline)
-    for tl in _collect_snapshot_timelines(resolve, ops, proj):
-        snap_name = _next_snapshot_name(safe(tl.GetName))
-        if not dry_run and tl.DuplicateTimeline(snap_name) is None:
-            raise ServalError(f"Failed to create pre-batch snapshot {snap_name!r}", code="SNAPSHOT_FAILED")
-        names.append(snap_name)
+    # Resolve's DuplicateTimeline automatically switches the active timeline
+    # to the newly created duplicate; restore `orig_cur` so the snapshot stays untouched.
+    try:
+        for tl in _collect_snapshot_timelines(resolve, ops, proj):
+            snap_name = _next_snapshot_name(safe(tl.GetName))
+            if not dry_run and live(lambda: tl.DuplicateTimeline(snap_name), "Timeline.DuplicateTimeline") is None:
+                raise ServalError(f"Failed to create pre-batch snapshot {snap_name!r}", code="SNAPSHOT_FAILED")
+            names.append(snap_name)
+    except ServalError:
+        if names and not dry_run:
+            safe(lambda: proj.SetCurrentTimeline(orig_cur))
+        raise
     if not dry_run and orig_cur is not None:
-        # Resolve's DuplicateTimeline automatically switches the active timeline
-        # to the newly created duplicate; restore `orig_cur` so the snapshot stays untouched.
-        if not proj.SetCurrentTimeline(orig_cur):
+        if not live(lambda: proj.SetCurrentTimeline(orig_cur), "Project.SetCurrentTimeline"):
             raise ServalError(
                 f"Created snapshot {names!r} but failed to restore active timeline {safe(orig_cur.GetName) or 'timeline'!r}",
                 code="TIMELINE_SWITCH_FAILED",
             )
+
+
+def _current_names(resolve: Any) -> Dict[str, Any]:
+    pm = safe(resolve.GetProjectManager)
+    proj = safe(pm.GetCurrentProject) if pm else None
+    tl = safe(proj.GetCurrentTimeline) if proj else None
+    return {"project": safe(proj.GetName) if proj else None, "timeline": safe(tl.GetName) if tl else None}
 
 
 def is_dry_run(args: Dict[str, Any]) -> bool:
@@ -143,17 +168,15 @@ def _run_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     results: List[Dict[str, Any]] = []
     failed = 0
 
+    names_at_start = {} if dry_run else _current_names(resolve)
+
     def _audit_batch(attempted: List[Any], aborted: Optional[str]) -> Optional[str]:
         if dry_run:
             return None
-        pm = safe(resolve.GetProjectManager)
-        proj = safe(pm.GetCurrentProject) if pm else None
-        tl_now = safe(proj.GetCurrentTimeline) if proj else None
         entry: Dict[str, Any] = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "cmd": "do",
-            "project": safe(proj.GetName) if proj else None,
-            "timeline": safe(tl_now.GetName) if tl_now else None,
+            **(names_at_start if aborted else _current_names(resolve)),
             "snapshot": snapshot_names[0] if snapshot_names else None,
             "ops": attempted,
             "total": len(ops),
@@ -161,17 +184,26 @@ def _run_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
             "failed": failed,
             "ms": round((time.perf_counter() - t_batch0) * 1000, 2),
         }
+        if snapshot_names:
+            entry["snapshots"] = snapshot_names
         if aborted:
             entry["aborted"] = aborted
         return append_audit_log(entry)
+
+    def _add_abort_details(exc: ServalError, attempted: List[Any], **details: Any) -> None:
+        if snapshot_names and not dry_run:
+            details["snapshots"] = snapshot_names
+        audit_error = _audit_batch(attempted, exc.code)
+        if audit_error:
+            details["auditError"] = audit_error
+        exc.details = {**(exc.details or {}), **details}
 
     if args.get("snapshot"):
         try:
             _create_snapshots(resolve, ops, dry_run, snapshot_names)
         except ServalError as exc:
-            audit_error = _audit_batch([], exc.code) if snapshot_names else None
-            if audit_error:
-                exc.details = {**(exc.details or {}), "auditError": audit_error}
+            if snapshot_names:
+                _add_abort_details(exc, [])
             raise
 
     preview_tl: Any = None
@@ -195,10 +227,7 @@ def _run_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
             if error.code not in _ABORT_CODES and stopped_answering(resolve):
                 error = StaleHandleError(f"DaVinci Resolve stopped answering during op #{idx}: {error}")
             if error.code in _ABORT_CODES:
-                error.details = {**(error.details or {}), "failedOpIndex": idx, "partialResults": results}
-                audit_error = _audit_batch([r["op"] for r in results] + [op], error.code)
-                if audit_error:
-                    error.details["auditError"] = audit_error
+                _add_abort_details(error, [r["op"] for r in results] + [op], failedOpIndex=idx, partialResults=results)
                 raise error
             outcome = {"error": str(exc), "errorDetail": error.to_dict()}
         ms = round((time.perf_counter() - t0) * 1000, 2)

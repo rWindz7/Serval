@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from unittest.mock import patch
 
 from serval_harness import BIN, ROOT, Serval
@@ -287,6 +288,12 @@ def test_exec_timeout_works_while_resolve_hangs():
         assert last["timedOut"] is True and (last["project"], last["timeline"]) == ("Conform_Test_Project", "Main Cut"), last
         assert s.exec("result = timeline.GetName()") == "Main Cut"
 
+        t0 = time.perf_counter()
+        s.do_err("TIMEOUT", [{"op": "exec", "code": hang, "timeout": 1}])
+        assert time.perf_counter() - t0 < 4, "the batch audit entry must not wait for Resolve"
+        last = s.audited("do")[-1]
+        assert (last["aborted"], last["project"], last["timeline"]) == ("TIMEOUT", "Conform_Test_Project", "Main Cut"), last
+
 
 def test_exec_timeout_range():
     with Serval(SERVAL_AUDIT_LOG="off") as s:
@@ -374,6 +381,39 @@ def test_snapshot_and_audit_integrity():
         last = s.audited_batches()[-1]
         assert last["aborted"] == "TIMELINE_SWITCH_FAILED" and last["executed"] == 0, last
         assert last["snapshot"].startswith("Main Cut_serval_snap_"), last
+
+
+def test_aborted_batches_name_their_snapshots():
+    both = [{"op": "set_timeline", "name": "Main Cut"}, {"op": "set_timeline", "name": "Secondary Cut"}]
+    second_fails = "cls = type(timeline)\nreal = cls.DuplicateTimeline\ncalls = []\ndef dup(self, name):\n    calls.append(name)\n    return real(self, name) if len(calls) == 1 else %s\ncls.DuplicateTimeline = dup"
+    for outcome, code in (("None", "SNAPSHOT_FAILED"), ("1 / 0", "CONNECTION_LOST")):
+        with Serval() as s:
+            s.exec(second_fails % outcome)
+            names = s.do_err(code, both, "--snapshot")["errorDetail"]["details"]["snapshots"]
+            assert len(names) == 1 and names[0].startswith("Main Cut_serval_snap_"), names
+            assert s.exec("result = timeline.GetName()") == "Main Cut"
+            assert s.audited("do")[-1]["snapshots"] == names
+
+    with Serval() as s:
+        batch = [*both, {"op": "exec", "code": "import time\ntime.sleep(3)", "timeout": 0.5}]
+        names = s.do_err("TIMEOUT", batch, "--snapshot")["errorDetail"]["details"]["snapshots"]
+        assert [n.split("_serval_snap_")[0] for n in names] == ["Main Cut", "Secondary Cut"], names
+        last = s.audited("do")[-1]
+        assert last["snapshots"] == names and last["snapshot"] == names[0], last
+
+
+def test_snapshot_accepts_timelines_the_batch_creates():
+    marker = {"op": "add_marker", "timeline": "Copy A", "frame": 5}
+    for create in (
+        {"op": "duplicate_timeline", "name": "Copy A"},
+        {"op": "create_timeline", "name": "Copy A"},
+        {"op": "exec", "code": "timeline.DuplicateTimeline('Copy A')"},
+    ):
+        with Serval(SERVAL_AUDIT_LOG="off") as s:
+            res = s.do([create, marker], "--snapshot")
+            assert res["ok"] and res["data"]["failed"] == 0, (create, res)
+            assert res["data"]["snapshot"].startswith("Main Cut_serval_snap_"), res
+            s.do_err("TIMELINE_NOT_FOUND", [{"op": "duplicate_timeline", "name": "Copy B"}, {**marker, "timeline": "Copy C"}], "--snapshot")
 
 
 def test_audit_log_path_applies_to_each_call():
