@@ -7,6 +7,11 @@ from resolve_core import ServalError, get_timeline, items_by_id, page_guard, res
 _GENERATOR_COLOR_NOTE = "DaVinci Resolve generators (e.g. Solid Color, Text) do not support SetClipColor and were skipped."
 
 
+def optional(spec: Dict[str, Any], key: str, default: Any) -> Any:
+    val = spec.get(key)
+    return default if val is None else val
+
+
 def apply_to_items(
     items: List[Any],
     fn: Callable[[Any], Any],
@@ -56,14 +61,14 @@ def items_op(
 def op_delete_clips(resolve: Any, spec: Dict[str, Any]) -> Any:
     tl = get_timeline(resolve, spec.get("timeline"))
     items = resolve_target_items(tl, spec.get("target"))
-    return {"ok": bool(resolve_method(tl, "DeleteClips")(items, bool(spec.get("ripple", False)))), "count": len(items)}
+    return {"ok": bool(resolve_method(tl, "DeleteClips")(items, optional(spec, "ripple", False))), "count": len(items)}
 
 
 def op_trim(resolve: Any, spec: Dict[str, Any]) -> Any:
     tl = get_timeline(resolve, spec.get("timeline"))
     items = resolve_target_items(tl, spec.get("target"))
-    linked = bool(spec.get("linked", True))
-    subframe = bool(spec.get("subframe", False))
+    linked = optional(spec, "linked", True)
+    subframe = optional(spec, "subframe", False)
     new_s = float(spec["start"]) if spec.get("start") is not None else None
     fixed_e = float(spec["end"]) if spec.get("end") is not None else None
     dur = float(spec["duration"]) if spec.get("duration") is not None else None
@@ -117,8 +122,8 @@ def op_move(resolve: Any, spec: Dict[str, Any]) -> Any:
     tl = get_timeline(resolve, spec.get("timeline"))
     items = resolve_target_items(tl, spec.get("target"))
     pos = _move_position(spec)
-    linked = bool(spec.get("linked", True))
-    subframe = bool(spec.get("subframe", False))
+    linked = optional(spec, "linked", True)
+    subframe = optional(spec, "subframe", False)
     if len(items) == 1:
         ok = bool(resolve_method(items[0], "SetPosition")(pos, linked, subframe))
     else:
@@ -137,8 +142,8 @@ def op_move_items(resolve: Any, spec: Dict[str, Any]) -> Any:
         starts = [float(s) for it in items if (s := safe(it.GetStart)) is not None]
         if starts:
             pos["startFrame"] = min(starts)
-    move_linked_items = bool(spec.get("moveLinkedItems", spec.get("linked", False)))
-    subframe = bool(spec.get("subframePrecision", spec.get("subframe", False)))
+    move_linked_items = optional(spec, "moveLinkedItems", optional(spec, "linked", False))
+    subframe = optional(spec, "subframePrecision", optional(spec, "subframe", False))
     ok = bool(resolve_method(tl, "MoveItems")(items, pos, move_linked_items, subframe))
     return {"ok": ok, "count": len(items), "position": pos, "moveLinkedItems": move_linked_items}
 
@@ -147,10 +152,10 @@ def op_add_transition(resolve: Any, spec: Dict[str, Any]) -> Any:
     tl = get_timeline(resolve, spec.get("timeline"))
     items = resolve_target_items(tl, spec.get("target"))
     opts: Dict[str, Any] = {
-        "type": str(spec.get("type", "Cross Dissolve")),
-        "category": str(spec.get("category", "simple")),
-        "position": str(spec.get("position", "end")),
-        "alignment": str(spec.get("alignment", "center")),
+        "type": str(optional(spec, "type", "Cross Dissolve")),
+        "category": str(optional(spec, "category", "simple")),
+        "position": str(optional(spec, "position", "end")),
+        "alignment": str(optional(spec, "alignment", "center")),
     }
     if spec.get("duration") is not None:
         opts["duration"] = int(spec["duration"])
@@ -232,10 +237,10 @@ def op_set_clip_color(resolve: Any, spec: Dict[str, Any]) -> Any:
 def marker_args(spec: Dict[str, Any]) -> Tuple[Any, ...]:
     args: Tuple[Any, ...] = (
         spec["frame"],
-        str(spec.get("color", "Blue")),
-        str(spec.get("name", "")),
-        str(spec.get("note", "")),
-        int(spec.get("duration", 1)),
+        str(optional(spec, "color", "Blue")),
+        str(optional(spec, "name", "")),
+        str(optional(spec, "note", "")),
+        int(optional(spec, "duration", 1)),
     )
     if spec.get("customData") is not None:
         args += (spec["customData"],)
@@ -274,8 +279,8 @@ def speed_args(spec: Dict[str, Any]) -> Tuple[Any, ...]:
         ("stretchKeyframes", "StretchKeyframesToFit"),
         ("ripple", "RippleTimeline"),
     ):
-        if k in spec:
-            opts[api_k] = bool(spec[k])
+        if spec.get(k) is not None:
+            opts[api_k] = spec[k]
     return (opts,)
 
 
@@ -291,7 +296,7 @@ def fades_args(spec: Dict[str, Any]) -> Tuple[Any, ...]:
 def op_apply_auto_color(resolve: Any, spec: Dict[str, Any]) -> Any:
     tl = get_timeline(resolve, spec.get("timeline"))
     items = resolve_target_items(tl, spec.get("target"))
-    with page_guard(resolve, "color" if bool(spec.get("pageGuard", True)) else None) as switched:
+    with page_guard(resolve, "color" if optional(spec, "pageGuard", True) else None) as switched:
         out_ac = apply_to_items(items, lambda it: resolve_method(it, "ApplyAutoColor")())
     if switched:
         out_ac["pageGuarded"] = "color"

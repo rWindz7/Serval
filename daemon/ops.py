@@ -107,6 +107,12 @@ def _check_numeric(spec: Dict[str, Any], numeric: Dict[str, Callable[[Any], Any]
             )
 
 
+def _check_flags(spec: Dict[str, Any], flags: Tuple[str, ...]) -> None:
+    for key in flags:
+        if spec.get(key) is not None:
+            require(spec, key, bool, fix=f"Pass JSON true or false for {key!r}.")
+
+
 def _is_text_or_texts(val: Any) -> bool:
     texts = [val] if isinstance(val, str) else val
     return isinstance(texts, list) and bool(texts) and all(isinstance(t, str) and t.strip() for t in texts)
@@ -118,6 +124,14 @@ def _check_import_media(op: str, spec: Dict[str, Any]) -> None:
         paths = [p.get("FilePath") if isinstance(p, dict) else p for p in paths]
     if not _is_text_or_texts(paths):
         raise ServalError(f"{op} requires non-empty 'paths': file paths or {{FilePath, StartIndex, EndIndex}} objects", code="INVALID_PARAMS")
+
+
+def _check_optional_texts(key: str) -> Callable[[str, Dict[str, Any]], None]:
+    def check(op: str, spec: Dict[str, Any]) -> None:
+        if spec.get(key) is not None and not _is_text_or_texts(spec[key]):
+            raise ServalError(f"{op} {key!r} must be a non-empty string or list of strings", code="INVALID_PARAMS")
+
+    return check
 
 
 def _check_trim(op: str, spec: Dict[str, Any]) -> None:
@@ -262,6 +276,7 @@ def _standard(
     repair: Optional[Callable[[Dict[str, Any], List[str]], None]] = None,
     required: Tuple[Tuple[str, Any], ...] = (),
     numeric: Optional[Dict[str, Callable[[Any], Any]]] = None,
+    flags: Tuple[str, ...] = (),
     check: Optional[Callable[[str, Dict[str, Any]], None]] = None,
     preview: Callable[..., Any] = _target_preview,
     preview_context: Tuple[str, ...] = (),
@@ -269,6 +284,7 @@ def _standard(
     def run(resolve: Any, spec: Dict[str, Any], *, dry_run: bool, **context: Any) -> Any:
         op = spec["op"]
         _check_required(op, spec, required)
+        _check_flags(spec, flags)
         _check_numeric(spec, numeric or {})
         if check:
             check(op, spec)
@@ -323,9 +339,14 @@ OPS: Dict[str, Op] = {
         aliases=(("timecode", "tc"),),
         required=(("tc", _TEXT),),
     ),
-    "import_timeline": _standard(timeline_ops.op_import_timeline, required=_PATH),
+    "import_timeline": _standard(
+        timeline_ops.op_import_timeline,
+        required=_PATH,
+        flags=("importSourceClips", "interlaceProcessing", "setProjectSettings"),
+        check=_check_optional_texts("sourceClipsFolders"),
+    ),
     "import_media": _standard(timeline_ops.op_import_media, check=_check_import_media),
-    "create_bin": _standard(timeline_ops.op_create_bin, required=_NAME),
+    "create_bin": _standard(timeline_ops.op_create_bin, required=_NAME, flags=("select",)),
     "append_clips": _standard(timeline_ops.op_append_clips, check=lambda op, spec: require_list(spec, "clips", op)),
     "add_track": _standard(timeline_ops.op_add_track),
     "delete_track": _standard(
@@ -366,18 +387,28 @@ OPS: Dict[str, Op] = {
         numeric={"duration": int},
     ),
     "compound_delete_marker": _compound(compound_ops.delete_marker, aliases=_FRAME_ALIASES, check=compound_ops.check_delete_marker),
-    "compound_delete_clips": _compound(compound_ops.delete_clips, opens=True, required=(("target", (str, dict)),)),
-    "delete_clips": _standard(item_ops.op_delete_clips),
+    "compound_delete_clips": _compound(compound_ops.delete_clips, opens=True, required=(("target", (str, dict)),), flags=("ripple",)),
+    "delete_clips": _standard(item_ops.op_delete_clips, flags=("ripple",)),
     "delete_gaps": _standard(timeline_ops.tl_ok("DeleteGaps")),
     "trim": _standard(
         item_ops.op_trim,
         aliases=(("startFrame", "start"), ("endFrame", "end")),
+        flags=("linked", "subframe"),
         check=_check_trim,
         numeric={"start": float, "end": float, "duration": float, "leftOffset": float, "rightOffset": float},
     ),
-    "move": _standard(item_ops.op_move, check=_check_move, numeric=_MOVE_NUMERIC),
-    "move_items": _standard(item_ops.op_move_items, check=_check_move, numeric=_MOVE_NUMERIC),
-    "set_speed": _standard(item_ops.items_op("SetSpeed", item_ops.speed_args), required=(("percentage", (int, float)),)),
+    "move": _standard(item_ops.op_move, check=_check_move, numeric=_MOVE_NUMERIC, flags=("linked", "subframe")),
+    "move_items": _standard(
+        item_ops.op_move_items,
+        check=_check_move,
+        numeric=_MOVE_NUMERIC,
+        flags=("moveLinkedItems", "linked", "subframePrecision", "subframe"),
+    ),
+    "set_speed": _standard(
+        item_ops.items_op("SetSpeed", item_ops.speed_args),
+        required=(("percentage", (int, float)),),
+        flags=("pitchCorrection", "stretchKeyframes", "ripple"),
+    ),
     "set_fades": _standard(
         item_ops.items_op("SetFades", item_ops.fades_args),
         aliases=(("fade_in", "fadeIn"), ("fade_out", "fadeOut")),
@@ -428,17 +459,19 @@ OPS: Dict[str, Op] = {
     "clear_transcription": _standard(jobs.op_clear_transcription, check=jobs.check_media_target, preview=_preview_with(jobs.media_items)),
     "get_transcription": _standard(
         jobs.op_get_transcription,
-        check=jobs.check_get_transcription,
+        flags=("useNestedClipTranscription",),
+        check=jobs.check_media_target,
         preview=_preview_with(jobs.media_items),
     ),
     "quick_export": _standard(
         jobs.op_quick_export,
         required=(("preset", _TEXT),),
+        check=jobs.check_quick_export,
         preview=jobs.preview_quick_export,
         preview_context=_TIMELINE_CONTEXT,
     ),
     "set_lut": _standard(
-        item_ops.items_op("SetLUT", lambda spec: (int(spec.get("node", 1)), spec["path"]), node_graph=True),
+        item_ops.items_op("SetLUT", lambda spec: (int(item_ops.optional(spec, "node", 1)), spec["path"]), node_graph=True),
         aliases=_NODE_ALIASES + (("lutPath", "path"), ("lut", "path")),
         required=_PATH,
         numeric={"node": int},
@@ -459,14 +492,14 @@ OPS: Dict[str, Op] = {
     "apply_drx": _standard(
         item_ops.items_op(
             "ApplyGradeFromDRX",
-            lambda spec: (abs_path(spec["path"]), int(spec.get("gradeMode", 0))),
+            lambda spec: (abs_path(spec["path"]), int(item_ops.optional(spec, "gradeMode", 0))),
             node_graph=True,
         ),
         aliases=(("drxPath", "path"),),
         required=_PATH,
         numeric={"gradeMode": int},
     ),
-    "apply_auto_color": _standard(item_ops.op_apply_auto_color),
+    "apply_auto_color": _standard(item_ops.op_apply_auto_color, flags=("pageGuard",)),
     "set_node_enabled": _standard(
         item_ops.items_op("SetNodeEnabled", lambda spec: (spec["node"], spec["enabled"]), node_graph=True),
         aliases=_NODE_ALIASES,
@@ -495,7 +528,7 @@ OPS: Dict[str, Op] = {
     "load_render_preset": _standard(timeline_ops.proj_ok("LoadRenderPreset", lambda s: (s["name"],)), required=_NAME),
     "set_render_settings": _standard(timeline_ops.proj_ok("SetRenderSettings", lambda s: (s["settings"],)), required=(("settings", dict),)),
     "add_render_job": _standard(timeline_ops.op_add_render_job),
-    "start_render": _standard(timeline_ops.op_start_render),
+    "start_render": _standard(timeline_ops.op_start_render, check=_check_optional_texts("jobIds")),
     "stop_render": _standard(timeline_ops.op_stop_render),
     "export_frame": _standard(read_cmds.cmd_frame, required=(("out", _TEXT),), numeric={"offset": int, "max_dim": int, "quality": int}),
     "export_thumbnails": _standard(

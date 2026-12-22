@@ -143,6 +143,78 @@ def test_compound_op_that_cannot_restore_the_timeline_stops_the_batch():
         assert res["ok"] is True and res["restored"] is True, res
 
 
+def test_start_render_job_ids():
+    with Serval() as s:
+        for bad in ([], "", [""], [1], 5):
+            for flags in (["--dry-run"], []):
+                s.fails({"op": "start_render", "jobIds": bad}, "INVALID_PARAMS", *flags)
+        assert s.exec("result = project.start_render_calls") == 0
+        for given, sent in ((["job-1"], ["job-1"]), ("job-1", ["job-1"]), (None, None)):
+            s.op({"op": "start_render", "jobIds": given})
+            assert s.exec("result = project.started_job_ids") == sent, given
+
+
+def test_quick_export_rejects_timeline():
+    with Serval() as s:
+        for flags in (["--dry-run"], []):
+            err = s.fails({"op": "quick_export", "preset": "H.264", "timeline": "Secondary Cut"}, "INVALID_PARAMS", *flags)
+            assert "set_timeline" in err["errorDetail"]["fix"], err
+
+
+def test_flags_must_be_booleans_and_null_means_omitted():
+    with Serval() as s:
+        comp_file = s.write("in.otio", "{}")
+        for spec, flags in (
+            ({"op": "delete_clips", "target": "V1:0"}, ("ripple",)),
+            ({"op": "compound_delete_clips", "compound": "V2:1", "target": "V1:0"}, ("ripple",)),
+            ({"op": "trim", "target": "V1:0", "duration": 24}, ("linked", "subframe")),
+            ({"op": "move", "target": "V1:0", "startFrame": 90000}, ("linked", "subframe")),
+            ({"op": "move_items", "target": "V1:0", "trackIndex": 2}, ("moveLinkedItems", "linked", "subframePrecision", "subframe")),
+            ({"op": "set_speed", "target": "V1:0", "percentage": 50}, ("pitchCorrection", "stretchKeyframes", "ripple")),
+            ({"op": "apply_auto_color", "target": "V1:0"}, ("pageGuard",)),
+            ({"op": "create_bin", "name": "Day1"}, ("select",)),
+            ({"op": "import_timeline", "path": comp_file}, ("importSourceClips", "interlaceProcessing", "setProjectSettings")),
+            ({"op": "get_transcription", "target": "V1:0"}, ("useNestedClipTranscription",)),
+        ):
+            for flag in flags:
+                for bad in ("false", 0):
+                    for step in _steps(s, [{**spec, flag: bad, "dryRun": True}, {**spec, flag: bad}]):
+                        assert step.get("errorDetail", {}).get("code") == "INVALID_PARAMS", (spec, flag, bad, step)
+                assert _on_fresh_mock(s, "pass", {**spec, flag: None})["ok"], (spec, flag)
+
+        s.exec(_RESET)
+        s.op({"op": "set_speed", "target": "V1:0", "percentage": 50, "pitchCorrection": None, "ripple": False})
+        assert s.exec(f"result = {_V1}.GetSpeed()") == {"Percentage": 50, "RippleTimeline": False}
+        s.op({"op": "create_bin", "name": "Day1", "select": None})
+        assert s.exec("result = mp.GetCurrentFolder().GetName()") == "Day1"
+
+
+def test_explicit_nulls_use_defaults():
+    with Serval() as s:
+        nulls = {"color": None, "name": None, "note": None, "duration": None}
+        s.op({"op": "add_marker", "frame": 5, **nulls})
+        assert s.exec("result = timeline.GetMarkers()[5]") == {"color": "Blue", "name": "", "note": "", "duration": 1}
+        s.op({"op": "set_lut", "target": "V1:0", "path": "a.cube", "node": None})
+        s.op({"op": "apply_drx", "target": "V1:0", "path": s.path("a.drx"), "gradeMode": None})
+        assert s.exec(f"g = {_V1}.GetNodeGraph()\nresult = [g.GetLUT(1), g.drx[0][1]]") == ["a.cube", 0]
+        s.op({"op": "add_track", "trackType": None})
+        assert s.exec("result = timeline.GetTrackCount('video')") == 4
+        s.op({"op": "add_transition", "target": "V1:0", "type": None, "category": None, "position": None, "alignment": None})
+        assert s.exec(f"result = {_V1}._transitions[0][0]") == {"type": "Cross Dissolve", "category": "simple", "position": "end", "alignment": "center"}
+
+
+def test_create_bin_parent_and_import_timeline_folders():
+    with Serval() as s:
+        s.do([{"op": "create_bin", "name": "RAW"}, {"op": "create_bin", "name": "Day1", "under": "Master/RAW"}, {"op": "create_bin", "name": "Cam A", "under": "current"}])
+        assert s.exec("raw = mp.GetRootFolder().GetSubFolderList()\nresult = [len(raw), raw[0].GetSubFolderList()[0].GetSubFolderList()[0].GetName()]") == [1, "Cam A"]
+        s.fails({"op": "create_bin", "name": "X", "under": "Master/Nope"}, "FOLDER_NOT_FOUND")
+        for flags in (["--dry-run"], []):
+            for bad in (5, [5], {"a": 1}):
+                s.fails({"op": "import_timeline", "path": "a.otio", "sourceClipsFolders": bad}, "INVALID_PARAMS", *flags)
+        s.op({"op": "import_timeline", "path": s.path("a.otio"), "sourceClipsFolders": "Master/RAW"})
+        assert s.exec("result = [f.GetName() for f in mp.last_import[1]['sourceClipsFolders']]") == ["RAW"]
+
+
 def test_edit_ops_reach_resolve_with_the_right_arguments():
     with Serval() as s:
         s.op({"op": "delete_clips", "target": {"ids": ["v1-1", "v1-2"]}, "ripple": True})

@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from typing import Any, Callable, Dict, List, Tuple
 
+from item_ops import optional
 from media_pool import MediaPoolIndex, append_info
 from resolve_core import (
     ServalError,
@@ -83,10 +84,11 @@ def op_import_timeline(resolve: Any, spec: Dict[str, Any]) -> Any:
     for k in ("timelineName", "importSourceClips", "sourceClipsPath", "interlaceProcessing", "setProjectSettings"):
         if spec.get(k) is not None:
             opts[k] = spec[k]
-    if isinstance(spec.get("sourceClipsFolders"), list):
+    folders = spec.get("sourceClipsFolders")
+    if folders is not None:
         opts["sourceClipsFolders"] = [
             find_folder_by_path(mp, str(fp), create=False)
-            for fp in spec["sourceClipsFolders"]
+            for fp in ([folders] if isinstance(folders, str) else folders)
         ]
     tl = resolve_method(mp, "ImportTimelineFromFile")(file_path, *([opts] if opts else []))
     if tl is None:
@@ -136,14 +138,18 @@ def op_import_media(resolve: Any, spec: Dict[str, Any]) -> Any:
     }
 
 
+def bin_parent(mp: Any, spec: Dict[str, Any]) -> Any:
+    under = spec.get("under")
+    return mp.GetCurrentFolder() if under == "current" else find_folder_by_path(mp, str(under or ""), create=False)
+
+
 def op_create_bin(resolve: Any, spec: Dict[str, Any]) -> Any:
     mp = get_project(resolve).GetMediaPool()
     name = spec["name"]
-    parent = mp.GetCurrentFolder() if spec.get("under") == "current" else mp.GetRootFolder()
-    folder = resolve_method(mp, "AddSubFolder")(parent, name)
+    folder = resolve_method(mp, "AddSubFolder")(bin_parent(mp, spec), name)
     if folder is None:
         raise ServalError(f"AddSubFolder({name!r}) failed")
-    selected = not spec.get("select", True) or bool(resolve_method(mp, "SetCurrentFolder")(folder))
+    selected = not optional(spec, "select", True) or bool(resolve_method(mp, "SetCurrentFolder")(folder))
     return {"ok": selected, "folder": safe(folder.GetName)}
 
 
@@ -175,7 +181,7 @@ def op_append_clips(resolve: Any, spec: Dict[str, Any]) -> Any:
 
 def op_add_track(resolve: Any, spec: Dict[str, Any]) -> Any:
     tl = get_timeline(resolve, spec.get("timeline"))
-    tt = str(spec.get("trackType", "video"))
+    tt = str(optional(spec, "trackType", "video"))
     sub = spec.get("subType")
     return {"ok": bool(resolve_method(tl, "AddTrack")(tt, *([sub] if sub else [])))}
 
@@ -238,7 +244,7 @@ def op_start_render(resolve: Any, spec: Dict[str, Any]) -> Any:
     jids = spec.get("jobIds")
     if isinstance(jids, str):
         jids = [jids]
-    started = bool(resolve_method(proj, "StartRendering")(*([jids] if jids else [])))
+    started = bool(resolve_method(proj, "StartRendering")(*([] if jids is None else [jids])))
     return {"ok": started, "started": started}
 
 

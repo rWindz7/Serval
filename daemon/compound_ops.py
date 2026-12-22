@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, Tuple
 
-from item_ops import marker_args
+from item_ops import marker_args, optional
 from resolve_core import ServalError, get_project, get_timeline, obj_key, resolve_method, resolve_target_items, safe
 from timeline_ops import TrackApply, apply_tracks
 
@@ -118,4 +118,4 @@ def delete_marker(cc: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
 
 def delete_clips(cc: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     items = resolve_target_items(cc, spec["target"])
-    return {"ok": bool(resolve_method(cc, "DeleteClips")(items, bool(spec.get("ripple", False)))), "count": len(items)}
+    return {"ok": bool(resolve_method(cc, "DeleteClips")(items, optional(spec, "ripple", False))), "count": len(items)}
