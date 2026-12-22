@@ -31,7 +31,7 @@ import fusion_ops  # noqa: E402
 import jobs  # noqa: E402
 import read_cmds  # noqa: E402
 import wf_conform  # noqa: E402
-from audit_log import audit_log_context  # noqa: E402
+from audit_log import NOT_SENT, audit_log_context  # noqa: E402
 from file_lock import acquire_lock  # noqa: E402
 from resolve_core import ServalError, resolve_answers, resolve_crash  # noqa: E402
 from timed_call import call_with_timeout  # noqa: E402
@@ -454,7 +454,7 @@ class ServalDaemon:
                 self.should_stop = True
                 data = {"stopping": True, "pid": os.getpid()}
             else:
-                with _working_dir(req.get("cwd")), audit_log_context(args.get("auditLog")):
+                with _working_dir(req.get("cwd")), audit_log_context(args.get("auditLog", NOT_SENT)):
                     data = self._dispatch_resolve(cmd, args)
         except Exception as exc:
             if isinstance(exc, ServalError) and exc.code == "TIMEOUT":
@@ -573,6 +573,12 @@ class ServalDaemon:
         except (OSError, ValueError):
             return False
 
+    def _restore_pid_file(self) -> None:
+        # macOS deletes old files in /tmp but keeps sockets, and `daemon stop --force` needs the PID.
+        if not os.path.exists(self.pid_path):
+            with contextlib.suppress(OSError):
+                self._write_pid_atomic()
+
     def _remove_owned_endpoint(self) -> None:
         try:
             if self._owns_endpoint():
@@ -633,6 +639,7 @@ class ServalDaemon:
                     conn, _ = srv.accept()
                 except socket.timeout:
                     if self._owns_endpoint():
+                        self._restore_pid_file()
                         continue
                     break  # Nobody can reach this daemon any more, so give up the lock.
                 except OSError:
@@ -685,7 +692,7 @@ class ServalDaemon:
         return self.handle_request(req)
 
 
-def main() -> int:
+def main() -> None:
     parser = argparse.ArgumentParser(prog="serval-daemon")
     parser.add_argument("--socket", required=True)
     parser.add_argument("--pid-file", required=True)
@@ -699,8 +706,9 @@ def main() -> int:
     )
     os.chdir(_NEUTRAL_DIR)
     daemon.serve()
-    return 0
+    # A normal exit would wait for threads that scripts left behind, while still holding the daemon lock.
+    os._exit(0)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()

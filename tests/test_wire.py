@@ -116,6 +116,9 @@ def test_bad_selectors_are_invalid_params():
             {"ids": "v1-0"},
             {"track": "V1", "index": "x"},
             {"name": "A001", "index": [0]},
+            {"track": "V1", "index": 1.5},
+            {"track": "V1", "index": True},
+            {"trackType": "video", "trackIndex": 1.5},
         ):
             for extra in (["--dry-run"], []):
                 s.fails({"op": "delete_clips", "target": target}, "INVALID_PARAMS", *extra)

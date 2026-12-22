@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 from typing import Any, Callable, Dict, List, Tuple
 
 from item_ops import optional
@@ -77,6 +78,11 @@ def op_duplicate_timeline(resolve: Any, spec: Dict[str, Any]) -> Any:
     return {"timeline": safe(dup.GetName)}
 
 
+def source_folders(mp: Any, spec: Dict[str, Any]) -> List[Any]:
+    folders = spec.get("sourceClipsFolders") or []
+    return [find_folder_by_path(mp, str(fp), create=False) for fp in ([folders] if isinstance(folders, str) else folders)]
+
+
 def op_import_timeline(resolve: Any, spec: Dict[str, Any]) -> Any:
     proj = get_project(resolve)
     mp = proj.GetMediaPool()
@@ -85,16 +91,22 @@ def op_import_timeline(resolve: Any, spec: Dict[str, Any]) -> Any:
     for k in ("timelineName", "importSourceClips", "sourceClipsPath", "interlaceProcessing", "setProjectSettings"):
         if spec.get(k) is not None:
             opts[k] = spec[k]
-    folders = spec.get("sourceClipsFolders")
-    if folders is not None:
-        opts["sourceClipsFolders"] = [
-            find_folder_by_path(mp, str(fp), create=False)
-            for fp in ([folders] if isinstance(folders, str) else folders)
-        ]
+    if spec.get("sourceClipsFolders") is not None:
+        opts["sourceClipsFolders"] = source_folders(mp, spec)
     tl = resolve_method(mp, "ImportTimelineFromFile")(file_path, *([opts] if opts else []))
     if tl is None:
         raise ServalError(f"ImportTimelineFromFile({file_path!r}) failed")
     return {"timeline": safe(tl.GetName)}
+
+
+def _pool_path(entry: Any) -> str:
+    """The File Path the media pool shows: a sequence `a.%04d.exr` from 1 to 50 is listed as `a.[0001-0050].exr`."""
+    if isinstance(entry, str):
+        return entry
+    path, first, last = entry["FilePath"], entry.get("StartIndex"), entry.get("EndIndex")
+    if type(first) is not int or type(last) is not int:
+        return path
+    return re.sub(r"%0?(\d*)d", lambda m: f"[{first:0{m[1] or 1}d}-{last:0{m[1] or 1}d}]", path, count=1)
 
 
 def op_import_media(resolve: Any, spec: Dict[str, Any]) -> Any:
@@ -112,19 +124,21 @@ def op_import_media(resolve: Any, spec: Dict[str, Any]) -> Any:
         else:
             files.append(abs_path(entry["FilePath"]))
     items: List[Any] = []
-    short: List[str] = []
+    short: List[Any] = []
     for payload in filter(None, [files, *sequences]):
         got = iter_values(resolve_method(mp, "ImportMedia")(payload))
         items += got
         if len(got) < len(payload):
-            short += [p if isinstance(p, str) else p["FilePath"] for p in payload]
+            short += payload
     failed: List[Dict[str, Any]] = []
     already: List[str] = []
     if short:
         index = MediaPoolIndex(mp)
         imported = {obj_key(x) for x in items}
-        for path in short:
-            clips = index.by_path.get(path) or index.by_path.get(os.path.realpath(path))
+        for entry in short:
+            path = entry if isinstance(entry, str) else entry["FilePath"]
+            listed = _pool_path(entry)
+            clips = index.by_path.get(listed) or index.by_path.get(os.path.realpath(listed))
             if not clips:
                 failed.append({"path": path, "error": "not imported"})
             elif imported.isdisjoint(map(obj_key, clips)):

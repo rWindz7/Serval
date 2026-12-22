@@ -5,7 +5,21 @@ from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from media_pool import MediaPoolIndex, clip_prop, clip_props
 from media_probe import ffprobe_info, mpi_probe_info, probe_mismatches
-from resolve_core import ServalError, abs_path, flag, get_project, get_timeline, iter_tracks, require, require_list, require_object, safe, track_label
+from resolve_core import (
+    DependsOnEarlierOp,
+    ServalError,
+    abs_path,
+    flag,
+    get_project,
+    get_timeline,
+    iter_tracks,
+    previewed_ops,
+    require,
+    require_list,
+    require_object,
+    safe,
+    track_label,
+)
 
 
 def _video_track_snapshot(tl: Any) -> Dict[str, Dict[str, Any]]:
@@ -80,19 +94,24 @@ class _Replacement(NamedTuple):
     report: Dict[str, Any]
 
 
-def _current_timeline(resolve: Any, proj: Any) -> Any:
+def _current_timeline(resolve: Any, proj: Any) -> Tuple[Any, Dict[str, Any]]:
+    """The timeline to count uses on, and the marker to report when an earlier op of the batch still has to create it."""
     try:
-        return get_timeline(resolve, proj=proj)
+        return get_timeline(resolve, proj=proj), {}
+    except DependsOnEarlierOp as exc:
+        if "load_project" in previewed_ops():
+            raise
+        return None, exc.preview
     except ServalError as exc:
         if exc.code != "NO_TIMELINE":
             raise
-        return None
+        return None, {}
 
 
 def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
     proj = get_project(resolve)
     mp = proj.GetMediaPool()
-    cur_tl = _current_timeline(resolve, proj)
+    cur_tl, pending = _current_timeline(resolve, proj)
 
     replacements = require_list(spec, "replacements", "replace_clip_safe")
 
@@ -136,12 +155,12 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
             else:
                 warnings.append("new_media_not_probed")
 
-        cur_usage = usage_by_mpi_id.get(mid, 0)
+        cur_usage = None if pending else usage_by_mpi_id.get(mid, 0)
         raw_usage = props.get("Usage")
         global_usage: Optional[int] = None
         if raw_usage is not None and str(raw_usage).strip().isdigit():
             global_usage = int(str(raw_usage).strip())
-            if global_usage > cur_usage:
+            if cur_usage is not None and global_usage > cur_usage:
                 warnings.append(f"used_in_other_timelines(globalUsage={global_usage},currentTimelineUsage={cur_usage})")
 
         revs = reversed_by_mpi_id.get(mid, [])
@@ -179,6 +198,7 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
         return {
             "dryRun": True,
             "ok": not blocked,
+            **pending,
             "note": "ReplaceClip modifies the MediaPoolItem across ALL timelines referencing it; use add_take_conform to affect only one timeline.",
             "wouldReplace": 0 if blocked else len(validated),
             "wouldBlock": blocked,

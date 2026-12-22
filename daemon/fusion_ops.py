@@ -177,16 +177,8 @@ def cmd_fusion(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     return {"timeline": safe(tl.GetName), "count": len(rows), "items": rows}
 
 
-def _per_item(
-    resolve: Any,
-    spec: Dict[str, Any],
-    fn: Callable[[Any], Dict[str, Any]],
-    *,
-    items: Optional[List[Any]] = None,
-) -> Dict[str, Any]:
-    if items is None:
-        items = resolve_target_items(get_timeline(resolve, spec.get("timeline")), spec.get("target"))
-    return _apply_items(items, fn)
+def _per_item(resolve: Any, spec: Dict[str, Any], fn: Callable[[Any], Dict[str, Any]]) -> Dict[str, Any]:
+    return _apply_items(resolve_target_items(get_timeline(resolve, spec.get("timeline")), spec.get("target")), fn)
 
 
 def _apply_items(items: List[Any], fn: Callable[[Any], Dict[str, Any]]) -> Dict[str, Any]:
@@ -299,7 +291,7 @@ def op_export_fusion_comp(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
             raise ItemFailed("export_failed", path=path)
         return {"comp": name, "path": path}
 
-    return _per_item(resolve, spec, export, items=items)
+    return _apply_items(items, export)
 
 
 def comp_name_op(method: str, reason: str, extra: Callable[[Dict[str, Any]], Tuple[Any, ...]] = lambda spec: ()) -> Callable[[Any, Dict[str, Any]], Any]:

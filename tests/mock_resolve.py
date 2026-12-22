@@ -540,7 +540,9 @@ class MockTimeline:
     def GetName(self): return self._name
     def GetNodeGraph(self): return self.graph
     def GetStartFrame(self): return 86400
-    def GetEndFrame(self): return 87000
+    def GetEndFrame(self):
+        items = [item for tracks in self._tracks.values() for track in tracks.values() for item in track]
+        return max((item.GetEnd() for item in items), default=self.GetStartFrame())
     def GetStartTimecode(self): return self._start_tc
     def GetCurrentTimecode(self): return self._tc
     def SetCurrentTimecode(self, tc): self._tc = tc; return True

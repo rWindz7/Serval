@@ -14,12 +14,13 @@ AUDIT_ROTATE_BYTES = 10 * 1024 * 1024
 AUDIT_KEEP_ARCHIVES = 5
 
 
-_AUDIT_LOG: ContextVar[Optional[str]] = ContextVar("serval_audit_log", default=None)
+_AUDIT_LOG: ContextVar[Any] = ContextVar("serval_audit_log", default=None)
+NOT_SENT = object()
 
 
 @contextlib.contextmanager
 def audit_log_context(path: Any) -> Iterator[None]:
-    if path is not None and not (isinstance(path, str) and os.path.isabs(path)):
+    if path is not None and path is not NOT_SENT and not (isinstance(path, str) and os.path.isabs(path)):
         raise ServalError("'auditLog' must be an absolute path or null", code="INVALID_PARAMS")
     token = _AUDIT_LOG.set(path)
     try:
@@ -42,6 +43,8 @@ def append_audit_log(entry: Dict[str, Any]) -> Optional[str]:
     path = _AUDIT_LOG.get()
     if path is None:
         return None
+    if path is NOT_SENT:
+        return "not logged: the serval binary is older than its daemon, rebuild it"
     lock_fd: Optional[int] = None
     rotate_error: Optional[str] = None
     try:

@@ -4,13 +4,14 @@ import math
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional, Tuple
 
+from batch_preview import MAKES_NODE
 from resolve_core import (
     ServalError,
     SettledNotFound,
     abs_path,
     get_timeline,
     iter_values,
-    require,
+    previewed_ops,
     resolve_method,
     resolve_target_items,
     safe,
@@ -113,11 +114,13 @@ def _execute(spec: Dict[str, Any], pairs: List[Tuple[Any, Dict[str, Any]]], skip
         ]
 
     if dry_run:
+        pending = bool(failed and previewed_ops() & MAKES_NODE) and all(p["error"] != "current_cdl_unreadable" for p in failed)
         return {
-            "ok": not failed,
+            "ok": pending or not failed,
             "dryRun": True,
             "op": op,
-            "wouldExecute": not failed,
+            "wouldExecute": pending or not failed,
+            **({"nodeDependsOnEarlierOp": True} if pending else {}),
             "wouldAffectCount": len(plans),
             "failedCount": len(failed),
             "skippedCount": len(skipped),
@@ -171,9 +174,8 @@ def _video_items(resolve: Any, spec: Dict[str, Any], default_target: Any = None)
 
 def op_set_cdl(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
     values = parse_values(spec["cdl"])
-    fill_missing = require(spec, "fillMissing", bool) if "fillMissing" in spec else False
     missing = [k for k in KEYS if k not in values]
-    if missing and not fill_missing:
+    if missing and not spec.get("fillMissing"):
         raise ServalError(
             f"set_cdl needs all four CDL values; missing {missing}",
             code="INVALID_PARAMS",

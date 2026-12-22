@@ -387,6 +387,7 @@ mod tests {
     #[test]
     fn write_failure_without_reply_is_connection_failed() {
         let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
         drop(server);
         let err = exchange(client, &sample_request()).unwrap_err();
         assert_error(&err, "DAEMON_CONNECTION_FAILED", false, false);

@@ -28,6 +28,10 @@ fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str
 }
 
 fn parse_number(raw: &str, flag: &str) -> Result<String, String> {
+    parse_finite(raw, flag).map(|v| v.to_string())
+}
+
+fn parse_finite(raw: &str, flag: &str) -> Result<f64, String> {
     let v: f64 = raw
         .trim()
         .parse()
@@ -35,8 +39,7 @@ fn parse_number(raw: &str, flag: &str) -> Result<String, String> {
     if !v.is_finite() {
         return Err(format!("Non-finite number for {flag}: {raw}"));
     }
-    let normalized = if v == 0.0 { 0.0 } else { v };
-    Ok(format!("{normalized}"))
+    Ok(if v == 0.0 { 0.0 } else { v })
 }
 
 enum Field {
@@ -56,7 +59,7 @@ struct Flag(&'static [&'static str], Field);
 
 const OUT: Flag = Flag(&["--out", "-o"], Field::Str("out"));
 const TIMELINE: Flag = Flag(&["--timeline"], Field::Str("timeline"));
-const MAX_DIM: Flag = Flag(&["--max-dim"], Field::U32("maxDim"));
+const MAX_DIM: Flag = Flag(&["--max-dim"], Field::U32("max_dim"));
 const QUALITY: Flag = Flag(&["--quality"], Field::U32("quality"));
 const FRAMES: Flag = Flag(&["--frames"], Field::Frames);
 const TARGET: Flag = Flag(&["--target"], Field::Target);
@@ -328,12 +331,12 @@ fn diff_payload(args: &[String]) -> Result<String, CliError> {
 }
 
 fn exec_payload(args: &[String], audit_log: Option<String>) -> Result<(String, u64), CliError> {
-    let mut timeout: u64 = 30;
+    let mut timeout = 30.0;
     let src = read_source("exec", args, &["--code", "-c"], |arg, i| {
         if arg != "--timeout" {
             return Ok(false);
         }
-        timeout = parse_int(next_val(args, i, "--timeout")?, "--timeout")?;
+        timeout = parse_finite(next_val(args, i, "--timeout")?, "--timeout")?;
         Ok(true)
     })?;
     let payload = json::Obj::default()
@@ -341,7 +344,7 @@ fn exec_payload(args: &[String], audit_log: Option<String>) -> Result<(String, u
         .raw("timeout", timeout)
         .opt_str("auditLog", audit_log)
         .build();
-    Ok((payload, timeout.saturating_add(10)))
+    Ok((payload, (timeout.ceil() as u64).saturating_add(10)))
 }
 
 fn cmd_api(args: &[String]) -> Result<Output, CliError> {
@@ -674,6 +677,13 @@ mod tests {
             (
                 r#"{"code":"a = \"1\"","timeout":5,"auditLog":"/tmp/audit.jsonl"}"#.to_string(),
                 15
+            )
+        );
+        assert_eq!(
+            exec_payload(&args(&["--timeout", "0.5", "a"]), None).unwrap(),
+            (
+                r#"{"code":"a","timeout":0.5,"auditLog":null}"#.to_string(),
+                11
             )
         );
     }

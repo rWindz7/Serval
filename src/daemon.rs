@@ -88,7 +88,7 @@ fn strip_win_verbatim(p: PathBuf) -> PathBuf {
 #[cfg(target_os = "macos")]
 const O_NOFOLLOW: i32 = 0x0100;
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-const O_NOFOLLOW: i32 = 0x10000;
+const O_NOFOLLOW: i32 = 0x8000;
 #[cfg(all(
     target_os = "linux",
     not(any(target_arch = "aarch64", target_arch = "arm"))
@@ -443,7 +443,8 @@ fn connect_if_running(sock: &Path) -> Result<Option<ClientConn>, CliError> {
         match connect_endpoint(sock).map_err(|e| (e.kind(), e)) {
             Ok(conn) => return Ok(Some(conn)),
             Err((io::ErrorKind::NotFound, _)) => return Ok(None),
-            Err((io::ErrorKind::ConnectionRefused, _)) => {}
+            // On Windows the endpoint file is empty for a moment while the daemon starts.
+            Err((io::ErrorKind::ConnectionRefused | io::ErrorKind::InvalidData, _)) => {}
             Err((_, e)) => {
                 return Err(CliError::new(
                     "DAEMON_CONNECTION_FAILED",

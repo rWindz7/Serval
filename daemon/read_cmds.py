@@ -10,7 +10,8 @@ import subprocess
 import tempfile
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
-from media_pool import clip_frame_count, clip_prop, clip_props, compound_of, iter_clips, iter_folders
+from batch_preview import out_of_range
+from media_pool import clip_frame_count, clip_prop, clip_props, compound_of, iter_clips, iter_folders, only_match
 from resolve_core import (
     ALL_TRACK_TYPES,
     ServalError,
@@ -26,6 +27,7 @@ from resolve_core import (
     parse_fps,
     parse_track_label,
     require,
+    require_known_playhead,
     resolve_method,
     resolve_target_items,
     safe,
@@ -543,10 +545,16 @@ def _prepare_out_path(raw: Any) -> str:
     return out_path
 
 
+def _max_dim(args: Dict[str, Any]) -> int:
+    # The CLI sends max_dim, which daemons of every version understand; ops use maxDim.
+    return int(args.get("maxDim") or args.get("max_dim") or 0)
+
+
 def _export_opts(out_path: str, args: Dict[str, Any]) -> Dict[str, Any]:
     opts: Dict[str, Any] = {"outputType": "file", "filePath": out_path}
-    if args.get("maxDim"):
-        opts["maxDimension"] = int(args["maxDim"])
+    max_dim = _max_dim(args)
+    if max_dim:
+        opts["maxDimension"] = max_dim
     if args.get("quality"):
         opts["quality"] = int(args["quality"])
     return opts
@@ -560,7 +568,10 @@ def _require_export(res: Any, method: str, where: str = "", *, file_path: Option
 
 
 def _record_frame(tl: Any, proj: Any, args: Dict[str, Any]) -> Optional[int]:
-    tc = args.get("tc") or safe(tl.GetCurrentTimecode)
+    tc = args.get("tc")
+    if not tc:
+        require_known_playhead()
+        tc = safe(tl.GetCurrentTimecode)
     return timeline_tc_to_frame(tl, str(tc), timeline_fps(tl, proj), proj) if tc else None
 
 
@@ -573,7 +584,7 @@ def _timeline_offset(tl: Any, proj: Any, args: Dict[str, Any]) -> int:
     start = int(safe(tl.GetStartFrame, 0) or 0)
     last = int(safe(tl.GetEndFrame, 0) or 0) - 1
     if args.get("tc") and not start <= record <= last:
-        raise ServalError(f"{args['tc']} is timeline frame {record}, outside {start}..{last}", code="INVALID_PARAMS")
+        raise out_of_range(f"{args['tc']} is timeline frame {record}, outside {start}..{last}")
     return max(0, record - start)
 
 
@@ -590,9 +601,8 @@ def _item_offset(item: Any, tl: Any, proj: Any, args: Dict[str, Any]) -> int:
         offset = record - start
         where = f"timeline frame {record}"
     if not 0 <= offset < duration:
-        raise ServalError(
+        raise out_of_range(
             f"{where} is outside item {safe(item.GetName)!r} (record frames {start}..{start + duration - 1}, item offsets 0..{duration - 1})",
-            code="INVALID_PARAMS",
             fix="Move the playhead or --tc inside the item, or pass --offset relative to the item start.",
         )
     return offset
@@ -601,19 +611,7 @@ def _item_offset(item: Any, tl: Any, proj: Any, args: Dict[str, Any]) -> int:
 def _find_clip(proj: Any, ref: str) -> Any:
     clips = list(iter_clips(live(proj.GetMediaPool, "Project.GetMediaPool").GetRootFolder()))
     by_id = [c for c in clips if safe(c.GetUniqueId) == ref]
-    if by_id:
-        return by_id[0]
-    by_name = [c for c in clips if safe(c.GetName) == ref]
-    if len(by_name) > 1:
-        raise ServalError(
-            f"{len(by_name)} media pool clips are named {ref!r}",
-            code="INVALID_PARAMS",
-            fix="Pass the clip id instead.",
-            details={"ids": [safe(c.GetUniqueId) for c in by_name[:20]]},
-        )
-    if not by_name:
-        raise ServalError(f"No media pool clip with id or name {ref!r}", code="TARGET_NOT_FOUND")
-    return by_name[0]
+    return only_match(by_id[:1] or [c for c in clips if safe(c.GetName) == ref], f"id or name {ref!r}")
 
 
 def _reject_position(args: Dict[str, Any], source: str, keys: Tuple[str, ...]) -> None:
@@ -800,7 +798,7 @@ def cmd_diff(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
 
     real_a = safe(tl_a.GetName) or name_a.strip()
     real_b = safe(tl_b.GetName) or (name_b.strip() if isinstance(name_b, str) else "")
-    max_dim = int(args.get("maxDim", 640))
+    max_dim = _max_dim(args) or 640
     quality = int(args.get("quality", 95))
     keep_dir = args.get("out_dir")
     ffmpeg_bin = shutil.which("ffmpeg")
@@ -966,10 +964,7 @@ def _resolve_span_frames(
     first = _bound("start", first_offset)
     last = _bound("end", last_offset)
     if not first_offset <= first <= last <= last_offset:
-        raise ServalError(
-            f"Sampling range {first}..{last} must lie within {source} offsets {first_offset}..{last_offset}",
-            code="INVALID_PARAMS",
-        )
+        raise out_of_range(f"Sampling range {first}..{last} must lie within {source} offsets {first_offset}..{last_offset}")
     return _sample_span(first, last, count)
 
 

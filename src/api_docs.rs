@@ -148,7 +148,9 @@ fn render_doc(text: &str, format: Format, section: Option<&str>) -> Result<Strin
             .collect::<Vec<_>>()
             .join("\n"));
     };
-    let mut found: Vec<usize> = (0..hs.len()).filter(|&i| hs[i].title == want).collect();
+    let mut found: Vec<usize> = (0..hs.len())
+        .filter(|&i| hs[i].title == want || title_with_parent(&hs, i) == want)
+        .collect();
     if found.is_empty() {
         let lower = want.to_lowercase();
         found = (0..hs.len())
@@ -168,7 +170,7 @@ fn render_doc(text: &str, format: Format, section: Option<&str>) -> Result<Strin
                 listed.push(format!("... ({} more)", many.len() - listed.len()));
             }
             Err(format!(
-                "Section \"{want}\" matches {} headings: {}. Pass one full heading; if the title repeats, read its parent section.",
+                "Section \"{want}\" matches {} headings: {}. Pass one of them in full; if it repeats, read its parent section.",
                 many.len(),
                 listed.join(" | ")
             ))
@@ -278,6 +280,9 @@ Second body.
 
         let usage = render_doc(MD, Format::Markdown, Some("Usage")).unwrap();
         assert_eq!(usage, "## Usage\nUsage body.");
+
+        let listed = render_doc(MD, Format::Markdown, Some("Guide > Usage")).unwrap();
+        assert_eq!(listed, usage);
 
         let paths = render_doc(MD, Format::Markdown, Some("path")).unwrap();
         assert_eq!(paths, "### Paths\nPaths body.");

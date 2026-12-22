@@ -4,9 +4,11 @@ import contextlib
 import hashlib
 import io
 import json
+import sys
+import threading
 import time
 import traceback
-from typing import Any, Dict, Optional
+from typing import Any, Dict, FrozenSet, Iterator, Optional
 
 from resolve_core import ServalError, StaleHandleError, expose_ordered_dict_to_bridge, get_project_manager, safe, stopped_answering
 from audit_log import append_audit_log
@@ -27,9 +29,35 @@ _PARTIAL_OUTPUT_CHARS = 65536
 _MAX_RESULT_DEPTH = 100
 
 
-class _Capture(io.StringIO):
+class _Stream:
+    """sys.stdout or sys.stderr of a script. One object for all execs, so that a logging handler made in one works in the next."""
+
+    def __init__(self, daemon_stream: Any) -> None:
+        self._daemon_stream = daemon_stream
+        self._buffer: Optional[io.StringIO] = None
+        self._older_threads: FrozenSet[threading.Thread] = frozenset()
+
+    def __getattr__(self, name: str) -> Any:
+        buffer = self._buffer
+        # A thread left over from an earlier exec must not write into the reply of this one.
+        captured = buffer is not None and threading.current_thread() not in self._older_threads
+        return getattr(buffer if captured else self._daemon_stream, name)
+
     def close(self) -> None:
         pass
+
+    @contextlib.contextmanager
+    def capture(self) -> Iterator[io.StringIO]:
+        self._older_threads = frozenset(threading.enumerate())
+        self._buffer = buffer = io.StringIO()
+        try:
+            yield buffer
+        finally:
+            self._buffer = None
+
+
+_STDOUT = _Stream(sys.stdout)
+_STDERR = _Stream(sys.stderr)
 
 
 def exec_timeout(spec: Dict[str, Any]) -> float:
@@ -87,8 +115,6 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         "fusion": safe(resolve.Fusion),
     }
 
-    stdout_buf = _Capture()
-    stderr_buf = _Capture()
     t0 = time.perf_counter()
     code_bytes = code.encode("utf-8", "replace")
     code_hash = hashlib.sha256(code_bytes).hexdigest()[:16]
@@ -103,7 +129,8 @@ def cmd_exec(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
             return "".join(traceback.format_exception(type(exc), exc, tb))
         return None
 
-    with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+    with _STDOUT.capture() as stdout_buf, _STDERR.capture() as stderr_buf, \
+            contextlib.redirect_stdout(_STDOUT), contextlib.redirect_stderr(_STDERR):
         script = call_with_timeout(_run, timeout)
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
 

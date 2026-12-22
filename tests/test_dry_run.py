@@ -176,3 +176,50 @@ def test_replace_preview_counts_clips_on_the_timeline_the_batch_switches_to():
         }
         assert previews(s, replace)[0]["plan"][0]["currentTimelineUsage"] == 1
         assert previews(s, SWITCH, replace)[1]["plan"][0]["currentTimelineUsage"] == 0
+
+
+def test_previews_of_frames_wait_for_playhead_and_edits():
+    with Serval(SERVAL_AUDIT_LOG="off") as s:
+        frame = {"op": "export_frame", "out": s.path("f.png")}
+        later = {**frame, "tc": "01:10:00:00"}
+        waiting = {"dryRun": True, "op": "export_frame", "wouldExecute": True, "targetDependsOnEarlierOp": True}
+        assert previews(s, {"op": "set_timecode", "tc": "01:00:05:00"}, frame)[1] == waiting
+        assert previews(s, {"op": "append_clips", "clips": ["A001_RAW.MOV"]}, later)[1] == waiting
+        s.fails(later, "INVALID_PARAMS", "--dry-run")
+        assert s.do([{"op": "add_track"}, later], "--dry-run")["data"]["failed"] == 1
+
+
+def test_append_preview_allows_a_slot_an_earlier_op_may_free():
+    with Serval(SERVAL_AUDIT_LOG="off") as s:
+        append = {"op": "batch_append", "clips": [{"mediaName": "A001_RAW.MOV", "recordFrame": 86400, "startFrame": 0, "endFrame": 24, "mediaType": 1}]}
+        blocked = s.op(append, "--dry-run", expect_ok=False)
+        assert len(blocked["collisions"]) == 1 and "targetDependsOnEarlierOp" not in blocked, blocked
+        freed = previews(s, {"op": "delete_clips", "target": "V1:0"}, append)[1]
+        assert len(freed["collisions"]) == 1 and freed["targetDependsOnEarlierOp"] is True, freed
+
+
+def test_create_timeline_preview_rejects_a_used_name():
+    with Serval(SERVAL_AUDIT_LOG="off") as s:
+        new = {"op": "create_timeline", "name": "New"}
+        for batch in ([{**new, "name": "Main Cut"}], [new, new], [{"op": "duplicate_timeline", "name": "New"}, new]):
+            last = s.do(batch, "--dry-run")["data"]["results"][-1]
+            assert last["errorDetail"]["code"] == "INVALID_PARAMS" and "already exists" in last["error"], last
+        previews(s, {"op": "load_project", "name": "Other"}, {**new, "name": "Main Cut"})
+
+
+def test_import_timeline_preview_checks_source_folders():
+    with Serval(SERVAL_AUDIT_LOG="off") as s:
+        spec = {"op": "import_timeline", "path": s.path("in.otio"), "sourceClipsFolders": ["Master/Nope"]}
+        s.fails(spec, "FOLDER_NOT_FOUND", "--dry-run")
+        assert previews(s, {"op": "create_bin", "name": "Nope"}, spec)[1]["folderDependsOnEarlierOp"] is True
+
+
+def test_replace_preview_checks_media_before_the_timeline_exists():
+    with Serval(SERVAL_AUDIT_LOG="off") as s:
+        copy = {"op": "duplicate_timeline", "name": "Copy"}
+        replace = {"op": "replace_clip_safe", "checkFfprobe": False}
+        good = {**replace, "replacements": [{"mediaName": "A002_REV.mov", "newPath": s.write("new.mov", b"media")}]}
+        plan = previews(s, copy, good)[1]
+        assert plan["timelineDependsOnEarlierOp"] is True and plan["plan"][0]["currentTimelineUsage"] is None, plan
+        bad = {**replace, "replacements": [{"mediaName": "A002_REV.mov", "newPath": s.path("gone.mov")}]}
+        assert s.do([copy, bad], "--dry-run")["data"]["results"][1]["errorDetail"]["code"] == "FILE_NOT_FOUND"

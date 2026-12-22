@@ -51,6 +51,32 @@ def test_forced_restart_replaces_a_busy_daemon():
         assert s.pid == restarted["pid"]
 
 
+def test_forced_stop_works_after_the_pid_file_was_deleted():
+    with Serval() as s:
+        s.call("status")
+        pid = s.pid
+        os.unlink(s.env["SERVAL_PID"])
+        deadline = time.monotonic() + 10
+        while not os.path.exists(s.env["SERVAL_PID"]):
+            assert time.monotonic() < deadline, "the daemon must write its PID file again"
+            time.sleep(0.05)
+        busy = s.start_busy(60)
+        assert s.data("daemon", "stop", "--force")["pid"] == pid
+        busy.communicate()
+
+
+def test_threads_left_by_a_script_do_not_keep_a_stopped_daemon():
+    pool = "import time\nfrom concurrent.futures import ThreadPoolExecutor\nThreadPoolExecutor(1).submit(time.sleep, 60).result()"
+    with Serval() as s:
+        s.err("TIMEOUT", "exec", "--timeout", "1", "--code", pool)
+        t0 = time.monotonic()
+        s.data("status")
+        assert time.monotonic() - t0 < 5
+        s.exec(pool.replace(".result()", ""))
+        s.data("daemon", "stop")
+        assert not s.daemon_pids()
+
+
 def test_stop_leaves_a_daemon_of_another_socket_alone():
     with Serval() as s:
         s.call("status")
@@ -160,6 +186,14 @@ def test_missing_daemon_override_is_an_error():
         s.env["SERVAL_DAEMON"] = s.path("nope.py")
         res = s.err("DAEMON_SPAWN_FAILED", "status")
         assert "SERVAL_DAEMON" in res["error"] and "nope.py" in res["error"], res
+
+
+def test_an_empty_endpoint_file_is_replaced():
+    if sys.platform != "win32":
+        return
+    with Serval() as s:
+        s.write("serval.sock", "")
+        s.data("status")
 
 
 def test_restart_replaces_an_endpoint_whose_port_was_reused():

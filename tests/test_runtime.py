@@ -216,7 +216,7 @@ def test_append_clips_rejects_ambiguous_media_name():
             "result = clip.GetUniqueId()"
         )
         err = s.fails({"op": "append_clips", "clips": ["A001_RAW.MOV"]}, "AMBIGUOUS_TARGET")
-        assert "mediaId" in err["error"] and "mediaPath" not in err["error"], err
+        assert "details.ids" in err["error"] and "mediaPath" not in err["error"], err
         assert err["errorDetail"]["details"] == {"ids": [uid, "dup-a001"]}, err
         assert s.op({"op": "append_clips", "clips": [{"mediaId": uid}]})["appended"] == 1
         assert s.op({"op": "append_clips", "clips": [{"id": "dup-a001"}]})["appended"] == 1
@@ -315,8 +315,22 @@ def test_exec_captures_output_from_threads_and_before_a_timeout():
         assert details["output"].endswith("x\nstep 1 done\n") and len(details["output"]) == 65536, details["output"][-40:]
         assert details["stderr"] == "careful\n", details
 
+        assert s.exec("import sys\nresult = [type(sys.stdout).__name__, sys.stdout.getvalue()]") == ["_Stream", ""]
+        leak = "import threading, time\ndef late():\n    time.sleep(1)\n    print('leaked')\nthreading.Thread(target=late).start()"
+        s.data("exec", "--code", leak)
+        out = s.data("exec", "--code", "import time\ntime.sleep(1.5)\nprint('own')")
+        assert out["output"] == "own\n" and "leaked" in s.read(s.env["SERVAL_LOG"]), out
+
         details = s.do_err("TIMEOUT", [{"op": "exec", "code": "print('in do', flush=True)\nimport time\ntime.sleep(3)", "timeout": 0.5}])["errorDetail"]["details"]
         assert details["output"] == "in do\n" and details["failedOpIndex"] == 0, details
+
+
+def test_exec_log_handlers_work_in_the_next_exec():
+    log = "import logging\nlogging.basicConfig(level=logging.INFO, format='%(message)s')\nlogging.info('run {}')"
+    with Serval() as s:
+        for run in (1, 2):
+            out = s.data("exec", "--code", log.format(run))
+            assert out["stderr"] == f"run {run}\n", out
 
 
 def test_exec_timeout_works_while_resolve_hangs():
@@ -337,6 +351,7 @@ def test_exec_timeout_works_while_resolve_hangs():
 
 def test_exec_timeout_range():
     with Serval(SERVAL_AUDIT_LOG="off") as s:
+        assert s.data("exec", "--timeout", "0.5", "--code", "result = 1")["result"] == 1
         for bad in ("0", "301"):
             assert "0.5 to 300" in s.err("INVALID_PARAMS", "exec", "--timeout", bad, "--code", "result = 1")["error"]
         for bad in (0.4, 900, "30", True, [30]):
@@ -423,6 +438,15 @@ def test_snapshot_and_audit_integrity():
         assert last["snapshot"].startswith("Main Cut_serval_snap_"), last
 
 
+def test_audit_marks_ops_that_were_only_previewed():
+    with Serval() as s:
+        blue = {"op": "set_clip_color", "target": "V1:0", "color": "Blue"}
+        s.do([blue, {**blue, "dryRun": True}])
+        assert s.audited_batches()[-1]["dryRun"] == [1]
+        s.do([blue])
+        assert "dryRun" not in s.audited_batches()[-1]
+
+
 def test_aborted_batches_name_their_snapshots():
     both = [{"op": "set_timeline", "name": "Main Cut"}, {"op": "set_timeline", "name": "Secondary Cut"}]
     second_fails = "cls = type(timeline)\nreal = cls.DuplicateTimeline\ncalls = []\ndef dup(self, name):\n    calls.append(name)\n    return real(self, name) if len(calls) == 1 else %s\ncls.DuplicateTimeline = dup"
@@ -469,7 +493,8 @@ def test_audit_log_path_applies_to_each_call():
         s.env["SERVAL_AUDIT_LOG"] = "off"
         s.op(blue)
         s.exec("result = 1")
-        assert raw_request(s, {"id": 1, "cmd": "do", "args": {"ops": [blue]}})["ok"] is True
+        old_cli = raw_request(s, {"id": 1, "cmd": "do", "args": {"ops": [blue]}})
+        assert old_cli["ok"] is True and "older than its daemon" in old_cli["data"]["auditError"], old_cli
         assert s.read(s.path("other.jsonl")) == other
         s.env["SERVAL_AUDIT_LOG"] = s.path("audit.jsonl")
         assert s.audited("do") == first and s.audited("exec") == []

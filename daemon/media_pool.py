@@ -138,12 +138,12 @@ def append_info(mpi: Any, entry: Dict[str, Any]) -> Dict[str, Any]:
     return info
 
 
-def _only_match(matches: List[Any], selector: str) -> Any:
+def only_match(matches: List[Any], selector: str) -> Any:
     if not matches:
         raise ServalError(f"MediaPoolItem not found by {selector}", code="TARGET_NOT_FOUND")
     if len(matches) > 1:
         raise ServalError(
-            f"Ambiguous MediaPoolItem {selector} ({len(matches)} matches); use mediaId",
+            f"Ambiguous MediaPoolItem {selector} ({len(matches)} matches); use one of the ids in details.ids",
             code="AMBIGUOUS_TARGET",
             details={"ids": [safe(c.GetUniqueId) for c in matches[:20]]},
         )
@@ -186,9 +186,9 @@ class MediaPoolIndex:
             raise ServalError(f"MediaPoolItem not found by id={media_id!r}", code="TARGET_NOT_FOUND")
         if media_path:
             matches = self.by_path.get(os.path.realpath(abs_path(media_path))) or self.by_path.get(media_path, [])
-            return _only_match(matches, f"path={media_path!r}")
+            return only_match(matches, f"path={media_path!r}")
         if media_name:
-            return _only_match(self.by_name.get(media_name, []), f"name={media_name!r}")
+            return only_match(self.by_name.get(media_name, []), f"name={media_name!r}")
         raise ServalError("Specify mediaId, mediaPath, or mediaName", code="INVALID_PARAMS")
 
     def find_entry(self, entry: Any) -> Any:

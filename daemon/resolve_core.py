@@ -160,6 +160,12 @@ def require(
     return val
 
 
+def whole(val: Any) -> int:
+    if isinstance(val, bool) or (isinstance(val, float) and not val.is_integer()):
+        raise ValueError(val)
+    return int(val)
+
+
 def flag(spec: Dict[str, Any], key: str, default: bool) -> bool:
     if spec.get(key) is None:
         return default
@@ -290,6 +296,15 @@ def previewed_ops() -> FrozenSet[str]:
     return _PREVIEW_STATE.get().ops
 
 
+def require_known_playhead() -> None:
+    if _PREVIEW_STATE.get().playhead_moved:
+        raise DependsOnEarlierOp(
+            "The playhead position depends on an earlier operation",
+            code="TARGET_NOT_FOUND",
+            targetDependsOnEarlierOp=True,
+        )
+
+
 def _pending_timeline(name: Any) -> DependsOnEarlierOp:
     name = None if name is UNKNOWN_TIMELINE else name
     return DependsOnEarlierOp(
@@ -300,6 +315,22 @@ def _pending_timeline(name: Any) -> DependsOnEarlierOp:
     )
 
 
+def _find_timeline(proj: Any, name: str) -> Any:
+    for i in range(1, int(proj.GetTimelineCount() or 0) + 1):
+        tl = proj.GetTimelineByIndex(i)
+        if tl is not None and safe(tl.GetName) == name:
+            return tl
+    return None
+
+
+def require_free_timeline_name(resolve: Any, name: str) -> None:
+    state = _PREVIEW_STATE.get()
+    if state.ops & {"exec", "load_project"}:
+        return
+    if name in state.created or _find_timeline(get_project(resolve), name) is not None:
+        raise ServalError(f"A timeline named {name!r} already exists", code="INVALID_PARAMS", fix="Pick another name.")
+
+
 def get_timeline(resolve: Any, name: Optional[str] = None, *, proj: Any = None) -> Any:
     preview = _PREVIEW_STATE.get()
     name = name or preview.current
@@ -307,11 +338,9 @@ def get_timeline(resolve: Any, name: Optional[str] = None, *, proj: Any = None) 
         raise _pending_timeline(name)
     proj = get_project(resolve) if proj is None else proj
     if name:
-        count = int(proj.GetTimelineCount() or 0)
-        for i in range(1, count + 1):
-            tl = proj.GetTimelineByIndex(i)
-            if tl is not None and safe(tl.GetName) == name:
-                return tl
+        found = _find_timeline(proj, name)
+        if found is not None:
+            return found
         if name in preview.created or UNKNOWN_TIMELINE in preview.created:
             raise _pending_timeline(name)
         raise ServalError(f"Timeline not found: {name!r}", code="TIMELINE_NOT_FOUND")
@@ -531,7 +560,7 @@ def _parse_string_selector(selector: str) -> Any:
 
 def _pick_index(items: List[Any], index: Any, out_of_range: str) -> List[Any]:
     try:
-        idx = int(index)
+        idx = whole(index)
     except (TypeError, ValueError, OverflowError):
         raise ServalError(f"Target 'index' must be an integer, got {index!r}", code="INVALID_PARAMS") from None
     if idx < 0:
@@ -543,12 +572,7 @@ def _pick_index(items: List[Any], index: Any, out_of_range: str) -> List[Any]:
 
 def resolve_target_items(tl: Any, target: Any) -> List[Any]:
     if target is None or target == "playhead":
-        if _PREVIEW_STATE.get().playhead_moved:
-            raise DependsOnEarlierOp(
-                "The playhead position depends on an earlier operation",
-                code="TARGET_NOT_FOUND",
-                targetDependsOnEarlierOp=True,
-            )
+        require_known_playhead()
         cur = live(tl.GetCurrentVideoItem, "Timeline.GetCurrentVideoItem")
         if cur is None:
             raise ServalError("No video item at playhead", code="TARGET_NOT_FOUND")
@@ -585,7 +609,7 @@ def resolve_target_items(tl: Any, target: Any) -> List[Any]:
         )
     if track_index is not None:
         try:
-            track_index = int(track_index)
+            track_index = whole(track_index)
         except (TypeError, ValueError, OverflowError):
             track_index = 0
         if not 0 < track_index < 2**31:

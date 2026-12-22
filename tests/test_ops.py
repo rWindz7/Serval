@@ -261,6 +261,11 @@ def test_import_media_payloads_and_media_already_in_the_pool():
         s.exec("real = mp.ImportMedia\nmp.ImportMedia = lambda items, real=real: real([i for i in items if str(i).endswith('/new.mov')])")
         again = s.op({"op": "import_media", "paths": [{"FilePath": plain}]})
         assert again == {"ok": True, "imported": 0, "names": [], "alreadyInPool": [plain], "failedCount": 0, "failed": []}, again
+        plate = {"FilePath": s.path("VFX_Plate.%04d.exr"), "StartIndex": 1, "EndIndex": 50}
+        listed = s.op({"op": "import_media", "paths": [plate]})
+        assert listed["alreadyInPool"] == [plate["FilePath"]] and listed["failed"] == [], listed
+        other = s.op({"op": "import_media", "paths": [{**plate, "EndIndex": 60}]}, expect_ok=False)
+        assert other["failed"] == [{"path": plate["FilePath"], "error": "not imported"}], other
         missing = s.path("missing.mov")
         mixed = s.op({"op": "import_media", "paths": [plain, s.path("new.mov"), missing]}, expect_ok=False)
         assert mixed["names"] == ["new.mov"] and mixed["alreadyInPool"] == [plain], mixed
@@ -315,12 +320,18 @@ def test_flags_must_be_booleans_and_null_means_omitted():
             ({"op": "create_bin", "name": "Day1"}, ("select",)),
             ({"op": "import_timeline", "path": comp_file}, ("importSourceClips", "interlaceProcessing", "setProjectSettings")),
             ({"op": "get_transcription", "target": "V1:0"}, ("useNestedClipTranscription",)),
+            ({"op": "transcribe", "media": ["A001_RAW.MOV"]}, ("speakerDetection",)),
+            ({"op": "quick_export", "preset": "H.264"}, ("enableUpload",)),
+            ({"op": "set_cdl", "target": "V1:0", "cdl": _FULL_CDL}, ("fillMissing",)),
         ):
             for flag in flags:
                 for bad in ("false", 0):
                     for step in _steps(s, [{**spec, flag: bad, "dryRun": True}, {**spec, flag: bad}]):
                         assert step.get("errorDetail", {}).get("code") == "INVALID_PARAMS", (spec, flag, bad, step)
                 assert _on_fresh_mock(s, "pass", {**spec, flag: None})["ok"], (spec, flag)
+
+        s.fails({"op": "delete_gaps", "dryRun": "false"}, "INVALID_PARAMS")
+        s.fails({"op": "delete_gaps", "dryRun": "false"}, "INVALID_PARAMS", "--dry-run")
 
         s.exec(_RESET)
         s.op({"op": "set_speed", "target": "V1:0", "percentage": 50, "pitchCorrection": None, "ripple": False})
@@ -394,6 +405,7 @@ def test_previews_fail_when_the_live_op_would():
 
 def test_previews_allow_what_an_earlier_op_creates():
     with Serval() as s:
+        s.exec(f"{_V1}.AddFusionComp()")
         for first, then, key in (
             ({"op": "import_media", "paths": [s.path("new.mov")]}, {"op": "append_clips", "clips": ["new.mov"]}, "target"),
             ({"op": "import_media", "paths": [s.path("new.mov")]}, {"op": "transcribe", "media": ["new.mov"]}, "target"),
@@ -402,11 +414,15 @@ def test_previews_allow_what_an_earlier_op_creates():
             ({"op": "append_clips", "clips": ["A001_RAW.MOV"]}, {"op": "set_clip_color", "target": "V1:5", "color": "Teal"}, "target"),
             ({"op": "append_clips", "clips": ["A001_RAW.MOV"]}, {"op": "set_cdl", "target": "V1:5", "cdl": _FULL_CDL}, "target"),
             ({"op": "exec", "code": "pass"}, {"op": "append_clips", "clips": ["new.mov"]}, "target"),
+            ({"op": "compound_rename", "compound": "V2:1", "name": "Hero"}, {"op": "set_clip_color", "target": "Hero", "color": "Teal"}, "target"),
+            ({"op": "rename_fusion_comp", "comp": 1, "name": "Glow"}, {"op": "delete_fusion_comp", "comp": "Glow"}, "comp"),
+            ({"op": "export_fusion_comp", "comp": 1, "path": s.path("a.comp")}, {"op": "import_fusion_comp", "path": s.path("a.comp")}, "file"),
+            ({"op": "set_node_label", "node": 1, "label": "Key"}, {"op": "set_cdl", "node": "Key", "cdl": _FULL_CDL}, "node"),
         ):
             dry = s.do([first, then], "--dry-run")["data"]
             assert dry["failed"] == 0 and dry["results"][1]["result"][f"{key}DependsOnEarlierOp"] is True, dry
-            assert "targets" not in dry["results"][1]["result"], dry
-        for name in ("_MAKES_TARGET", "_MAKES_FOLDER", "MAKES_TRACK", "MAKES_COMP"):
+            assert key in ("comp", "node") or "targets" not in dry["results"][1]["result"], dry
+        for name in ("MOVES_CLIPS", "_MAKES_TARGET", "_MAKES_FOLDER", "_MAKES_FILE", "MAKES_TRACK", "MAKES_COMP", "MAKES_NODE"):
             assert not getattr(batch_preview, name) - set(ops.OPS), name
         for first in ({"op": "save_project"}, {"op": "add_track", "dryRun": True}):
             dry = s.do([first, {"op": "set_track_name", "trackType": "video", "trackIndex": 4, "name": "X"}], "--dry-run")["data"]

@@ -31,9 +31,11 @@ from resolve_core import (
     page_guard,
     previewed_ops,
     require,
+    require_free_timeline_name,
     require_list,
     resolve_target_items,
     safe,
+    whole,
 )
 
 
@@ -111,7 +113,7 @@ def _check_numeric(spec: Dict[str, Any], numeric: Dict[str, Callable[[Any], Any]
         if val is None:
             continue
         try:
-            finite = math.isfinite(kind(val))
+            finite = math.isfinite(whole(val) if kind is int else kind(val))
         except (TypeError, ValueError, OverflowError):
             finite = False
         if not finite:
@@ -224,7 +226,7 @@ def run_op(resolve: Any, spec: Dict[str, Any], *, dry_run: bool = False) -> Any:
     if entry is None:
         raise _unknown_op(op)
     spec, repairs = _repair_op_spec(entry, spec)
-    eff_dry = bool(dry_run or spec.get("dryRun", False))
+    eff_dry = flag(spec, "dryRun", False) or dry_run
     explicit_page = spec.get("requirePage")
     with page_guard(resolve, explicit_page if not eff_dry else None) as page_switched:
         try:
@@ -301,6 +303,16 @@ def _comp_preview(single_target: bool = False) -> Callable[..., Dict[str, Any]]:
 
 def _set_timeline_preview(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
     get_timeline(resolve, spec["name"])
+    return _preview_items(spec["op"], None)
+
+
+def _create_timeline_preview(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
+    require_free_timeline_name(resolve, spec["name"])
+    return _preview_items(spec["op"], None)
+
+
+def _import_timeline_preview(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
+    timeline_ops.source_folders(get_project(resolve).GetMediaPool(), spec)
     return _preview_items(spec["op"], None)
 
 
@@ -421,7 +433,7 @@ OPS: Dict[str, Op] = {
     "save_project": _standard(timeline_ops.op_save_project),
     "load_project": _standard(timeline_ops.op_load_project, required=_NAME),
     "set_timeline": _standard(timeline_ops.op_set_timeline, required=_NAME, preview=_set_timeline_preview),
-    "create_timeline": _standard(timeline_ops.op_create_timeline, required=_NAME),
+    "create_timeline": _standard(timeline_ops.op_create_timeline, required=_NAME, preview=_create_timeline_preview),
     "duplicate_timeline": _standard(timeline_ops.op_duplicate_timeline, required=_NAME),
     "set_timecode": _standard(
         timeline_ops.tl_ok("SetCurrentTimecode", lambda s: (s["tc"],)),
@@ -433,6 +445,7 @@ OPS: Dict[str, Op] = {
         required=_PATH,
         flags=("importSourceClips", "interlaceProcessing", "setProjectSettings"),
         check=_check_optional_texts("sourceClipsFolders"),
+        preview=_import_timeline_preview,
     ),
     "import_media": _standard(timeline_ops.op_import_media, check=_check_import_media),
     "create_bin": _standard(
@@ -556,7 +569,12 @@ OPS: Dict[str, Op] = {
     "fusion_connect": _comp_op(fusion_ops.op_fusion_connect, required=(("from", _TEXT), ("to", _TEXT)), check=fusion_ops.check_connect),
     "detect_scene_cuts": _standard(jobs.op_detect_scene_cuts),
     "create_subtitles": _standard(jobs.op_create_subtitles),
-    "transcribe": _standard(jobs.op_transcribe, check=jobs.check_transcribe, preview=_preview_with(jobs.media_items)),
+    "transcribe": _standard(
+        jobs.op_transcribe,
+        flags=("speakerDetection",),
+        check=jobs.check_media_target,
+        preview=_preview_with(jobs.media_items),
+    ),
     "clear_transcription": _standard(jobs.op_clear_transcription, check=jobs.check_media_target, preview=_preview_with(jobs.media_items)),
     "get_transcription": _standard(
         jobs.op_get_transcription,
@@ -567,6 +585,7 @@ OPS: Dict[str, Op] = {
     "quick_export": _standard(
         jobs.op_quick_export,
         required=(("preset", _TEXT),),
+        flags=("enableUpload",),
         check=jobs.check_quick_export,
         preview=jobs.preview_quick_export,
     ),
@@ -581,6 +600,7 @@ OPS: Dict[str, Op] = {
         aliases=_NODE_ALIASES,
         repair=_repair_cdl,
         required=(("cdl", dict),),
+        flags=("fillMissing",),
         preview=partial(cdl.op_set_cdl, dry_run=True),
     ),
     "apply_cdl_file": _standard(

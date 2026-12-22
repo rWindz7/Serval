@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
+from batch_preview import MOVES_CLIPS
 from media_pool import MediaPoolIndex, append_info, clip_frame_count, clip_prop, clip_props, compound_of, is_compound_clip, is_still_clip
 from resolve_core import (
     ServalError,
@@ -14,6 +15,7 @@ from resolve_core import (
     iter_tracks,
     iter_values,
     parse_fps,
+    previewed_ops,
     require,
     require_list,
     require_object,
@@ -37,7 +39,8 @@ def _estimate_append_duration_tl(entry: Dict[str, Any], props: Dict[str, Any], t
         end = clip_frame_count(props, clip_fps)
     if end is None:
         return math.inf
-    return max(1.0, (float(end) - float(start or 0)) * (tl_fps / clip_fps))
+    # Clips sit on whole frames. Halves round up, so that a clip that may be a frame longer still counts as a collision.
+    return max(1.0, float(math.floor((float(end) - float(start or 0)) * (tl_fps / clip_fps) + 0.5)))
 
 
 def _known(frame: float) -> Optional[float]:
@@ -107,7 +110,7 @@ def _append_chained(mp: Any, resolved_infos: List[Tuple[Dict[str, Any], List[Tup
     live_cursors: Dict[Tuple[str, int], float] = {}
     for info, tracks in resolved_infos:
         cur_info = dict(info)
-        if cur_info.get("recordFrame") is None and any(key in live_cursors for key in tracks):
+        if cur_info.get("recordFrame") is None:
             cur_info["recordFrame"] = max(live_cursors.get(key, tl_end) for key in tracks)
         row = _append(mp, [cur_info], len(resolved_infos), rows)[0]
         if row["end"] is not None:
@@ -132,7 +135,7 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
 
     occupied, existing_starts = _track_occupancy(tl)
 
-    tl_end_default = float(safe(tl.GetEndFrame, 0) or 0)
+    tl_end_default = float(max(safe(tl.GetEndFrame, 0) or 0, safe(tl.GetStartFrame, 0) or 0))
     plan_cursors: Dict[Tuple[str, int], float] = {}
 
     plan: List[Dict[str, Any]] = []
@@ -198,8 +201,11 @@ def op_batch_append(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dic
         })
 
     if dry_run:
+        pending = bool(collisions and previewed_ops() & MOVES_CLIPS)
         return {
             "dryRun": True,
+            "ok": pending or not collisions,
+            **({"targetDependsOnEarlierOp": True} if pending else {}),
             "timeline": safe(tl.GetName),
             "wouldAppend": len(plan),
             "skippedCount": len(skipped),

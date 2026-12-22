@@ -155,6 +155,7 @@ def _run_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
     snapshot_names: List[str] = []
     t_batch0 = time.perf_counter()
     results: List[Dict[str, Any]] = []
+    previewed: List[int] = []
     failed = 0
 
     names_at_start = {} if dry_run else _current_names(resolve)
@@ -175,6 +176,8 @@ def _run_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
         }
         if snapshot_names:
             entry["snapshots"] = snapshot_names
+        if previewed:
+            entry["dryRun"] = previewed
         if aborted:
             entry["aborted"] = aborted
         return append_audit_log(entry)
@@ -204,7 +207,10 @@ def _run_do(resolve: Any, args: Dict[str, Any]) -> Dict[str, Any]:
             with preview_state(state):
                 res = run_op(resolve, obj_spec, dry_run=dry_run)
             step_ok = not (isinstance(res, dict) and res.get("ok") is False)
-            if step_ok and dry_run and not obj_spec.get("dryRun", obj_spec.get("dry_run", False)):
+            only_previewed = obj_spec.get("dryRun", obj_spec.get("dry_run", False))
+            if only_previewed:
+                previewed.append(idx)
+            elif step_ok and dry_run:
                 state = _next_preview_state(state, obj_spec)
             outcome: Dict[str, Any] = {"result": res}
         except Exception as exc:

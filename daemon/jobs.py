@@ -94,12 +94,6 @@ def media_items(resolve: Any, spec: Dict[str, Any]) -> List[Any]:
     return list(mpis.values())
 
 
-def check_transcribe(op: str, spec: Dict[str, Any]) -> None:
-    check_media_target(op, spec)
-    if "speakerDetection" in spec:
-        require(spec, "speakerDetection", bool, fix="Pass JSON true or false for 'speakerDetection'.")
-
-
 def check_quick_export(op: str, spec: Dict[str, Any]) -> None:
     if spec.get("timeline") is not None:
         raise ServalError(
@@ -110,7 +104,7 @@ def check_quick_export(op: str, spec: Dict[str, Any]) -> None:
 
 
 def op_transcribe(resolve: Any, spec: Dict[str, Any]) -> Any:
-    args = (spec["speakerDetection"],) if "speakerDetection" in spec else ()
+    args = () if spec.get("speakerDetection") is None else (spec["speakerDetection"],)
     res = apply_to_items(media_items(resolve, spec), lambda mpi: resolve_method(mpi, "TranscribeAudio")(*args))
     res["status"] = job_status(get_project(resolve), "transcription")
     return res
@@ -146,11 +140,9 @@ def _quick_export_request(resolve: Any, spec: Dict[str, Any]) -> Dict[str, Any]:
         target_dir = require(spec, "targetDir", str)
         if target_dir.strip():
             settings["TargetDir"] = abs_path(target_dir)
-    for key, api_key, kind in (("customName", "CustomName", str), ("videoQuality", "VideoQuality", int)):
+    for key, api_key, kind in (("customName", "CustomName", str), ("videoQuality", "VideoQuality", int), ("enableUpload", "EnableUpload", bool)):
         if spec.get(key) is not None:
             settings[api_key] = require(spec, key, kind)
-    if "enableUpload" in spec:
-        settings["EnableUpload"] = require(spec, "enableUpload", bool, fix="Pass JSON true or false for 'enableUpload'.")
     timeline_name = safe(get_timeline(resolve, proj=proj).GetName)
     return {"project": proj, "preset": preset, "settings": settings, "timeline": timeline_name}
 

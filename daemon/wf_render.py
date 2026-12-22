@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from typing import Any, Dict, List, Set
 
+from batch_preview import out_of_range
 from resolve_core import ServalError, abs_path, as_current_timeline, flag, get_project, get_timeline, obj_key, require, require_object, safe
 
 
@@ -118,6 +119,8 @@ def _render_job_settings(idx: int, job: Any, base_settings: Dict[str, Any], tl: 
             s["MarkIn"] = tl.GetStartFrame()
         if "MarkOut" not in s:
             s["MarkOut"] = tl.GetEndFrame() - 1
+            if int(s["MarkIn"]) > s["MarkOut"]:
+                raise out_of_range(f"Render job #{idx}: markIn ({s['MarkIn']}) is after the last timeline frame ({s['MarkOut']})")
     _check_marks(idx, s)
     return s
 

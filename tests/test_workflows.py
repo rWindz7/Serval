@@ -358,7 +358,7 @@ for key in ('Resolution', 'Video Codec', 'Audio Ch'):
         ):
             row = s.op(_append_op({"mediaName": name, "recordFrame": free_at, **placed}), "--dry-run")
             assert row["collisions"] == [] and row["plan"][0]["track"] == track, (name, row)
-            row = s.op(_append_op({"mediaName": name, "recordFrame": busy_at, **placed}), "--dry-run")
+            row = s.op(_append_op({"mediaName": name, "recordFrame": busy_at, **placed}), "--dry-run", expect_ok=False)
             assert [c["track"] for c in row["collisions"]] == [track], (name, row)
 
 
@@ -366,14 +366,14 @@ def test_batch_append_treats_a_still_without_range_as_unknown_length():
     still = {"mediaName": "Title_v2.png", "trackIndex": 2}
     with Serval() as s:
         before_clip = _append_op({**still, "recordFrame": 86380})
-        dry = s.op(before_clip, "--dry-run")
+        dry = s.op(before_clip, "--dry-run", expect_ok=False)
         assert dry["collisions"][0]["estimatedEnd"] is None and dry["plan"][0]["estimatedDuration"] is None, dry
         err = s.fails(before_clip, "TRACK_COLLISION")
         assert "startFrame" in err["errorDetail"]["fix"] and "endFrame" in err["errorDetail"]["fix"], err
         assert s.op(_append_op({**still, "recordFrame": 86380, "startFrame": 0, "endFrame": 20}), "--dry-run")["collisions"] == []
 
         followed = _append_op({**still, "recordFrame": 87000}, {**still, "recordFrame": 87100, "startFrame": 0, "endFrame": 24})
-        assert s.op(followed, "--dry-run")["collisions"][0]["conflictsWith"] == [87000, None]
+        assert s.op(followed, "--dry-run", expect_ok=False)["collisions"][0]["conflictsWith"] == [87000, None]
         s.fails(followed, "TRACK_COLLISION")
 
         chained = _append_op(still, {"mediaName": "A001_RAW.MOV", "trackIndex": 2, "startFrame": 0, "endFrame": 24}, chainFromEnd=True)
@@ -381,7 +381,7 @@ def test_batch_append_treats_a_still_without_range_as_unknown_length():
         assert dry["collisions"] == [] and [p["recordFrame"] for p in dry["plan"]] == [87000, None], dry
         beside = {"mediaName": "A001_RAW.MOV", "trackIndex": 1, "startFrame": 0, "endFrame": 24}
         mixed = _append_op({**still, "trackIndex": 1}, beside, {**beside, "mediaType": 2, "recordFrame": 87100}, chainFromEnd=True)
-        assert [c["track"] for c in s.op(mixed, "--dry-run")["collisions"]] == ["A1"]
+        assert [c["track"] for c in s.op(mixed, "--dry-run", expect_ok=False)["collisions"]] == ["A1"]
         live = s.op(chained)["items"]
         assert live[1]["start"] == live[0]["end"], live
         assert s.op(_append_op({**still, "recordFrame": 90000}))["appended"] == 1
@@ -392,7 +392,17 @@ def test_batch_append_range_with_one_end():
     with Serval() as s:
         dry = s.op(_append_op({**raw, "startFrame": 200}, {**raw, "endFrame": 30, "recordFrame": 88000}), "--dry-run")
         assert dry["collisions"] == [] and [p["estimatedDuration"] for p in dry["plan"]] == [40, 30], dry
-        assert s.op(_append_op({**raw, "startFrame": 100}), "--dry-run")["collisions"][0]["estimatedEnd"] == 86490
+        assert s.op(_append_op({**raw, "startFrame": 100}), "--dry-run", expect_ok=False)["collisions"][0]["estimatedEnd"] == 86490
+
+
+def test_batch_append_counts_whole_frames():
+    clip = {"mediaName": "A001_RAW.MOV", "trackIndex": 1, "mediaType": 1, "startFrame": 0}
+    with Serval() as s:
+        s.exec("project._mpis['raw']._props['FPS'] = '23.976'")
+        s.op(_append_op({**clip, "recordFrame": 90000, "endFrame": 100}, {**clip, "recordFrame": 90100, "endFrame": 100}))
+        s.exec("project._mpis['raw']._props['FPS'] = '48'")
+        half = _append_op({**clip, "recordFrame": 91000, "endFrame": 25}, {**clip, "recordFrame": 91012, "endFrame": 24})
+        s.fails(half, "TRACK_COLLISION")
 
 
 def test_batch_append_chain_moves_past_linked_audio():
@@ -406,6 +416,17 @@ def test_batch_append_chain_moves_past_linked_audio():
         chain = _append_op({**clip, "mediaType": 2, "recordFrame": 86600}, clip, chainFromEnd=True)
         assert [p["recordFrame"] for p in s.op(chain, "--dry-run")["plan"]] == [86600, 87000]
         assert [i["start"] for i in s.op(chain)["items"]] == [86600, 87000]
+
+
+def test_batch_append_chain_names_every_position():
+    clip = {"mediaName": "A001_RAW.MOV", "startFrame": 0, "endFrame": 48, "mediaType": 1}
+    with Serval() as s:
+        s.exec("calls = mp.append_calls = []\nreal = mp.AppendToTimeline\nmp.AppendToTimeline = lambda infos, calls=calls, real=real: calls.extend(infos) or real(infos)")
+        s.op(_append_op(clip, {**clip, "trackIndex": 3}, clip, chainFromEnd=True))
+        assert s.exec("result = [i['recordFrame'] for i in mp.append_calls]") == [87000, 87000, 87048]
+        s.op({"op": "create_timeline", "name": "Empty"})
+        s.exec("timeline.GetEndFrame = lambda: 0")
+        assert s.op(_append_op(clip, chainFromEnd=True))["items"][0]["start"] == 86400
 
 
 def test_batch_append_fails_when_resolve_places_fewer_clips():
@@ -665,6 +686,10 @@ def test_batch_render_ranges_reads_marks_from_settings():
         assert jobs({})[0] == {"TargetDir": s.tmp, "SelectAllFrames": True}
         for bad in ({"MarkIn": 20, "MarkOut": 10}, {"MarkIn": -1}):
             s.fails({"op": "batch_render_ranges", "targetDir": s.tmp, "settings": bad}, "INVALID_PARAMS", "--dry-run")
+        after_end = {"op": "batch_render_ranges", "targetDir": s.tmp, "jobs": [{"name": "Tail", "markIn": 87000}]}
+        assert "86999" in s.fails(after_end, "INVALID_PARAMS", "--dry-run")["error"]
+        longer = s.do([{"op": "append_clips", "clips": ["A001_RAW.MOV"]}, after_end], "--dry-run")["data"]
+        assert longer["failed"] == 0 and longer["results"][1]["result"]["targetDependsOnEarlierOp"] is True, longer
 
 
 def test_batch_render_ranges_jobs_do_not_inherit_settings():
@@ -889,7 +914,7 @@ def test_async_jobs_report_status():
 
 def test_quick_export_and_transcribe_strict_param_types():
     with Serval() as s:
-        for bad_bool in ("false", "true", 1, 0, None):
+        for bad_bool in ("false", "true", 1, 0):
             for extra in (["--dry-run"], []):
                 s.fails({"op": "quick_export", "preset": "YouTube 1080p", "enableUpload": bad_bool}, "INVALID_PARAMS", *extra)
                 s.fails({"op": "transcribe", "media": ["A001_RAW.MOV"], "speakerDetection": bad_bool}, "INVALID_PARAMS", *extra)
