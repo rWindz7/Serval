@@ -786,7 +786,7 @@ class MockMediaPool:
             imported.append(mpi)
         return imported
     def MoveClips(self, clips, target_folder):
-        for c in clips:
+        for c in clips[:60]:  # Real Resolve can drop items from larger batches!
             for f in self._all_folders:
                 if c in f._clips:
                     f._clips.remove(c)

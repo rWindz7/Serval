@@ -561,6 +561,7 @@ def op_add_take_conform(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
 
     base: Dict[str, Any] = {
         "dryRun": dry_run,
+        "ok": not failed,
         "timeline": safe(tl.GetName),
         ("wouldConform" if dry_run else "succeededCount"): len(planned if dry_run else succeeded),
         "skippedCount": len(skipped),
@@ -628,9 +629,12 @@ def op_finalize_takes(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> D
             objs = [id_map[str(i)] for i in grp if str(i) in id_map]
             if len(objs) >= 2 and bool(safe(lambda g=objs: tl.SetClipsLinked(g, True), False)):
                 restored_groups += 1
+            else:
+                failed.append({"linkGroup": grp, "error": "SetClipsLinked failed, or fewer than two of these clips are on the timeline"})
 
     return {
         "dryRun": False,
+        "ok": not failed,
         "timeline": safe(tl.GetName),
         "finalized": finalized,
         "failedCount": len(failed),

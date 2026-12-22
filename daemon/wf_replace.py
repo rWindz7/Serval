@@ -201,6 +201,7 @@ def op_replace_clip_safe(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -
     ]
     return {
         "dryRun": False,
+        "ok": not failed,
         "replaced": len(results) - len(failed),
         "failedCount": len(failed),
         "failed": failed,

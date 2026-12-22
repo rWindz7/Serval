@@ -268,7 +268,9 @@ def op_batch_move_clips(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
         folder_exists = True
         try:
             find_folder_by_path(mp, target_path, create=False)
-        except ServalError:
+        except ServalError as exc:
+            if exc.code != "FOLDER_NOT_FOUND":
+                raise
             folder_exists = False
             if not create_folder:
                 raise ServalError(
@@ -317,7 +319,7 @@ def op_batch_move_clips(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) ->
             row["unverifiableCount"] = mv.unverifiable
         report.append(row)
 
-    return {"dryRun": False, "moves": report}
+    return {"dryRun": False, "ok": all(row["verified"] for row in report), "moves": report}
 
 
 def op_set_color_space_batch(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) -> Dict[str, Any]:
@@ -361,6 +363,7 @@ def op_set_color_space_batch(resolve: Any, spec: Dict[str, Any], *, dry_run: boo
 
     return {
         "dryRun": False,
+        "ok": not mismatches,
         "property": prop,
         "updated": len(results) - mismatches,
         "mismatches": mismatches,
@@ -397,7 +400,8 @@ def op_decompose_compound(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) 
     raw_items = resolve_target_items(tl, spec.get("target"))
     decompose_linked = bool(spec.get("decomposeLinked", False))
 
-    compounds: List[Tuple[Any, Any, Any, List[str]]] = []
+    compounds: List[Tuple[Any, Any, Any]] = []
+    linked_uids: Set[Any] = set()
     skipped_non_compounds: List[Dict[str, Any]] = []
     for it in raw_items:
         uid = safe(it.GetUniqueId)
@@ -413,12 +417,11 @@ def op_decompose_compound(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) 
                     "reason": "not_compound_clip",
                 })
                 continue
-        linked_uids = (
-            [str(u) for lk in iter_values(safe(it.GetLinkedItems)) if (u := safe(lk.GetUniqueId))]
-            if decompose_linked and not dry_run
-            else []
-        )
-        compounds.append((it, uid, name, linked_uids))
+        if uid in linked_uids:
+            continue
+        if decompose_linked:
+            linked_uids.update(u for lk in iter_values(safe(it.GetLinkedItems)) if (u := safe(lk.GetUniqueId)))
+        compounds.append((it, uid, name))
 
     skipped_report: Dict[str, Any] = {}
     if skipped_non_compounds:
@@ -433,27 +436,15 @@ def op_decompose_compound(resolve: Any, spec: Dict[str, Any], *, dry_run: bool) 
             "timeline": safe(tl.GetName),
             "decomposeLinked": decompose_linked,
             "wouldDecompose": len(compounds),
-            "targets": [{"id": uid, "name": name} for _, uid, name, _ in compounds],
+            "targets": [{"id": uid, "name": name} for _, uid, name in compounds],
             **skipped_report,
         }
 
-    results = []
-    already_decomposed: Set[str] = set()
-    for it, uid, name, linked_uids in compounds:
-        uid_str = str(uid) if uid else None
-        if uid_str and uid_str in already_decomposed:
-            continue
-        ok = bool(it.DecomposeInPlace(decompose_linked))
-        if ok:
-            if uid_str:
-                already_decomposed.add(uid_str)
-            if decompose_linked:
-                already_decomposed.update(linked_uids)
-        results.append({"id": uid, "name": name, "ok": ok})
-
+    results = [{"id": uid, "name": name, "ok": bool(it.DecomposeInPlace(decompose_linked))} for it, uid, name in compounds]
     failed = [{"id": r["id"], "name": r["name"], "error": "DecomposeInPlace returned False"} for r in results if not r["ok"]]
     return {
         "dryRun": False,
+        "ok": not failed,
         "timeline": safe(tl.GetName),
         "decomposed": len(results) - len(failed),
         "failedCount": len(failed),

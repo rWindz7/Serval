@@ -66,7 +66,7 @@ result = {
 
 def test_add_take_conform_and_finalize():
     with Serval() as s:
-        neg = s.op({"op": "add_take_conform", "mappings": [{"target": "V1:0", "newMediaName": "A004_LATE_RAW.MOV"}]})
+        neg = s.op({"op": "add_take_conform", "mappings": [{"target": "V1:0", "newMediaName": "A004_LATE_RAW.MOV"}]}, expect_ok=False)
         assert neg["failedCount"] == 1 and "negative" in neg["failed"][0]["error"].lower(), neg
 
         conform = {
@@ -92,7 +92,7 @@ def test_add_take_conform_and_finalize():
         still_after = c_res2["succeeded"][0]
         assert still_after["start"] == 86400 and still_after["end"] == 86800 and still_after.get("stillRangeRestored") is True
 
-        rt = s.op({"op": "add_take_conform", "mappings": [{"target": "V1:2", "newMediaName": "A001_RAW.MOV"}]})
+        rt = s.op({"op": "add_take_conform", "mappings": [{"target": "V1:2", "newMediaName": "A001_RAW.MOV"}]}, expect_ok=False)
         assert rt["failedCount"] == 1 and rt["savedLinkGroups"] == []
 
         fin = s.op({"op": "finalize_takes", "restoreLinkGroups": c_res1["savedLinkGroups"], "colorAfter": "Green"})
@@ -137,7 +137,7 @@ def test_add_take_conform_relinks_and_keeps_results_when_add_take_fails():
             res = s.op({"op": "add_take_conform", "mappings": [
                 {"target": "V1:0", "newMediaName": "A001_RAW.MOV"},
                 {"target": "V3:0", "newMediaName": "A003_50P_RAW.MOV"},
-            ], "skipIfMatched": False})
+            ], "skipIfMatched": False}, expect_ok=False)
             assert res["succeededCount"] == 1 and res["failed"][0]["id"] == "v1-0" and error in res["failed"][0]["error"], res
             assert s.exec(state) == ["a1-0"]
 
@@ -422,6 +422,85 @@ def test_batch_append_fails_when_resolve_places_fewer_clips():
         assert s.op(_append_op({**clip, "recordFrame": 86400}, skipExistingStarts=True))["appended"] == 0
 
 
+def test_batch_move_clips_splits_large_moves_and_reads_back():
+    with Serval() as s:
+        ids = s.exec("""
+kind = type(project._mpis['raw'])
+extra = [kind(f'bulk-{i:03d}', f'bulk {i}', f'/media/bulk{i}.mov') for i in range(130)]
+mp.GetRootFolder()._clips.extend(extra)
+result = [c.GetUniqueId() for c in extra]
+""")
+        move = {"op": "batch_move_clips", "chunkSize": 500, "moves": [{"clipIds": ids, "targetFolder": "Master/Bulk"}]}
+        assert s.op(move, "--dry-run")["moves"][0]["chunks"] == 3
+        moved = s.op(move)
+        assert moved["ok"] is True and moved["moves"][0]["verifiedLanded"] == 130, moved
+
+        s.exec("mp.MoveClips = lambda clips, folder: True")
+        lost = s.op({"op": "batch_move_clips", "moves": [{"clipIds": ids[:2], "targetFolder": "Master/Other"}]}, expect_ok=False)
+        assert lost["moves"][0]["missingIds"] == ids[:2] and lost["moves"][0]["verified"] is False, lost
+
+
+def test_batch_move_clips_reports_a_lost_connection():
+    with Serval() as s:
+        s.exec("""
+root = mp.GetRootFolder()
+root.walks = 0
+def subfolders():
+    root.walks += 1
+    if root.walks % 2 == 0:
+        raise RuntimeError('remote handle gone')
+    return []
+root.GetSubFolderList = subfolders
+""")
+        for create in (True, False):
+            s.do_err("CONNECTION_LOST", [
+                {"op": "batch_move_clips", "moves": [{"clipNames": ["A001_RAW.MOV"], "targetFolder": "Master/X", "createFolder": create}]},
+            ])
+
+
+def test_decompose_compound_counts_linked_parts_once():
+    both = {"op": "decompose_compound", "target": {"ids": ["v2-comp", "a1-comp"]}}
+    with Serval() as s:
+        linked = {**both, "decomposeLinked": True}
+        dry = s.op(linked, "--dry-run")
+        assert dry["wouldDecompose"] == 1 and dry["targets"] == [{"id": "v2-comp", "name": "Compound_01"}], dry
+        assert s.op(both, "--dry-run")["wouldDecompose"] == 2
+        assert s.op(linked)["decomposed"] == 1
+
+
+def test_workflow_ops_stop_the_batch_when_resolve_refuses():
+    with Serval() as s:
+        s.exec("""
+clip, comp = timeline.GetItemListInTrack('video', 1)[0], timeline.GetItemListInTrack('video', 2)[1]
+clip._takes = [(None, 0, 1)]
+clip.AddTake = clip.FinalizeTake = lambda *a: False
+comp.DecomposeInPlace = lambda linked: False
+raw = project._mpis['raw']
+raw.SetClipProperty = lambda k, v: False
+raw.ReplaceClipPreserveSubClip = lambda path: False
+mp.MoveClips = lambda clips, folder: False
+""")
+        for spec in (
+            _take_op(newMediaName="A001_RAW.MOV"),
+            {"op": "finalize_takes"},
+            {"op": "decompose_compound", "target": "V2:1"},
+            {"op": "set_color_space_batch", "items": [{"mediaName": "A001_RAW.MOV", "value": "Rec.709 Gamma 2.4"}]},
+            {"op": "replace_clip_safe", "checkFfprobe": False, "replacements": [{"mediaName": "A001_RAW.MOV", "newPath": s.path("A002_REV.mov")}]},
+            {"op": "batch_move_clips", "moves": [{"clipNames": ["A001_RAW.MOV"], "targetFolder": "Master/X"}]},
+        ):
+            res = s.do([spec, {"op": "save_project"}])["data"]
+            assert res["executed"] == 1 and res["results"][0]["result"]["ok"] is False, res
+        assert s.op(_take_op(newMediaName="nope.mov"), "--dry-run", expect_ok=False)["failedCount"] == 1
+
+
+def test_finalize_takes_reports_link_groups_it_could_not_restore():
+    with Serval() as s:
+        s.op(_take_op(newMediaName="A001_RAW.MOV"))
+        fin = s.op({"op": "finalize_takes", "restoreLinkGroups": [["v1-0", "a1-0"], ["v1-0", "gone"]]}, expect_ok=False)
+        assert fin["finalized"] == 1 and fin["restoredLinkGroups"] == 1 and fin["failedCount"] == 1, fin
+        assert fin["failed"][0]["linkGroup"] == ["v1-0", "gone"] and fin["failed"][0]["error"], fin
+
+
 def test_bins_render_and_timeline_roundtrip():
     with Serval() as s:
         s.fails({
@@ -602,8 +681,8 @@ def test_workflow_failed_skipped_types():
             {"target": "V1:0", "newMediaName": "A004_LATE_RAW.MOV"},
             {"target": "V2:0", "newMediaName": "Title_Old.png"},
         ]}
-        _assert_report_types(s.op(conform, "--dry-run"), failed=1, skipped=1)
-        _assert_report_types(s.op(conform), failed=2, skipped=1)
+        _assert_report_types(s.op(conform, "--dry-run", expect_ok=False), failed=1, skipped=1)
+        _assert_report_types(s.op(conform, expect_ok=False), failed=2, skipped=1)
 
         append = {"op": "batch_append", "skipExistingStarts": True, "checkCollisions": False, "clips": [
             {"mediaName": "A001_RAW.MOV", "trackIndex": 1, "recordFrame": 86400, "startFrame": 0, "endFrame": 48, "mediaType": 1},
@@ -614,12 +693,12 @@ def test_workflow_failed_skipped_types():
 
         new_rev = s.write("A002_REV_NEW.mov", b"new")
         s.exec("mpi = [c for c in mp.GetRootFolder().GetClipList() if c.GetName() == 'A002_REV.mov'][0]\nmpi.ReplaceClipPreserveSubClip = lambda p: False")
-        rep = s.op({"op": "replace_clip_safe", "checkFfprobe": False, "replacements": [{"mediaName": "A002_REV.mov", "newPath": new_rev}]})
+        rep = s.op({"op": "replace_clip_safe", "checkFfprobe": False, "replacements": [{"mediaName": "A002_REV.mov", "newPath": new_rev}]}, expect_ok=False)
         _assert_report_types(rep, failed=1, skipped=None)
         assert rep["failed"][0]["mediaId"] == "mpi-rev-0003" and rep["replaced"] == 0, rep
 
         s.exec("comp = [i for i in timeline.GetItemListInTrack('video', 2) if i.GetUniqueId() == 'v2-comp'][0]\ncomp.DecomposeInPlace = lambda linked=False: False")
-        dec = s.op({"op": "decompose_compound", "target": {"ids": ["v2-comp"]}})
+        dec = s.op({"op": "decompose_compound", "target": {"ids": ["v2-comp"]}}, expect_ok=False)
         _assert_report_types(dec, failed=1, skipped=None)
         assert dec["failed"][0]["id"] == "v2-comp" and dec["decomposed"] == 0, dec
 
@@ -670,7 +749,7 @@ def test_color_space_doctor_page_guard_and_audit_log():
                 {"mediaId": "mpi-raw-", "value": "DJI D-Gamut/D-Log"},
                 {"mediaId": "mpi-rev-", "value": "DJI D-Gamut/DJI D-Log"},
             ],
-        })
+        }, expect_ok=False)
         assert cs["updated"] == 1 and cs["mismatches"] == 1
 
         doc = s.data("doctor")
