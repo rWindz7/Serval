@@ -91,7 +91,7 @@ Each row is a behavior of Resolve 21.2 that breaks naive scripts, and what Serva
 | `ReplaceClipPreserveSubClip` replaces media everywhere it is used, including reversed clips and clips with a different frame rate. | `replace_clip_safe --dry-run` counts the uses in the project and in the current timeline, flags reversed clips in the current timeline, and compares FPS and frame count with `ffprobe`. A live run compares video-track positions before and after. |
 | `AppendToTimeline` overwrites clips that already occupy the target slot. | `batch_append` checks the target track first and blocks a collision, or reports it in `--dry-run`. Stills need an explicit frame range. |
 | `MoveClips` can drop items in large batches. | `batch_move_clips` moves at most 60 clips per call and reads back every clip's new folder. |
-| `SetRenderSettings` returns `False` when it receives `ReplaceExistingFilesInPlace`, `MarkOut` is inclusive, and settings of one job carry over to the next. | Serval removes that key with a warning, sets `MarkOut` to `endFrame - 1`, and rejects a job that omits a key an earlier job set. |
+| `SetRenderSettings` returns `False` when it receives `ReplaceExistingFilesInPlace`, `MarkOut` is inclusive, and settings of one job carry over to the next. | Serval removes that key with a warning, sets `MarkOut` to `endFrame - 1`, and rejects a job that omits a key an earlier job set, or reloads the `preset` before that job if one is given. |
 | On a compound clip (21.2.2), `SetTrackLock`, `SetTrackEnable`, `DeleteClips` and `SetCurrentTimecode` only work after `OpenInTimeline` opens it in a timeline tab. | The `compound_*` ops that need it open the compound clip, then switch back to the original timeline and page and report `restored`. |
 | Some operations, such as `ApplyAutoColor`, do nothing outside the Color page. | Serval switches to the page the operation needs and switches back afterwards. |
 | Resolve's script objects return `None` for a method they do not have, so a typo surfaces later as `'NoneType' object is not callable`. | Operations fail with `UNSUPPORTED_API`, naming the class and method. `serval exec` adds a fix that points to `serval api`. |
@@ -251,7 +251,7 @@ Manage the daemon:
 serval daemon status    # or: start, stop, restart, log
 ```
 
-`stop` and `restart` do not interrupt a running command; they return `DAEMON_BUSY`. Add `--force` to kill the daemon anyway, then check the timeline with `serval inspect`, because the command may be half done.
+`stop` and `restart` do not interrupt a running command; they return `DAEMON_BUSY`, and the daemon exits when the command ends. Add `--force` to kill the daemon at once, then check the timeline with `serval inspect`, because the command may be half done.
 
 ## Environment variables
 

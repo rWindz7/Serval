@@ -91,7 +91,7 @@ Intel Core i9-14900K，DaVinci Resolve Studio 21.2.1.7，本地项目库，2026-
 | `ReplaceClipPreserveSubClip` 会替换所有用到该素材的地方，包括倒放片段和帧率不同的片段。 | `replace_clip_safe --dry-run` 报告该片段在整个项目和当前时间线里的使用次数，标出当前时间线上的倒放片段，并用 `ffprobe` 比较帧率和帧数。实际执行时会比较修改前后视频轨上的片段位置。 |
 | `AppendToTimeline` 会覆盖目标位置上已有的片段。 | `batch_append` 先检查目标轨道，遇到冲突就拦下，或在 `--dry-run` 里报告。静帧必须写明帧范围。 |
 | `MoveClips` 大批量移动时可能漏掉片段。 | `batch_move_clips` 每次最多移动 60 个片段，并逐个读回片段所在的文件夹。 |
-| `SetRenderSettings` 收到 `ReplaceExistingFilesInPlace` 时会返回 `False`，`MarkOut` 是闭区间，前一个任务的设置会带到下一个任务。 | Serval 去掉这个键并给出警告，`MarkOut` 设为 `endFrame - 1`；如果某个任务漏写了前面任务设过的键，就拒绝执行。 |
+| `SetRenderSettings` 收到 `ReplaceExistingFilesInPlace` 时会返回 `False`，`MarkOut` 是闭区间，前一个任务的设置会带到下一个任务。 | Serval 去掉这个键并给出警告，`MarkOut` 设为 `endFrame - 1`；如果某个任务漏写了前面任务设过的键，就拒绝执行；指定了 `preset` 时改为在该任务前重新加载预设。 |
 | 对复合片段（21.2.2），`SetTrackLock`、`SetTrackEnable`、`DeleteClips` 和 `SetCurrentTimecode` 要先用 `OpenInTimeline` 在时间线标签页里打开才会生效。 | 需要打开的 `compound_*` 操作会先打开复合片段，完成后切回原时间线和原页面，并返回 `restored`。 |
 | 有些操作（比如 `ApplyAutoColor`）不在调色页面时不起作用。 | Serval 切到操作需要的页面，完成后切回原页面。 |
 | Resolve 的脚本对象遇到不存在的方法名时返回 `None`，拼错的方法名要到调用时才报 `'NoneType' object is not callable`。 | 操作返回 `UNSUPPORTED_API`，并写明类名和方法名。`serval exec` 会附上提示，建议用 `serval api` 核对。 |
@@ -251,7 +251,7 @@ serval exec --code "result = {'project': project.GetName(), 'timelines': project
 serval daemon status    # 也可以是 start、stop、restart、log
 ```
 
-`stop` 和 `restart` 不会打断正在执行的命令，此时返回 `DAEMON_BUSY`。加 `--force` 会强制结束守护进程；命令可能只执行了一半，之后请用 `serval inspect` 检查时间线。
+`stop` 和 `restart` 不会打断正在执行的命令，此时返回 `DAEMON_BUSY`，守护进程在命令结束后退出。加 `--force` 会立即强制结束守护进程；命令可能只执行了一半，之后请用 `serval inspect` 检查时间线。
 
 ## 环境变量
 
