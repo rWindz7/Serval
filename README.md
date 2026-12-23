@@ -279,8 +279,6 @@ Manage the daemon:
 serval daemon status    # or: start, stop, restart, log
 ```
 
-The daemon exits by itself after 10 minutes without a request, and the next command starts a new one. What `serval exec` scripts kept in Python modules is gone then. Set `SERVAL_IDLE_TIMEOUT` to change the time.
-
 `stop` and `restart` do not interrupt a running command; they return `DAEMON_BUSY`, and the daemon exits when the command ends. Add `--force` to kill the daemon if the command has not ended after about 8 seconds, then check the timeline with `serval inspect`, because the command may be half done.
 
 ## Environment variables
@@ -294,7 +292,6 @@ The daemon exits by itself after 10 minutes without a request, and the next comm
 | `SERVAL_LUT_DIR` | Resolve's LUT folder for `serval luts` and LUT file operations. |
 | `SERVAL_SOCKET`, `SERVAL_PID`, `SERVAL_LOG` | Daemon socket (the endpoint file on Windows), PID file, and log file. With only `SERVAL_SOCKET` set, the PID file is `<SERVAL_SOCKET>.pid`. |
 | `SERVAL_AUDIT_LOG` | JSONL audit log path. Defaults to `~/.local/state/serval/audit.jsonl`, or `%LOCALAPPDATA%\serval\audit.jsonl` on Windows. Set it to `off` to turn the log off. Each call reads it, so a change needs no daemon restart. |
-| `SERVAL_IDLE_TIMEOUT` | Seconds without a request after which the daemon exits. Defaults to 600; `0` keeps it running. The daemon reads it when it starts. |
 | `SERVAL_LUA` | How the daemon reads many values at once: with one Lua script inside Resolve (`1`) or with a call for each value (`0`). By default it uses the script on macOS with Resolve 21.2.x, where this was tested. The daemon reads it when it connects to Resolve. |
 | `RESOLVE_SCRIPT_LIB` | Path to Resolve's `fusionscript.so` or `fusionscript.dll`. |
 

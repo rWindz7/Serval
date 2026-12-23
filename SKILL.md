@@ -153,5 +153,3 @@ serval daemon stop       # stop background daemon
 ```
 
 `stop` and `restart` return `DAEMON_BUSY` instead of killing a daemon that is running a command. That daemon exits when the command ends, and the next command starts a new one. `--force` kills it if the command has not ended after about 8 seconds, which can leave that command half done: run `serval inspect` afterwards. Restart the daemon after updating Serval.
-
-The daemon exits after 10 minutes without a request (`SERVAL_IDLE_TIMEOUT` in seconds, `0` = never), and the next command starts a new one. What `exec` scripts kept in Python modules is gone then.

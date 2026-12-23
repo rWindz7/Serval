@@ -244,7 +244,7 @@ pub fn rpc(cmd: &str, args: &str, timeout_secs: u64, may_start: bool) -> Result<
         ipc::call(conn, cmd, args, Duration::from_secs(timeout_secs))
     };
     let reply = ask_once()?;
-    // A daemon that was exiting, such as an idle one, did not run the request. The next one starts when it has gone.
+    // A daemon that was exiting did not run the request. The next one starts when it has gone.
     let is_stopping = !reply.ok && error_code(&reply) == Some("\"DAEMON_STOPPING\"");
     if is_stopping && may_start {
         ask_once()

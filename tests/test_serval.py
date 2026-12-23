@@ -11,7 +11,6 @@ import test_cli_surface
 import test_color
 import test_dry_run
 import test_fusion
-import test_idle
 import test_lifecycle
 import test_ops
 import test_reads
@@ -41,7 +40,6 @@ def main():
             test_workflows,
             test_cli_surface,
             test_lifecycle,
-            test_idle,
             test_fusion,
             test_color,
             test_dry_run,
