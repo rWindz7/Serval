@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -264,3 +265,23 @@ def test_restart_replaces_an_endpoint_whose_port_was_reused():
         s.write("serval.sock", json.dumps({"port": stranger.getsockname()[1], "token": "x", "pid": 4}))
         s.data("daemon", "restart")
         s.data("status")
+
+
+def test_signal_ends_a_sleeping_daemon_at_once():
+    if sys.platform == "win32":
+        return
+    with Serval() as s:
+        s.data("status")
+        os.kill(s.pid, signal.SIGTERM)
+        deadline = time.monotonic() + 3
+        while any(os.path.exists(s.env[name]) for name in ("SERVAL_SOCKET", "SERVAL_PID")) or s.daemon_pids():
+            assert time.monotonic() < deadline, f"the daemon must exit: {s.daemon_pids()}"
+            time.sleep(0.05)
+
+
+def test_resident_daemon_stays_running_while_idle():
+    with Serval(SERVAL_IDLE_TIMEOUT="0.2") as s:
+        s.exec("import sys\nsys._serval_resident_marker = 'kept'")
+        pid = s.pid
+        time.sleep(1.0)
+        assert s.pid == pid and s.exec("import sys\nresult = getattr(sys, '_serval_resident_marker', None)") == "kept"

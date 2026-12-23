@@ -311,18 +311,13 @@ class ServalDaemon:
 
     def _accept_until_done(self, srv):
         import select
-        import threading
-        limit = float(os.environ.get("SERVAL_IDLE_TIMEOUT") or 600)
-        used = time.monotonic()
         while not self.should_stop:
-            left = used + limit - time.monotonic()
             try:
                 self._sleeping = True  # From here on a signal raises, so none can come between the check and the sleep.
-                ready = not self.should_stop and select.select([srv], [], [], left if 0 < left < _CHECK_SEC else _CHECK_SEC)[0]
+                ready = not self.should_stop and select.select([srv], [], [], _CHECK_SEC)[0]
                 self._sleeping = False
                 if ready:
                     self._handle(srv.accept()[0])
-                    used = time.monotonic()
                     continue
             except BlockingIOError:
                 continue
@@ -330,10 +325,6 @@ class ServalDaemon:
                 return
             if self._current_endpoint() != self._endpoint:
                 return  # Nobody can reach this daemon any more, so give up the lock.
-            if 0 < limit <= time.monotonic() - used:
-                own = load("resolve_core").TimedCall, type(threading.main_thread())
-                if all(isinstance(thread, own) for thread in threading.enumerate()):
-                    return  # Only the threads that scripts started keep an idle daemon.
             # macOS deletes old files in /tmp but keeps sockets, and `daemon stop --force` needs the PID.
             if not os.path.exists(self.pid_path):
                 with suppress(OSError):

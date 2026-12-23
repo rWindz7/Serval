@@ -9,7 +9,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from serval_harness import BIN, ROOT, Serval
+from serval_harness import BIN, DAEMON, ROOT, Serval
 from test_wire import raw_request
 
 
@@ -725,3 +725,48 @@ frz._src_end = 1880
         safe_tl = s.data("inspect", "--include-transcript", "--tracks", "V1")["timeline"]
         assert "transcript" not in safe_tl["clips"][0]
         s.fails({"op": "get_transcription", "target": "V1:0"}, "UNSUPPORTED_API")
+
+
+def test_once_answers_without_a_daemon():
+    def once(request, **env):
+        streams = {"input": json.dumps(request) + "\n", "capture_output": True, "encoding": "utf-8"}
+        p = subprocess.run([sys.executable, DAEMON, "--once"], env={**os.environ, **env}, **streams)
+        assert p.returncode == 0 and p.stdout.count("\n") == 1 and not p.stderr, p
+        return json.loads(p.stdout)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        log = os.path.join(tmp, "audit.jsonl")
+        with open(log, "wb") as fh:
+            fh.write(b'{"n": 1}\n{"n": 2}\n')
+        env = {"SERVAL_SOCKET": os.path.join(tmp, "s"), "SERVAL_PID": os.path.join(tmp, "p")}
+        for path, expected in (
+            (log, {"enabled": True, "path": log, "count": 1, "entries": [{"n": 2}]}),
+            (None, {"enabled": False, "count": 0, "entries": []}),
+        ):
+            assert once({"cmd": "history", "args": {"limit": 1, "auditLog": path}}, **env)["data"] == expected
+        for request, code in (({"cmd": "status"}, "UNKNOWN_COMMAND"), ([], "INVALID_JSON")):
+            assert once(request, **env)["errorDetail"]["code"] == code
+        assert os.listdir(tmp) == ["audit.jsonl"], "--once must not leave a socket, lock or PID file"
+
+
+def test_history_spans_archives_and_skips_broken_lines():
+    import audit_log
+
+    def history(limit):
+        res = audit_log.history({"auditLog": log, "limit": limit})
+        assert res["count"] == len(res["entries"])
+        return [entry["n"] for entry in res["entries"]], res.get("skippedMalformed", 0)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        log = os.path.join(tmp, "audit.jsonl")
+        broken = b'not json\n[1]\n{"n":NaN}\n{"clip":"\xe7\x89\n'
+        files = {"": b'{"n":9}\r\n\n', ".rotating": b'{"n":7}\n{"n":8}', ".1": b'{"n":5}\n' + broken + b'{"n":6}\n',
+                 ".3": b'{"n":1}\n{"n":2}\n', ".6": b'{"n":0}\n'}
+        for suffix, content in files.items():
+            with open(log + suffix, "wb") as fh:
+                fh.write(content)
+        assert history(0) == ([], 0) and history(1) == ([9], 0) and history(3) == ([7, 8, 9], 0)
+        assert history(4) == ([6, 7, 8, 9], 4) and history(100) == ([1, 2, 5, 6, 7, 8, 9], 4)
+        with open(log, "wb") as fh:
+            fh.writelines(b'{"n":%d,"pad":"%s"}\n' % (n, b"x" * 100000) for n in range(30))
+        assert history(2) == ([28, 29], 0) and history(30) == (list(range(30)), 0)

@@ -279,8 +279,6 @@ serval exec --code "result = {'project': project.GetName(), 'timelines': project
 serval daemon status    # 也可以是 start、stop、restart、log
 ```
 
-守护进程 10 分钟没有收到请求就会自行退出，下一条命令会启动新的守护进程，此前 `serval exec` 脚本留在 Python 模块里的内容也随之消失。用 `SERVAL_IDLE_TIMEOUT` 修改这个时间。
-
 `stop` 和 `restart` 不会打断正在执行的命令，此时返回 `DAEMON_BUSY`，守护进程在命令结束后退出。加 `--force` 后，如果命令约 8 秒内没有结束，就强制结束守护进程；命令可能只执行了一半，之后请用 `serval inspect` 检查时间线。
 
 ## 环境变量
@@ -294,7 +292,6 @@ serval daemon status    # 也可以是 start、stop、restart、log
 | `SERVAL_LUT_DIR` | Resolve 的 LUT 目录，供 `serval luts` 和 LUT 文件操作使用。 |
 | `SERVAL_SOCKET`、`SERVAL_PID`、`SERVAL_LOG` | 守护进程的 socket（Windows 上是端点文件）、PID 文件和日志文件。只设置 `SERVAL_SOCKET` 时，PID 文件是 `<SERVAL_SOCKET>.pid`。 |
 | `SERVAL_AUDIT_LOG` | JSONL 审计日志路径。默认是 `~/.local/state/serval/audit.jsonl`，Windows 上是 `%LOCALAPPDATA%\serval\audit.jsonl`。设为 `off` 可关闭日志。每次调用都会读取它，修改后不用重启守护进程。 |
-| `SERVAL_IDLE_TIMEOUT` | 守护进程多少秒没有收到请求就退出。默认 600，设为 `0` 则一直运行。守护进程在启动时读取。 |
 | `SERVAL_LUA` | 守护进程怎样一次读取多个值：在 Resolve 里运行一段 Lua 脚本（`1`），或者每个值调用一次 API（`0`）。默认只在 macOS 加 Resolve 21.2.x 上使用脚本，这个组合经过测试。守护进程在连接 Resolve 时读取。 |
 | `RESOLVE_SCRIPT_LIB` | Resolve 的 `fusionscript.so` 或 `fusionscript.dll` 路径。 |
 

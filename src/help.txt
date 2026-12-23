@@ -54,6 +54,5 @@ ENV:
   SERVAL_RESOLVE_MCP  ResolveMCP binary that api reads the fusion and ui stubs from (default: the installed one)
   SERVAL_LUT_DIR      Override Resolve's LUT folder used by luts and the LUT file ops
   SERVAL_AUDIT_LOG    JSONL write audit log path (default: ~/.local/state/serval/audit.jsonl; 'off' to disable), read on every call
-  SERVAL_IDLE_TIMEOUT Seconds without a request after which the daemon exits (default: 600; 0 keeps it running)
   SERVAL_LUA          Read many values at once with one Lua script inside Resolve (1) or call by call (0) (default: 1 where tested)
   RESOLVE_SCRIPT_LIB  Override path to fusionscript.so
